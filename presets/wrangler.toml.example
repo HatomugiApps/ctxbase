@@ -1,0 +1,22 @@
+# ctxbase の wrangler 設定見本。
+# リポジトリ直下の wrangler.toml が開発用の既定値、この見本が注釈付きの解説版。
+# バケット名やシークレットは自分の Cloudflare アカウントに合わせて変更すること。
+# シークレット（CTXBASE_CONFIG / CTXBASE_OAUTH_SECRET）はこのファイルに書かず、
+# `wrangler secret put` で登録する。
+
+name = "ctxbase"
+main = "src/worker/index.ts"
+compatibility_date = "2024-11-01"
+
+# 正本（生 Markdown）を置く R2 バケット
+[[r2_buckets]]
+binding = "CTXBASE_R2"
+bucket_name = "ctxbase"
+
+# 欄ごとの追記を直列化する Durable Object（追記の原子性のため）
+[durable_objects]
+bindings = [{ name = "SECTION_APPENDER", class_name = "SectionAppender" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SectionAppender"]

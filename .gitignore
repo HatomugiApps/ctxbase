@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.dev.vars.*
+config.local.json
+blocklist.local.json
+backup/
+*.log

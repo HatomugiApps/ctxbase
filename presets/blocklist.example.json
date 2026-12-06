@@ -1,0 +1,1 @@
+{"$comment":"個人用ブロックパターンの見本（2層構造の第2層）。取引先名・家族名・自分だけのNGワードは OSS 本体には入れず、自分のデプロイの設定（CTXBASE_CONFIG の extraBlockPatterns）にだけ追加する。label は拒否時に返る表示名で、一致した文字列自体は返らない。","extraBlockPatterns":[{"label":"社内プロジェクト名","pattern":"Project\\s?X"},{"label":"自宅住所の一部","pattern":"○○市○○町"}]}

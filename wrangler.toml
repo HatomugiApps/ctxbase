@@ -1,0 +1,14 @@
+name = "ctxbase"
+main = "src/worker/index.ts"
+compatibility_date = "2024-11-01"
+
+[[r2_buckets]]
+binding = "CTXBASE_R2"
+bucket_name = "ctxbase"
+
+[durable_objects]
+bindings = [{ name = "SECTION_APPENDER", class_name = "SectionAppender" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SectionAppender"]
