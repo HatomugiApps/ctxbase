@@ -32,6 +32,121 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+// --- Shared page shell for the browser-facing OAuth screens ---------------
+//
+// The consent screen and the error screens share one self-contained page:
+// inline CSS only, no external fonts/images/scripts, so the Worker can
+// return it standalone. The layout is a centered card; colors follow
+// prefers-color-scheme. Presentation only — form fields and the approval
+// flow are unchanged.
+
+const PAGE_CSS = `
+:root {
+  color-scheme: light dark;
+  --bg: #f3f4f6; --card: #ffffff; --text: #171a1f; --muted: #5c6672;
+  --border: #d8dde4; --accent: #2456d6; --accent-hover: #1c46b4;
+  --ring: rgba(36, 86, 214, .28); --code-bg: #eef1f5; --field-bg: #ffffff;
+  --notice-bg: #edf3fe; --notice-border: #c3d5f8;
+  --error-bg: #fdeeee; --error-border: #efc0c0; --error-text: #8f1d1d;
+  --shadow: 0 12px 32px rgba(16, 24, 40, .10), 0 2px 6px rgba(16, 24, 40, .06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1114; --card: #1a1d22; --text: #e9ebee; --muted: #9aa4b0;
+    --border: #343b45; --accent: #4f83f8; --accent-hover: #6b97f9;
+    --ring: rgba(79, 131, 248, .35); --code-bg: #272c34; --field-bg: #12151a;
+    --notice-bg: #182a47; --notice-border: #2c4a7c;
+    --error-bg: #3a1e1e; --error-border: #714040; --error-text: #f2b8b8;
+    --shadow: 0 12px 32px rgba(0, 0, 0, .5);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; min-height: 100svh;
+  display: grid; place-items: center; padding: 1.25rem;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Hiragino Sans",
+    "Noto Sans JP", Meiryo, sans-serif;
+  line-height: 1.65; -webkit-font-smoothing: antialiased;
+}
+.card {
+  width: 100%; max-width: 30rem; background: var(--card);
+  border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: var(--shadow); padding: 2rem 1.75rem;
+}
+.brand { font-size: .8rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+h1 { font-size: 1.35rem; line-height: 1.4; margin: .35rem 0 .5rem; }
+.lead { margin: 0 0 1.25rem; color: var(--muted); font-size: .95rem; }
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .88em; background: var(--code-bg); border-radius: 5px;
+  padding: .08em .35em; overflow-wrap: anywhere;
+}
+.summary { border: 1px solid var(--border); border-radius: 12px; padding: 1rem 1.1rem; margin: 0 0 1.25rem; }
+.summary h2 { font-size: .8rem; font-weight: 700; letter-spacing: .06em; color: var(--muted); margin: 0 0 .6rem; }
+.summary dl { margin: 0; display: grid; gap: .55rem; }
+.summary .row { display: grid; grid-template-columns: 7.5rem 1fr; gap: .75rem; align-items: baseline; }
+.summary dt { font-size: .85rem; color: var(--muted); }
+.summary dd { margin: 0; font-size: .95rem; overflow-wrap: anywhere; }
+.notice { background: var(--notice-bg); border: 1px solid var(--notice-border); border-radius: 12px; padding: .9rem 1.1rem; font-size: .95rem; }
+.notice p { margin: .4rem 0; }
+.notice p:first-child { margin-top: 0; }
+.notice p:last-child { margin-bottom: 0; }
+form { display: grid; gap: 1rem; }
+.intro { margin: 0; font-size: .95rem; }
+.field { display: grid; gap: .35rem; }
+.field-label { font-size: .9rem; font-weight: 600; }
+input[type="password"], select {
+  width: 100%; font: inherit; color: var(--text); background: var(--field-bg);
+  border: 1px solid var(--border); border-radius: 10px; padding: .65rem .8rem;
+}
+input[type="password"]:focus, select:focus {
+  outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring);
+}
+button {
+  font: inherit; font-weight: 700; color: #fff; background: var(--accent);
+  border: 1px solid transparent; border-radius: 10px; padding: .75rem 1rem;
+  cursor: pointer; width: 100%;
+}
+button:hover { background: var(--accent-hover); }
+button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+.alert {
+  background: var(--error-bg); border: 1px solid var(--error-border);
+  color: var(--error-text); border-radius: 12px; padding: .9rem 1.1rem;
+  font-size: .95rem; overflow-wrap: anywhere;
+}
+.footnote { margin: 1rem 0 0; font-size: .85rem; color: var(--muted); }
+@media (max-width: 480px) {
+  .card { padding: 1.5rem 1.15rem; }
+  .summary .row { grid-template-columns: 1fr; gap: .1rem; }
+}
+`;
+
+function pageHtml(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title><style>${PAGE_CSS}</style></head>
+<body>
+<main class="card">
+${body}
+</main>
+</body></html>`;
+}
+
+/** Error screen in the same card style; status and message text are unchanged. */
+function errorResponse(status: number, message: string): Response {
+  const body = `  <div class="brand">ctxbase</div>
+  <h1>エラーが発生しました</h1>
+  <div class="alert" role="alert">${esc(message)}</div>
+  <p class="footnote">内容を確認して、もう一度お試しください。</p>`;
+  return new Response(pageHtml("ctxbase — エラー", body), {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
 function validRedirectUri(uri: string): boolean {
   try {
     const u = new URL(uri);
@@ -146,11 +261,11 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   const challenge = p.get("code_challenge") ?? "";
   const method = p.get("code_challenge_method") ?? "";
   if (p.get("response_type") !== "code" || !clientId || !validRedirectUri(redirectUri) || !challenge || method !== "S256") {
-    return new Response("invalid authorization request", { status: 400 });
+    return errorResponse(400, "invalid authorization request");
   }
   const binding = resolveBoundAgent((k) => p.get(k), url.origin, deps);
   if (binding.error) {
-    return new Response(`invalid authorization request: ${binding.error}`, { status: 400 });
+    return errorResponse(400, `invalid authorization request: ${binding.error}`);
   }
   const hidden = `
   <input type="hidden" name="client_id" value="${esc(clientId)}">
@@ -162,32 +277,46 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   let identityBlock: string;
   if (binding.agent) {
     // Bound by the connection URL: the agent is fixed here and shown, not chosen.
-    identityBlock = `
+    identityBlock = `<div class="notice">
 <p><strong>この接続は <code>${esc(binding.agent)}</code> として記録されます。</strong></p>
 <p>名乗りは接続 URL（<code>/mcp/${esc(binding.agent)}</code>）から決まります。この画面では変更できません。別の AI として接続したい場合は、その AI 用の URL から接続し直してください。</p>
-<p>承認はオーナーのみが行えます。オーナートークンを入力してください。</p>`;
+<p>承認はオーナーのみが行えます。オーナートークンを入力してください。</p>
+</div>`;
   } else {
     // Unbound (plain /mcp): the owner picks the agent, but nothing is
     // preselected — submitting without an explicit choice is rejected.
     const options = deps.config.agents
       .map((a) => `<option value="${esc(a.id)}">${esc(a.id)}</option>`)
       .join("");
-    identityBlock = `
-<p>承認はオーナーのみが行えます。オーナートークンを入力し、このクライアントに名乗らせる AI を選んでください。</p>
-  <label>AI: <select name="agent_id" required><option value="" disabled selected>選択してください</option>${options}</select></label><br>`;
+    identityBlock = `<p class="intro">承認はオーナーのみが行えます。オーナートークンを入力し、このクライアントに名乗らせる AI を選んでください。</p>
+  <label class="field"><span class="field-label">AI</span>
+    <select name="agent_id" required><option value="" disabled selected>選択してください</option>${options}</select></label>`;
   }
-  const html = `<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>ctxbase — 接続の承認</title></head>
-<body>
-<h1>ctxbase への接続を承認</h1>
-<p>クライアント <code>${esc(clientId)}</code> が共有記憶に接続しようとしています。</p>
-<form method="post" action="/oauth/authorize">${hidden}
+  const summaryAgent = binding.agent
+    ? `<code>${esc(binding.agent)}</code>（接続 URL で固定）`
+    : "この画面で選択します";
+  const body = `  <div class="brand">ctxbase</div>
+  <h1>ctxbase への接続を承認</h1>
+  <p class="lead">クライアント <code>${esc(clientId)}</code> が共有記憶に接続しようとしています。</p>
+  <section class="summary" aria-label="承認の内容">
+    <h2>承認の内容</h2>
+    <dl>
+      <div class="row"><dt>クライアント</dt><dd><code>${esc(clientId)}</code></dd></div>
+      <div class="row"><dt>名乗る AI</dt><dd>${summaryAgent}</dd></div>
+      <div class="row"><dt>許可する操作</dt><dd>共有記憶の読み取り・追記・検索</dd></div>
+      <div class="row"><dt>承認後の戻り先</dt><dd><code>${esc(redirectUri)}</code></dd></div>
+    </dl>
+  </section>
+  <form method="post" action="/oauth/authorize">${hidden}
 ${identityBlock}
-  <label>オーナートークン: <input type="password" name="owner_token" autocomplete="off"></label><br>
-  <button type="submit">承認する</button>
-</form>
-</body></html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+    <label class="field"><span class="field-label">オーナートークン</span>
+      <input type="password" name="owner_token" autocomplete="off"></label>
+    <button type="submit">承認する</button>
+  </form>
+  <p class="footnote">承認すると、このクライアントは上記の AI として共有記憶を読み書きできるようになります。</p>`;
+  return new Response(pageHtml("ctxbase — 接続の承認", body), {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
 }
 
 export async function handleAuthorizePost(request: Request, deps: WorkerDeps): Promise<Response> {
@@ -197,10 +326,10 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
   const state = String(form.get("state") ?? "");
   const challenge = String(form.get("code_challenge") ?? "");
   const ownerToken = String(form.get("owner_token") ?? "");
-  if (!validRedirectUri(redirectUri)) return new Response("invalid redirect_uri", { status: 400 });
+  if (!validRedirectUri(redirectUri)) return errorResponse(400, "invalid redirect_uri");
   const hash = await sha256Hex(ownerToken);
   if (!constantTimeEqual(hash, deps.config.ownerTokenSha256)) {
-    return new Response("owner authentication failed", { status: 403 });
+    return errorResponse(403, "owner authentication failed");
   }
   // Re-derive the binding from the carried resource/agent fields. When the
   // request is bound, any agent_id in the form is ignored — the URL decided.
@@ -213,20 +342,20 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
     origin,
     deps,
   );
-  if (binding.error) return new Response(binding.error, { status: 400 });
+  if (binding.error) return errorResponse(400, binding.error);
   let agentId: string;
   if (binding.agent) {
     agentId = binding.agent;
   } else {
     agentId = String(form.get("agent_id") ?? "");
     if (!agentId) {
-      return new Response(
+      return errorResponse(
+        400,
         "agent が選択されていません。承認画面で、このクライアントに名乗らせる AI を選んでください。",
-        { status: 400 },
       );
     }
     if (!deps.config.agents.some((a) => a.id === agentId)) {
-      return new Response("unknown agent", { status: 400 });
+      return errorResponse(400, "unknown agent");
     }
   }
   const now = Math.floor(Date.now() / 1000);
