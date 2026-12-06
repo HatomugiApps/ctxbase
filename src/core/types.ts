@@ -1,5 +1,8 @@
 // ctxbase core: shared types and errors. Platform-independent (no Workers APIs).
 
+/** Implementation version, surfaced in MCP serverInfo and the root banner. */
+export const VERSION = "0.1.1";
+
 /** Identity of a connected AI agent, always fixed by the server from credentials. */
 export interface AgentIdentity {
   id: string;

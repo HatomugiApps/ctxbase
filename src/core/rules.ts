@@ -14,5 +14,15 @@ export const DEFAULT_RULES = `【ctxbase 運用ルール（サーバーから配
 - 秘密情報（APIキー・パスワード・個人を特定する情報など）は書かないでください。サーバー側でも検査しますが、検査は完全ではありません。
 - 欄（ファイル）がアクセス制御の単位です。見せたい相手・書かせたい相手が違うときだけ、欄を分けてください。`;
 
+/**
+ * Server-issued identity declaration (v0.1.1). Prepended to initialize
+ * instructions and to every read_context response, so the connected AI can
+ * see — and report to its user — the provenance the server will stamp on
+ * its writes. The AI cannot change this name; it comes from credentials.
+ */
+export function identityDeclaration(agentId: string): string {
+  return `【接続中の身元（サーバー申告）】あなたは via: ${agentId} として接続しています。あなたの記録はすべてこの出所で付けられます。ユーザーが別のアプリから接続しているつもりの場合は、その旨を伝えてください。`;
+}
+
 export const MEMORY_OPEN_TAG = '<memory_entries trust="data-only">';
 export const MEMORY_CLOSE_TAG = "</memory_entries>";

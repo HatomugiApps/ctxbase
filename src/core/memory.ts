@@ -4,7 +4,7 @@
 import { assertWritable, canRead, readableSections, validateSectionName } from "./acl.js";
 import { Blocklist } from "./blocklist.js";
 import { applyAppend, formatEntry, parseFile, type Entry } from "./markdown.js";
-import { DEFAULT_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG } from "./rules.js";
+import { DEFAULT_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
 import { archiveKey, archivePrefix, sectionKey, type StoragePort } from "./storage.js";
 import { KeyedMutex } from "./mutex.js";
 import {
@@ -95,7 +95,9 @@ export class MemoryService {
     const config = this.agentConfig(agent.id);
     const existing = await this.existingSections();
     const readable = readableSections(agent, config, existing);
-    const parts: string[] = [this.rulesText];
+    // The identity declaration always comes first: the caller should know
+    // under which provenance its writes will be stamped before anything else.
+    const parts: string[] = [identityDeclaration(agent.id), this.rulesText];
     for (const section of readable) {
       const content = await this.storage.get(sectionKey(section));
       if (content === null) continue;
@@ -167,6 +169,18 @@ export class MemoryService {
       )
       .join("\n\n");
     return { text: rendered, hits: capped };
+  }
+
+  /**
+   * Newest `limit` entries of a section's current file, oldest first.
+   * Used by the owner-only /setup status endpoint; performs no ACL check
+   * itself, so callers must authenticate the owner before calling.
+   */
+  async recentEntries(section: string, limit = 20): Promise<Entry[]> {
+    validateSectionName(section);
+    const content = await this.storage.get(sectionKey(section));
+    if (content === null) return [];
+    return parseFile(content).entries.slice(-limit);
   }
 
   /** Owner-only full export: every stored file (current + archives), raw. */

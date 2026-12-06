@@ -55,8 +55,12 @@ test("remember -> read_context round trip over MCP; spoofed author fields are ig
   const ctx = await rpc(worker, 2, "tools/call", { name: "read_context", arguments: {} }, "bob-token");
   const text = ctx.json.result.content[0].text as string;
   assert.ok(text.includes("MCP経由の記憶"));
-  assert.ok(text.includes("via: alice"));
-  assert.ok(!text.includes("via: bob"));
+  // The entry itself is stamped with alice's provenance (entry lines use the
+  // "[... | via: <id>]" format). Note the response also carries bob's own
+  // identity declaration ("via: bob として接続しています", v0.1.1 feature C),
+  // so the spoofing check is scoped to entry provenance lines.
+  assert.ok(text.includes("| via: alice]"));
+  assert.ok(!text.includes("| via: bob]"));
 });
 
 test("permission and blocklist errors come back as tool errors", async () => {

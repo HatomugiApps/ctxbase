@@ -66,6 +66,11 @@ check("unauthenticated /mcp is 401", noAuth.status === 401);
 
 const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
 check("initialize", init.json?.result?.serverInfo?.name === "ctxbase");
+check("server version is 0.1.1", init.json?.result?.serverInfo?.version === "0.1.1", init.json?.result?.serverInfo?.version ?? "");
+check(
+  "initialize instructions declare the caller's identity (feature C)",
+  (init.json?.result?.instructions ?? "").includes("via: claude-code として接続しています"),
+);
 
 const list = await rpc(2, "tools/list", {});
 const toolNames = (list.json?.result?.tools ?? []).map((t) => t.name);
@@ -80,6 +85,7 @@ check("remember succeeds", rem.json?.result?.isError === false, rem.json?.result
 const ctx = await rpc(4, "tools/call", { name: "read_context", arguments: {} });
 const ctxText = ctx.json?.result?.content?.[0]?.text ?? "";
 check("read_context returns the entry with server provenance", ctxText.includes("スモークテストの記憶です") && ctxText.includes("via: claude-code"));
+check("read_context opens with the identity declaration (feature C)", ctxText.startsWith("【接続中の身元（サーバー申告）】"));
 check("read_context bundles the operating rules", ctxText.includes("運用ルール"));
 check("memory data is wrapped in boundary tags", ctxText.includes('<memory_entries trust="data-only">'));
 
@@ -92,6 +98,35 @@ check("/export with owner token returns files", exp.status === 200 && "spaces/sh
 
 const expAgent = await fetch(`${base}/export`, { headers: { authorization: "Bearer smoke-agent-token" } });
 check("/export refuses agent tokens", expAgent.status === 403);
+
+// v0.1.1: per-agent URL (feature A) and the setup screen.
+const pathed = await fetch(`${base}/mcp/claude-code`, {
+  method: "POST",
+  headers: agentAuth,
+  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} }),
+});
+check("per-agent URL accepts the matching token", pathed.status === 200);
+
+const unknownAgent = await fetch(`${base}/mcp/no-such-agent`, {
+  method: "POST",
+  headers: agentAuth,
+  body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "initialize", params: {} }),
+});
+check("per-agent URL with unknown agent is 404", unknownAgent.status === 404);
+
+const setupLocked = await fetch(`${base}/setup`);
+check("/setup without owner token is 401", setupLocked.status === 401);
+
+const setupStatus = await fetch(`${base}/setup/status`, {
+  headers: { authorization: "Bearer smoke-owner-token" },
+});
+const setupJson = await setupStatus.json().catch(() => null);
+check(
+  "/setup/status with owner token reports agent state",
+  setupStatus.status === 200 &&
+    Array.isArray(setupJson?.agents) &&
+    setupJson.agents.some((a) => a.id === "claude-code" && a.sharedRecorded === true),
+);
 
 server.close();
 console.log(failures === 0 ? "SMOKE OK" : `SMOKE FAILED (${failures})`);

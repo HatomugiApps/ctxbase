@@ -26,6 +26,7 @@
 ## つまずき対処
 
 - 401 になる：トークンのハッシュが設定 JSON の `tokenSha256` と一致しているか（`node scripts/hash-token.mjs <トークン>` で再計算して比べる）。
+- トークンの取り違えをエラーで分かるようにしたい：URL を `https://<あなたの Worker の URL>/mcp/gemini-cli` にすると、その agent のトークン以外は 401（agent_mismatch）で明示的に拒否される。黙って別の AI の名乗りで書き込まれることはない。
 
 ## 動作確認スナップショット
 

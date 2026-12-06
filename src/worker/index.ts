@@ -2,15 +2,19 @@
 //
 // Routes:
 //   POST /mcp                                  MCP endpoint (agent Bearer or OAuth access token)
+//   POST /mcp/<agent-id>                       per-agent MCP endpoint: the URL fixes the caller's
+//                                              provenance; mismatched credentials are a loud 401
 //   GET  /export                               owner-only full export (owner token only)
+//   GET  /setup , GET /setup/status            owner-only setup screen (v0.1.1)
 //   GET  /.well-known/oauth-authorization-server
-//   GET  /.well-known/oauth-protected-resource
+//   GET  /.well-known/oauth-protected-resource[/mcp/<agent-id>]
 //   POST /oauth/register | GET,POST /oauth/authorize | POST /oauth/token
 //   GET  / , GET /health
 
 import {
   MemoryService,
   StorageAppendExecutor,
+  VERSION,
   type AppendExecutor,
   type Entry,
   type StoragePort,
@@ -26,7 +30,11 @@ import {
   handleToken,
   protectedResourceMetadata,
 } from "./oauth.js";
+import { handleSetupPage, handleSetupStatus } from "./setup.js";
 import { R2Storage } from "./r2-storage.js";
+
+const MCP_AGENT_PATH_RE = /^\/mcp\/([a-z0-9][a-z0-9-]*)$/;
+const RESOURCE_AGENT_PATH_RE = /^\/\.well-known\/oauth-protected-resource\/mcp\/([a-z0-9][a-z0-9-]*)$/;
 
 export { SectionAppender };
 
@@ -70,14 +78,76 @@ export function createWorker(deps: {
   const appends = deps.appends ?? new StorageAppendExecutor(deps.storage, deps.config.archive);
   const service = new MemoryService(deps.storage, deps.config, appends);
 
+  /**
+   * Shared MCP route handler. When `boundAgent` is set (per-agent URL), the
+   * authenticated identity must be exactly that agent: anything else —
+   * another agent's token, an OAuth token issued for a different agent, even
+   * the owner token — is a 401 with an explicit mismatch message, never a
+   * silent fallback to the credential's own identity.
+   */
+  async function mcpRoute(request: Request, origin: string, boundAgent: string | null): Promise<Response> {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const identity = await resolveIdentity(request, workerDeps, nowSeconds);
+    const metadataPath = boundAgent
+      ? `/.well-known/oauth-protected-resource/mcp/${boundAgent}`
+      : "/.well-known/oauth-protected-resource";
+    const authenticate = `Bearer resource_metadata="${origin}${metadataPath}"`;
+    if (!identity) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json", "www-authenticate": authenticate },
+      });
+    }
+    if (boundAgent && identity.id !== boundAgent) {
+      return new Response(
+        JSON.stringify({
+          error: "agent_mismatch",
+          message:
+            `この URL（/mcp/${boundAgent}）は agent "${boundAgent}" 専用です。` +
+            `提示された資格情報の名乗りは "${identity.id}" でした。` +
+            "URL とトークンの組み合わせを確認してください。",
+        }),
+        {
+          status: 401,
+          headers: { "content-type": "application/json", "www-authenticate": authenticate },
+        },
+      );
+    }
+    return await handleMcp(request, service, identity);
+  }
+
   async function fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const origin = url.origin;
     try {
+      const mcpAgent = MCP_AGENT_PATH_RE.exec(url.pathname);
+      if (mcpAgent) {
+        const agentId = mcpAgent[1] as string;
+        if (!workerDeps.config.agents.some((a) => a.id === agentId)) {
+          return new Response("not found", { status: 404 });
+        }
+        return await mcpRoute(request, origin, agentId);
+      }
+      const resourceAgent = RESOURCE_AGENT_PATH_RE.exec(url.pathname);
+      if (resourceAgent) {
+        const agentId = resourceAgent[1] as string;
+        if (!workerDeps.config.agents.some((a) => a.id === agentId)) {
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json(protectedResourceMetadata(origin, agentId));
+      }
+      if (url.pathname === "/setup") {
+        if (request.method !== "GET") return new Response("not found", { status: 404 });
+        return await handleSetupPage(request, workerDeps);
+      }
+      if (url.pathname === "/setup/status") {
+        if (request.method !== "GET") return new Response("not found", { status: 404 });
+        return await handleSetupStatus(request, workerDeps, service);
+      }
       switch (url.pathname) {
         case "/":
           return new Response(
-            "ctxbase (AI共有記憶パッケージ) v0.1.0\nMCP endpoint: /mcp\nOwner export: /export\n",
+            `ctxbase (AI共有記憶パッケージ) v${VERSION}\nMCP endpoint: /mcp（agent 専用: /mcp/<agent-id>）\nOwner export: /export\nSetup: /setup\n`,
             { headers: { "content-type": "text/plain; charset=utf-8" } },
           );
         case "/health":
@@ -96,20 +166,8 @@ export function createWorker(deps: {
         case "/oauth/token":
           if (request.method !== "POST") break;
           return await handleToken(request, workerDeps);
-        case "/mcp": {
-          const nowSeconds = Math.floor(Date.now() / 1000);
-          const identity = await resolveIdentity(request, workerDeps, nowSeconds);
-          if (!identity) {
-            return new Response(JSON.stringify({ error: "unauthorized" }), {
-              status: 401,
-              headers: {
-                "content-type": "application/json",
-                "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
-              },
-            });
-          }
-          return await handleMcp(request, service, identity);
-        }
+        case "/mcp":
+          return await mcpRoute(request, origin, null);
         case "/export": {
           if (request.method !== "GET") break;
           // Owner token only: OAuth access tokens and agent tokens are refused,
