@@ -5,9 +5,9 @@
 ## 手順
 
 1. 自分の ctxbase をデプロイしておく（[self-host.md](self-host.md)）。
-2. ChatGPT の設定でカスタムコネクタ（MCP サーバー）の追加を開き、URL に `https://<あなたの Worker の URL>/mcp` を入力する。
+2. ChatGPT（Web）のサイドバーから「Plugins」ページを開き、右上の「Add」→「Add custom MCP server」で、名前と Server URL `https://<あなたの Worker の URL>/mcp` を入力する。Authentication は OAuth を選び、警告を確認して作成する（旧来の開発者モードは廃止された）。
 3. OAuth の認証画面に進んだら、ctxbase 側の承認画面でオーナートークンを入力し、このクライアントに名乗らせる AI（例：`chatgpt`）を選んで承認する。
-4. 接続後、`read_context` の呼び出しと、追記の出所が `via: chatgpt` になることを確認する。
+4. 接続後の確認は、ChatGPT に「ctxbase に『接続テストOK（chatgpt）』と覚えておいて」と頼むのが確実。サーバー側の記録に、その追記が `via: chatgpt` で付けば完了。プランによっては読み取り専用になる場合があり、そのときは書き込みの確認だけできない。
 
 ## つまずき対処
 
@@ -16,5 +16,4 @@
 
 ## 動作確認スナップショット
 
-<!-- 公開時点の実測で埋める：接続方式 / 所要時間 / プラン要件 / 確認日 -->
-（実測待ち）
+接続方式：リモート MCP ＋ OAuth。2026-12-07 に接続確認済み（所要時間の実測は README のスナップショット表を参照）。

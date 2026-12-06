@@ -5,9 +5,9 @@
 ## 手順
 
 1. 自分の ctxbase をデプロイしておく（[self-host.md](self-host.md)）。
-2. Claude の設定画面で「コネクタ」を開き、カスタムコネクタの追加で、URL に `https://<あなたの Worker の URL>/mcp` を入力する。
+2. Claude で「Customize > Connectors」（設定画面の「Connectors」からも開ける）を開き、「+ Add」→「Add custom connector」で、名前と URL `https://<あなたの Worker の URL>/mcp` を入力して追加する。
 3. 認証が求められたら OAuth の画面に進む。ctxbase 側の承認画面が開くので、オーナートークンを入力し、このクライアントに名乗らせる AI（例：`claude-web`）を選んで承認する。
-4. 接続後、会話の最初に `read_context` が呼ばれること、自分の追記に `via: claude-web` と付くことを確認する。
+4. 接続後の確認は、Claude に「ctxbase に『接続テストOK（claude）』と覚えておいて」と頼むのが確実。サーバー側の記録に、その追記が `via: claude-web` で付けば完了。
 
 ## つまずき対処
 
@@ -16,5 +16,4 @@
 
 ## 動作確認スナップショット
 
-<!-- 公開時点の実測で埋める：接続方式 / 所要時間 / プラン要件 / 確認日 -->
-（実測待ち）
+接続方式：リモート MCP ＋ OAuth。2026-12-07 に接続確認済み（所要時間の実測は README のスナップショット表を参照）。
