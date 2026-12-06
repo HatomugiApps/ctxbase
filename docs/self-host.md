@@ -1,11 +1,12 @@
 # セルフホスト手順
 
-自分の Cloudflare アカウントに ctxbase を立てる手順です。目安：初回のサーバー構築に約15〜20分、構築後の AI クライアント接続は1アプリあたり約5分（いずれも開発者環境での実測ベースの目安です）。
+自分の Cloudflare アカウントに ctxbase を立てる手順です。正規手順は `npm run bootstrap` の1コマンドで、目安は数分です。その後の AI の接続や設定変更は、ブラウザの /setup 画面から行います。
 
 ## 前提
 
 - Cloudflare アカウント（Workers と R2 が使えること。R2 は無料枠があります）
 - Node.js 20 以上
+- wrangler にログイン済みであること（`npx wrangler login`）
 
 ## 手順
 
@@ -17,45 +18,61 @@
    npm install
    ```
 
-2. R2 バケットを作ります。
+2. bootstrap を実行します。
 
    ```bash
-   npx wrangler r2 bucket create ctxbase
+   npm run bootstrap
    ```
 
-   バケット名を変える場合は `wrangler.toml` の `bucket_name` も合わせてください。
+   このコマンドが自動で行うこと：
 
-3. トークンを決めて、ハッシュ化します。必要なのは、オーナートークン1つと、接続する AI ごとのトークンです。
+   - R2 バケット `ctxbase` の確認（無ければ作成）
+   - オーナートークンと OAuth 署名鍵の自動生成
+   - Secret の登録（`CTXBASE_OWNER_TOKEN_HASH` ＝オーナートークンの SHA-256 ハッシュ、`CTXBASE_OAUTH_SECRET`）。平文のオーナートークンがサーバー側に保存されることはありません
+   - Worker のデプロイ
 
-   ```bash
-   node scripts/hash-token.mjs <決めたトークン>
-   ```
+   完了時に、セットアップ画面の URL とオーナートークンが一度だけ表示されます。オーナートークンはパスワード管理ツールに保存してください。
 
-4. 設定 JSON を作ります。`presets/config.example.json` を土台に、agent の一覧と権限、トークンのハッシュを自分の内容に書き換えます。
+3. 表示された URL（`https://<あなたの Worker の URL>/setup`）をブラウザで開き、オーナートークンを入力します。初回はセットアップウィザードが始まります。
 
-5. シークレットを登録します。設定 JSON はファイルではなくシークレットとして渡します。
+   1. つなぐ AI を選ぶ
+   2. AI を順に接続する（接続は通信検知で自動判定されます）
+   3. 共有の範囲を決める（プリセット＋マトリクス）
+   4. 最初の一往復を体験する
 
-   ```bash
-   npx wrangler secret put CTXBASE_CONFIG      # 手順4の JSON を貼る
-   npx wrangler secret put CTXBASE_OAUTH_SECRET # ランダムな長い文字列
-   ```
+   完了後は、同じ /setup が管理画面になります（AI の追加・削除・失効、権限変更、禁止ワード、ルール編集、エクスポート）。
 
-6. デプロイします。
+4. AI アプリを接続します（docs/connect-*.md を参照）。接続に使う URL やコマンドは、ウィザードと管理画面が完成形で表示します。
 
-   ```bash
-   npm run deploy
-   ```
+## オーナートークンを忘れたら
 
-7. 動作確認をします。
+```bash
+npm run reset-owner-token
+```
 
-   ```bash
-   curl https://<あなたの Worker の URL>/health   # -> ok
-   ```
-
-8. AI アプリを接続します（docs/connect-*.md を参照）。
+記憶と設定には触れず、オーナートークンだけを再発行します（以前のトークンは使えなくなります）。新しいトークンは一度だけ表示されます。
 
 ## 運用メモ
 
-- 正本は R2 上の `spaces/*.md` です。手元への一括バックアップは `npm run pull`（環境変数 `CTXBASE_URL` と `CTXBASE_OWNER_TOKEN` が必要）。
-- 個人用の NG ワードは、設定 JSON の `extraBlockPatterns` にだけ追加してください（リポジトリにコミットしない）。
-- 運用ルールの文面を変える場合は、設定 JSON の `rulesText` に差し替え文面を入れます。
+- 実行時設定（AI 一覧・権限・禁止パターン・ルール文面）は R2 の `_system/config.json` に保存され、/setup からの変更は即時反映されます。再デプロイは要りません。
+- 正本は R2 上の `spaces/*.md` です。手元への一括バックアップは /setup の一括エクスポート、または `npm run pull`（環境変数 `CTXBASE_URL` と `CTXBASE_OWNER_TOKEN` が必要）。
+- 個人用の NG ワードは /setup の「禁止パターン」から追加してください（リポジトリにコミットされません）。
+
+## v0.1.x から移行する場合
+
+- 既存の `CTXBASE_CONFIG` シークレットはそのまま使えます（フォールバックとして読まれます）。/setup で最初に保存した時点で、設定は `_system/config.json` に移行します。
+- OAuth で素の `/mcp` に接続していた AI（v0.1.x の承認が残っているもの）は、v0.2 では接続できません。コネクタの URL を `/mcp/<agent-id>` に変えて再承認してください（単発の作業です）。
+- 記憶データ（`spaces/*.md`）には一切変更ありません。
+
+## 上級者向け：手動セットアップ（CI など）
+
+bootstrap を使わずに Secret を直接登録することもできます。
+
+1. R2 バケットを作成：`npx wrangler r2 bucket create ctxbase`
+2. オーナートークンを決め、`node scripts/hash-token.mjs <トークン>` でハッシュ化する
+3. Secret を登録する：
+   - `CTXBASE_OWNER_TOKEN_HASH`：手順2のハッシュ
+   - `CTXBASE_OAUTH_SECRET`：ランダムな長い文字列
+   - （旧方式の互換用）`CTXBASE_CONFIG`：`presets/config.example.json` を土台にした設定 JSON 全体。登録した場合も、AI の追加や権限変更は /setup から行えます
+4. `npm run deploy`
+5. `curl https://<あなたの Worker の URL>/health` で `ok` を確認する

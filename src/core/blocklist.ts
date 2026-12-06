@@ -24,6 +24,16 @@ export const DEFAULT_BLOCK_PATTERNS: BlockPattern[] = [
   { label: "マイナンバー形式", pattern: "\\b\\d{4}\\s?\\d{4}\\s?\\d{4}\\b" },
 ];
 
+/** Escape a literal phrase into a BlockPattern (v0.2). GUI-added phrases are
+ *  literals by default so operators never need regex knowledge; the phrase
+ *  is blocked when a write contains it verbatim. */
+export function literalPattern(text: string): BlockPattern {
+  return {
+    label: "カスタム禁止ワード",
+    pattern: text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+  };
+}
+
 export class Blocklist {
   private readonly patterns: { label: string; re: RegExp }[];
 

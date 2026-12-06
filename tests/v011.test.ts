@@ -50,7 +50,7 @@ test("per-agent URL: matching bearer token works", async () => {
 const worker = await makeWorker();
 const init = await rpcAt(worker, "/mcp/alice", 1, "initialize", { protocolVersion: "2025-03-26"}, "alice-token");
 assert.equal(init.status, 200);
-assert.equal(init.json.result.serverInfo.version, "0.1.1");
+assert.equal(init.json.result.serverInfo.version, "0.2.0");
 const rem = await rpcAt(
 worker,
 "/mcp/alice",
@@ -243,18 +243,16 @@ const right = await rpcAt(worker, "/mcp/bob", 1, "initialize", {}, accessToken);
 assert.equal(right.status, 200);
 });
 
-test("OAuth unbound: no option is preselected and approval without a choice is rejected", async () => {
+test("OAuth unbound: authorize is refused with guidance to the per-agent URL (v0.2)", async () => {
 const worker = await makeWorker();
 const verifier = "unbound-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
 const challenge = await pkceChallenge(verifier);
 const url = authorizeUrl({ code_challenge: challenge, code_challenge_method: "S256"});
 const form = await worker.fetch(new Request(url));
-assert.equal(form.status, 200);
+assert.equal(form.status, 400);
 const html = await form.text();
-assert.ok(html.includes("選択してください"));
-assert.ok(html.includes('<option value="" disabled selected>'));
-assert.ok(!html.includes('<option value="alice" selected'));
-assert.ok(!html.includes('<option value="bob" selected'));
+assert.ok(html.includes("/mcp/&lt;agent-id&gt;"));
+assert.ok(html.includes("/setup"));
 
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/authorize`, {
@@ -265,14 +263,14 @@ client_id: "client-1",
 redirect_uri: "https://client.example/callback",
 state: "st",
 code_challenge: challenge,
+agent_id: "alice",
 owner_token: "owner-token",
-// no agent_id at all
 }).toString(),
 redirect: "manual",
 }),
 );
 assert.equal(res.status, 400);
-assert.ok((await res.text()).includes("選択されていません"));
+assert.ok((await res.text()).includes("/mcp/&lt;agent-id&gt;"));
 });
 
 test("OAuth authorize: resource naming an unknown agent is rejected loudly", async () => {
@@ -350,7 +348,7 @@ new Request(`${ORIGIN}/setup/status`, { headers: { authorization: "Bearer owner-
 );
 assert.equal(res.status, 200);
 const json = (await res.json()) as any;
-assert.equal(json.version, "0.1.1");
+assert.equal(json.version, "0.2.0");
 const alice = json.agents.find((a: any) => a.id === "alice");
 const bob = json.agents.find((a: any) => a.id === "bob");
 assert.equal(alice.sharedRecorded, true);

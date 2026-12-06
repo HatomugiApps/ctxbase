@@ -5,22 +5,39 @@
 //   POST /mcp/<agent-id>                       per-agent MCP endpoint: the URL fixes the caller's
 //                                              provenance; mismatched credentials are a loud 401
 //   GET  /export                               owner-only full export (owner token only)
-//   GET  /setup , GET /setup/status            owner-only setup screen (v0.1.1)
+//   GET  /setup , GET /setup/status            owner setup screen + status JSON (v0.1.1, GUI in v0.2)
+//   POST /setup/login | /setup/logout          owner browser session (v0.2)
+//   POST /setup/agents | /setup/token-hash | /setup/config | /setup/revoke | /setup/blocktest
+//   GET  /setup/export                         owner-only export for the GUI (v0.2)
 //   GET  /.well-known/oauth-authorization-server
 //   GET  /.well-known/oauth-protected-resource[/mcp/<agent-id>]
 //   POST /oauth/register | GET,POST /oauth/authorize | POST /oauth/token
 //   GET  / , GET /health
+//
+// v0.2: configuration is resolved per request through a ConfigProvider
+// (R2 `_system/config.json` + legacy-secret fallback). Authentication
+// failures force one cache-bypassing reload before being answered, so a
+// credential created seconds earlier can never fail on a stale cache.
 
 import {
   MemoryService,
   StorageAppendExecutor,
   VERSION,
   type AppendExecutor,
+  type ArchiveOptions,
+  type CtxbaseConfig,
   type Entry,
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
-import { isOwnerToken, parseConfig, resolveIdentity, type WorkerDeps } from "./config.js";
+import {
+  StaticConfigProvider,
+  StorageConfigProvider,
+  resolveIdentity,
+  type ConfigProvider,
+  type WorkerDeps,
+} from "./config.js";
+import { isOwnerToken } from "./config.js";
 import { handleMcp } from "./mcp.js";
 import {
   authorizationServerMetadata,
@@ -30,7 +47,19 @@ import {
   handleToken,
   protectedResourceMetadata,
 } from "./oauth.js";
-import { handleSetupPage, handleSetupStatus } from "./setup.js";
+import {
+  handleSetupAgents,
+  handleSetupBlocktest,
+  handleSetupConfig,
+  handleSetupExport,
+  handleSetupLogin,
+  handleSetupLogout,
+  handleSetupPage,
+  handleSetupRevoke,
+  handleSetupStatus,
+  handleSetupTokenHash,
+  type SetupContext,
+} from "./setup.js";
 import { R2Storage } from "./r2-storage.js";
 
 const MCP_AGENT_PATH_RE = /^\/mcp\/([a-z0-9][a-z0-9-]*)$/;
@@ -40,24 +69,33 @@ export { SectionAppender };
 
 export interface Env {
   CTXBASE_R2: R2Bucket;
-  /** JSON string of CtxbaseConfig (store as a secret). */
-  CTXBASE_CONFIG: string;
+  /** v0.2: SHA-256 hex of the owner token (secret). Preferred owner root. */
+  CTXBASE_OWNER_TOKEN_HASH?: string;
+  /** Legacy (v0.1.x) combined config JSON secret. Still read as the
+   *  migration fallback until the owner saves settings from the GUI. */
+  CTXBASE_CONFIG?: string;
   /** HMAC secret for OAuth codes/tokens (store as a secret). */
   CTXBASE_OAUTH_SECRET: string;
   /** Optional Durable Object namespace for per-section append serialization. */
   SECTION_APPENDER?: DurableObjectNamespace;
 }
 
-/** Routes appends through the per-section Durable Object (see append-do.ts). */
+/** Routes appends through the per-section Durable Object (see append-do.ts).
+ *  The current archive settings travel with each append job (v0.2), so GUI
+ *  edits apply to the DO path immediately as well. */
 class DoAppendExecutor implements AppendExecutor {
-  constructor(private readonly ns: DurableObjectNamespace) {}
+  constructor(
+    private readonly ns: DurableObjectNamespace,
+    private readonly getArchive?: () => Promise<ArchiveOptions>,
+  ) {}
 
   async append(section: string, entry: Entry): Promise<{ rotated: boolean }> {
     const stub = this.ns.get(this.ns.idFromName(section));
+    const archive = this.getArchive ? await this.getArchive() : undefined;
     const res = await stub.fetch("https://append.internal/", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ section, entry }),
+      body: JSON.stringify({ section, entry, archive }),
     });
     if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
     return (await res.json()) as { rotated: boolean };
@@ -70,13 +108,39 @@ export interface WorkerHandle {
 
 export function createWorker(deps: {
   storage: StoragePort;
-  config: WorkerDeps["config"];
+  config?: CtxbaseConfig;
+  configProvider?: ConfigProvider;
   oauthSecret: string;
   appends?: AppendExecutor;
 }): WorkerHandle {
-  const workerDeps: WorkerDeps = { config: deps.config, oauthSecret: deps.oauthSecret };
-  const appends = deps.appends ?? new StorageAppendExecutor(deps.storage, deps.config.archive);
-  const service = new MemoryService(deps.storage, deps.config, appends);
+  const provider: ConfigProvider =
+    deps.configProvider ?? new StaticConfigProvider(deps.config as CtxbaseConfig, deps.storage);
+  const appends: AppendExecutor =
+    deps.appends ??
+    new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
+
+  interface RequestContext {
+    config: CtxbaseConfig;
+    workerDeps: WorkerDeps;
+    service: MemoryService;
+    setup: SetupContext;
+  }
+
+  async function buildContext(force = false): Promise<RequestContext> {
+    const config = await provider.get(force);
+    const workerDeps: WorkerDeps = {
+      config,
+      oauthSecret: deps.oauthSecret,
+      recordSeen: (agentId) => provider.status.recordSeen(agentId),
+    };
+    const service = new MemoryService(deps.storage, config, appends);
+    return {
+      config,
+      workerDeps,
+      service,
+      setup: { deps: workerDeps, provider, service },
+    };
+  }
 
   /**
    * Shared MCP route handler. When `boundAgent` is set (per-agent URL), the
@@ -85,9 +149,25 @@ export function createWorker(deps: {
    * the owner token — is a 401 with an explicit mismatch message, never a
    * silent fallback to the credential's own identity.
    */
-  async function mcpRoute(request: Request, origin: string, boundAgent: string | null): Promise<Response> {
+  async function mcpRoute(
+    request: Request,
+    origin: string,
+    boundAgent: string | null,
+    initial: RequestContext,
+  ): Promise<Response> {
     const nowSeconds = Math.floor(Date.now() / 1000);
-    const identity = await resolveIdentity(request, workerDeps, nowSeconds);
+    let ctx = initial;
+    let identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
+    if (!identity) {
+      // A credential created moments ago (GUI token issue / config save in
+      // another isolate) must not fail on this isolate's stale cache:
+      // reload once, bypassing the cache, before answering 401.
+      const fresh = await buildContext(true);
+      if (fresh.config !== ctx.config) {
+        ctx = fresh;
+        identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
+      }
+    }
     const metadataPath = boundAgent
       ? `/.well-known/oauth-protected-resource/mcp/${boundAgent}`
       : "/.well-known/oauth-protected-resource";
@@ -113,36 +193,91 @@ export function createWorker(deps: {
         },
       );
     }
-    return await handleMcp(request, service, identity);
+    // Connection detection for the setup GUI: a successful initialize or
+    // tools/list marks the agent as seen — no test write is ever required.
+    let method: string | null = null;
+    try {
+      const probe = (await request.clone().json()) as { method?: unknown };
+      if (typeof probe.method === "string") method = probe.method;
+    } catch {
+      // unparseable bodies are handleMcp's problem, not the heartbeat's
+    }
+    const res = await handleMcp(request, ctx.service, identity);
+    if (
+      res.status === 200 &&
+      identity.role === "agent" &&
+      (method === "initialize" || method === "tools/list")
+    ) {
+      await provider.status.recordSeen(identity.id);
+    }
+    return res;
   }
 
   async function fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const origin = url.origin;
     try {
+      const ctx = await buildContext();
+      const agentExists = (c: RequestContext, id: string) => c.config.agents.some((a) => a.id === id);
+
       const mcpAgent = MCP_AGENT_PATH_RE.exec(url.pathname);
       if (mcpAgent) {
         const agentId = mcpAgent[1] as string;
-        if (!workerDeps.config.agents.some((a) => a.id === agentId)) {
-          return new Response("not found", { status: 404 });
+        if (!agentExists(ctx, agentId)) {
+          const fresh = await buildContext(true);
+          if (!agentExists(fresh, agentId)) return new Response("not found", { status: 404 });
+          return await mcpRoute(request, origin, agentId, fresh);
         }
-        return await mcpRoute(request, origin, agentId);
+        return await mcpRoute(request, origin, agentId, ctx);
       }
       const resourceAgent = RESOURCE_AGENT_PATH_RE.exec(url.pathname);
       if (resourceAgent) {
         const agentId = resourceAgent[1] as string;
-        if (!workerDeps.config.agents.some((a) => a.id === agentId)) {
-          return new Response("not found", { status: 404 });
+        if (!agentExists(ctx, agentId)) {
+          const fresh = await buildContext(true);
+          if (!agentExists(fresh, agentId)) return new Response("not found", { status: 404 });
         }
         return Response.json(protectedResourceMetadata(origin, agentId));
       }
       if (url.pathname === "/setup") {
         if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupPage(request, workerDeps);
+        return await handleSetupPage(request, ctx.setup);
       }
       if (url.pathname === "/setup/status") {
         if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupStatus(request, workerDeps, service);
+        return await handleSetupStatus(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/login") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupLogin(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/logout") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupLogout(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/agents") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupAgents(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/token-hash") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupTokenHash(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/config") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupConfig(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/revoke") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupRevoke(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/blocktest") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupBlocktest(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/export") {
+        if (request.method !== "GET") return new Response("not found", { status: 404 });
+        return await handleSetupExport(request, ctx.setup);
       }
       switch (url.pathname) {
         case "/":
@@ -160,22 +295,22 @@ export function createWorker(deps: {
           if (request.method !== "POST") break;
           return await handleRegister(request);
         case "/oauth/authorize":
-          if (request.method === "GET") return await handleAuthorizeGet(request, workerDeps);
-          if (request.method === "POST") return await handleAuthorizePost(request, workerDeps);
+          if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps);
+          if (request.method === "POST") return await handleAuthorizePost(request, ctx.workerDeps);
           break;
         case "/oauth/token":
           if (request.method !== "POST") break;
-          return await handleToken(request, workerDeps);
+          return await handleToken(request, ctx.workerDeps);
         case "/mcp":
-          return await mcpRoute(request, origin, null);
+          return await mcpRoute(request, origin, null, ctx);
         case "/export": {
           if (request.method !== "GET") break;
           // Owner token only: OAuth access tokens and agent tokens are refused,
           // so /export can never become an ACL bypass for connected AIs.
-          if (!(await isOwnerToken(request, workerDeps))) {
+          if (!(await isOwnerToken(request, ctx.workerDeps))) {
             return new Response("forbidden", { status: 403 });
           }
-          const files = await service.exportAll();
+          const files = await ctx.service.exportAll();
           return Response.json({ exportedAt: new Date().toISOString(), files });
         }
       }
@@ -193,14 +328,17 @@ export function createWorker(deps: {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const config = parseConfig(env.CTXBASE_CONFIG);
     const storage = new R2Storage(env.CTXBASE_R2);
+    const provider = new StorageConfigProvider(storage, {
+      legacyConfigJson: env.CTXBASE_CONFIG ?? null,
+      ownerTokenHash: env.CTXBASE_OWNER_TOKEN_HASH ?? null,
+    });
     const appends = env.SECTION_APPENDER
-      ? new DoAppendExecutor(env.SECTION_APPENDER)
-      : new StorageAppendExecutor(storage, config.archive);
+      ? new DoAppendExecutor(env.SECTION_APPENDER, async () => (await provider.get()).archive)
+      : undefined;
     const worker = createWorker({
       storage,
-      config,
+      configProvider: provider,
       oauthSecret: env.CTXBASE_OAUTH_SECRET,
       appends,
     });

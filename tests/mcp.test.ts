@@ -131,16 +131,18 @@ test("OAuth flow: register -> owner-approved authorize -> token (PKCE) -> MCP ca
   authUrl.searchParams.set("state", "st1");
   authUrl.searchParams.set("code_challenge", challenge);
   authUrl.searchParams.set("code_challenge_method", "S256");
+  // v0.2: OAuth is only available through the per-agent URL (resource binding).
+  authUrl.searchParams.set("resource", `${ORIGIN}/mcp/bob`);
   const form = await worker.fetch(new Request(authUrl));
   assert.equal(form.status, 200);
-  assert.ok((await form.text()).includes("alice"));
+  assert.ok((await form.text()).includes("bob"));
 
   const approveBody = new URLSearchParams({
     client_id,
     redirect_uri: "https://client.example/callback",
     state: "st1",
     code_challenge: challenge,
-    agent_id: "bob",
+    resource: `${ORIGIN}/mcp/bob`,
     owner_token: "owner-token",
   });
   const approve = await worker.fetch(

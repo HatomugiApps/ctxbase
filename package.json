@@ -1,1 +1,25 @@
-{"description":"ctxbase (AI共有記憶パッケージ v0.1) — セルフホスト型のガードレール付き共有記憶サーバー (remote MCP server)","devDependencies":{"@cloudflare/workers-types":"^4.20251201.0","@types/node":"^22.20.7","typescript":"^5.7.0","wrangler":"^3.99.0"},"license":"Apache-2.0","name":"ctxbase","private":true,"scripts":{"build":"tsc","deploy":"wrangler deploy","dev":"wrangler dev","pull":"node scripts/pull.mjs","smoke":"npm run build && node scripts/smoke.mjs","test":"npm run build && node --test dist/tests/*.test.js","typecheck":"tsc --noEmit"},"type":"module","version":"0.1.1"}
+{
+ "description": "ctxbase (AI共有記憶パッケージ v0.2) — セルフホスト型のガードレール付き共有記憶サーバー (remote MCP server)",
+ "devDependencies": {
+  "@cloudflare/workers-types": "^4.20251201.0",
+  "@types/node": "^22.20.7",
+  "typescript": "^5.7.0",
+  "wrangler": "^3.99.0"
+ },
+ "license": "Apache-2.0",
+ "name": "ctxbase",
+ "private": true,
+ "scripts": {
+  "build": "tsc",
+  "deploy": "wrangler deploy",
+  "dev": "wrangler dev",
+  "pull": "node scripts/pull.mjs",
+  "smoke": "npm run build && node scripts/smoke.mjs",
+  "test": "npm run build && node --test dist/tests/*.test.js",
+  "typecheck": "tsc --noEmit",
+  "bootstrap": "node scripts/bootstrap.mjs",
+  "reset-owner-token": "node scripts/reset-owner-token.mjs"
+ },
+ "type": "module",
+ "version": "0.2.0"
+}

@@ -1,7 +1,7 @@
 // ctxbase core: shared types and errors. Platform-independent (no Workers APIs).
 
 /** Implementation version, surfaced in MCP serverInfo and the root banner. */
-export const VERSION = "0.1.1";
+export const VERSION = "0.2.0";
 
 /** Identity of a connected AI agent, always fixed by the server from credentials. */
 export interface AgentIdentity {
@@ -13,8 +13,18 @@ export interface AgentIdentity {
  *  `inbox` and `agent-<id>` sections have additional structural rules (see acl.ts). */
 export interface AgentConfig {
   id: string;
+  /** Human-facing label shown in the setup GUI (defaults to the id). */
+  label?: string;
+  /** Which connection flow the setup GUI presents for this agent. A hint for
+   *  the UI only — authentication itself accepts either credential kind. */
+  authKind?: "oauth" | "bearer";
   /** SHA-256 hex of the agent's individual Bearer token. Plaintext tokens are never stored. */
   tokenSha256?: string;
+  /** OAuth revocation counter (v0.2). Access/refresh tokens carry the epoch
+   *  they were issued under; bumping it invalidates every OAuth token for
+   *  this agent at once. Bearer tokens are unaffected (revoke = replace or
+   *  remove the hash). */
+  tokenEpoch?: number;
   read: string[];
   write: string[];
 }
@@ -42,10 +52,37 @@ export interface CtxbaseConfig {
   archive: ArchiveOptions;
   /** Additional block patterns merged over the built-in generic list (2-layer design). */
   extraBlockPatterns?: BlockPattern[];
+  /** Literal phrases (v0.2, added from the setup GUI) that are blocked when a
+   *  write contains them verbatim. Converted to escaped regexes at check time. */
+  extraBlockLiterals?: string[];
   /** Override for the operating rules bundled into read_context responses. */
   rulesText?: string;
   /** Max characters accepted in one remember call. */
   maxEntryChars?: number;
+}
+
+/**
+ * Runtime (operator-editable) configuration, stored at `_system/config.json`
+ * in the same bucket as the memory files (v0.2). The key lives outside
+ * `spaces/`, and section names can never contain `_` or `/`, so no connected
+ * AI can reach this object through the MCP tools — structurally, not by ACL.
+ * The owner credential is NOT part of this object: the owner token hash and
+ * the OAuth signing secret stay in Worker secrets, so rewriting this file
+ * can never grant owner rights.
+ */
+export interface SystemConfig {
+  agents: AgentConfig[];
+  /** Sections known to the setup GUI, including ones with no file yet. */
+  knownSections: string[];
+  archive: ArchiveOptions;
+  extraBlockPatterns?: BlockPattern[];
+  extraBlockLiterals?: string[];
+  /** Custom operating rules (the mandatory server notice is always added
+   *  on top of this; see rules.ts MANDATORY_RULES). Null/absent = standard. */
+  rulesText?: string;
+  maxEntryChars?: number;
+  /** Set once the owner has finished (or dismissed) the setup wizard. */
+  onboardingCompleted?: boolean;
 }
 
 export const DEFAULT_ARCHIVE: ArchiveOptions = {

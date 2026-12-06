@@ -66,7 +66,7 @@ check("unauthenticated /mcp is 401", noAuth.status === 401);
 
 const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
 check("initialize", init.json?.result?.serverInfo?.name === "ctxbase");
-check("server version is 0.1.1", init.json?.result?.serverInfo?.version === "0.1.1", init.json?.result?.serverInfo?.version ?? "");
+check("server version is 0.2.0", init.json?.result?.serverInfo?.version === "0.2.0", init.json?.result?.serverInfo?.version ?? "");
 check(
   "initialize instructions declare the caller's identity (feature C)",
   (init.json?.result?.instructions ?? "").includes("via: claude-code として接続しています"),
@@ -126,6 +126,25 @@ check(
   setupStatus.status === 200 &&
     Array.isArray(setupJson?.agents) &&
     setupJson.agents.some((a) => a.id === "claude-code" && a.sharedRecorded === true),
+);
+
+// v0.2: OAuth through the bare /mcp endpoint is refused with guidance.
+const unbound = await fetch(
+  `${base}/oauth/authorize?response_type=code&client_id=c1&redirect_uri=${encodeURIComponent(
+    "https://client.example/callback",
+  )}&code_challenge=abc&code_challenge_method=S256`,
+);
+const unboundText = await unbound.text();
+check(
+  "OAuth authorize without a per-agent URL is refused with guidance",
+  unbound.status === 400 && unboundText.includes("/setup"),
+  String(unbound.status),
+);
+
+// v0.2: connection detection is by MCP traffic (lastSeenAt), not test writes.
+check(
+  "/setup/status marks the agent connected via lastSeenAt",
+  setupJson.agents.some((a) => a.id === "claude-code" && a.connected === true && typeof a.lastSeenAt === "string"),
 );
 
 server.close();

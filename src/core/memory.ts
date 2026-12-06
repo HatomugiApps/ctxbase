@@ -2,9 +2,9 @@
 // plus the owner export, implemented purely against StoragePort.
 
 import { assertWritable, canRead, readableSections, validateSectionName } from "./acl.js";
-import { Blocklist } from "./blocklist.js";
+import { Blocklist, literalPattern } from "./blocklist.js";
 import { applyAppend, formatEntry, parseFile, type Entry } from "./markdown.js";
-import { DEFAULT_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
+import { DEFAULT_RULES, MANDATORY_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
 import { archiveKey, archivePrefix, sectionKey, type StoragePort } from "./storage.js";
 import { KeyedMutex } from "./mutex.js";
 import {
@@ -26,15 +26,19 @@ export interface AppendExecutor {
 export class StorageAppendExecutor implements AppendExecutor {
   constructor(
     private readonly storage: StoragePort,
-    private readonly archive: ArchiveOptions,
+    /** Fixed options, or a getter resolved per append (v0.2: archive settings
+     *  are GUI-editable at runtime, so a long-lived executor must not capture
+     *  a stale copy). */
+    private readonly archive: ArchiveOptions | (() => ArchiveOptions | Promise<ArchiveOptions>),
     private readonly mutex: KeyedMutex = new KeyedMutex(),
   ) {}
 
   async append(section: string, entry: Entry): Promise<{ rotated: boolean }> {
+    const archive = typeof this.archive === "function" ? await this.archive() : this.archive;
     return this.mutex.runExclusive(section, async () => {
       const key = sectionKey(section);
       const current = await this.storage.get(key);
-      const res = applyAppend(current, section, entry, this.archive);
+      const res = applyAppend(current, section, entry, archive);
       await this.storage.put(key, res.nextCurrent);
       if (res.archiveChunk) {
         const ym = entry.at.slice(0, 7);
@@ -72,7 +76,10 @@ export class MemoryService {
     private readonly appends: AppendExecutor,
     private readonly now: () => Date = () => new Date(),
   ) {
-    this.blocklist = new Blocklist(config.extraBlockPatterns ?? []);
+    this.blocklist = new Blocklist([
+      ...(config.extraBlockPatterns ?? []),
+      ...(config.extraBlockLiterals ?? []).filter((s) => s.length > 0).map(literalPattern),
+    ]);
     this.rulesText = config.rulesText ?? DEFAULT_RULES;
     this.maxEntryChars = config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS;
   }
@@ -97,7 +104,9 @@ export class MemoryService {
     const readable = readableSections(agent, config, existing);
     // The identity declaration always comes first: the caller should know
     // under which provenance its writes will be stamped before anything else.
-    const parts: string[] = [identityDeclaration(agent.id), this.rulesText];
+    // The server-fixed mandatory notice follows; it is not part of the
+    // editable rules text and cannot be configured away.
+    const parts: string[] = [identityDeclaration(agent.id), MANDATORY_RULES, this.rulesText];
     for (const section of readable) {
       const content = await this.storage.get(sectionKey(section));
       if (content === null) continue;
@@ -172,15 +181,24 @@ export class MemoryService {
   }
 
   /**
+   * All entries of a section's current file, oldest first. Used by the
+   * owner-only /setup endpoints; performs no ACL check itself, so callers
+   * must authenticate the owner before calling.
+   */
+  async sectionEntries(section: string): Promise<Entry[]> {
+    validateSectionName(section);
+    const content = await this.storage.get(sectionKey(section));
+    if (content === null) return [];
+    return parseFile(content).entries;
+  }
+
+  /**
    * Newest `limit` entries of a section's current file, oldest first.
    * Used by the owner-only /setup status endpoint; performs no ACL check
    * itself, so callers must authenticate the owner before calling.
    */
   async recentEntries(section: string, limit = 20): Promise<Entry[]> {
-    validateSectionName(section);
-    const content = await this.storage.get(sectionKey(section));
-    if (content === null) return [];
-    return parseFile(content).entries.slice(-limit);
+    return (await this.sectionEntries(section)).slice(-limit);
   }
 
   /** Owner-only full export: every stored file (current + archives), raw. */

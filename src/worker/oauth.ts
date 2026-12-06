@@ -1,28 +1,44 @@
-// OAuth 2.1 authorization-server endpoints (v0.1, stateless design).
+// OAuth 2.1 authorization-server endpoints (stateless design).
 //
 // Flow: dynamic client registration -> /oauth/authorize (owner approves by
-// entering the owner token and choosing which agent the client acts as) ->
-// /oauth/token (authorization code + PKCE S256) -> signed access token.
+// entering the owner token; the agent is fixed by the per-agent connection
+// URL) -> /oauth/token (authorization code + PKCE S256) -> signed access
+// token + signed refresh token.
 //
 // Codes and tokens are HMAC-signed blobs (see core/auth.ts); the server
 // stores nothing. Limitations of this design are documented in docs/spec.md:
-// registrations are not persisted, and there are no refresh tokens.
+// registrations are not persisted.
 //
 // v0.1.1: when the client connected through a per-agent endpoint
 // (/mcp/<agent-id>), the authorization request's `resource` parameter binds
 // the issued token to that agent — the approval screen shows the identity
 // as fixed instead of offering a choice (see resolveBoundAgent).
+//
+// v0.2: unbound authorization (plain /mcp) is refused outright — the OAuth
+// path exists only through per-agent URLs, so there is no screen on which a
+// human can pick the wrong agent. Access tokens (1h) now come with signed
+// refresh tokens (30 days) bound to the agent's tokenEpoch; bumping the
+// epoch in the owner GUI revokes both at once.
 
 import {
+  REFRESH_TOKEN_TTL_SECONDS,
   constantTimeEqual,
   issueAccessToken,
   issueAuthCode,
+  issueRefreshToken,
   randomToken,
   readAuthCode,
+  readRefreshToken,
   sha256Hex,
   verifyPkce,
 } from "../core/index.js";
 import type { WorkerDeps } from "./config.js";
+import { hasOwnerSession, ownerSessionSetCookie } from "./session.js";
+
+/** Guidance shown when an OAuth client arrives without an agent binding. */
+export const UNBOUND_OAUTH_MESSAGE =
+  "OAuth での接続には、アプリ専用の接続 URL（/mcp/<agent-id>）が必要です。" +
+  "オーナーの /setup 画面で接続したい AI の専用 URL をコピーし、アプリ側のコネクタ URL に設定してから接続し直してください。";
 
 function esc(s: string): string {
   return s
@@ -163,7 +179,7 @@ export function authorizationServerMetadata(origin: string): Record<string, unkn
     token_endpoint: `${origin}/oauth/token`,
     registration_endpoint: `${origin}/oauth/register`,
     response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     scopes_supported: ["mcp"],
     token_endpoint_auth_methods_supported: ["none"],
@@ -244,7 +260,7 @@ export async function handleRegister(request: Request): Promise<Response> {
       client_id: `ctxbase-${randomToken(12)}`,
       client_id_issued_at: Math.floor(Date.now() / 1000),
       redirect_uris: redirectUris,
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
     },
@@ -267,6 +283,12 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   if (binding.error) {
     return errorResponse(400, `invalid authorization request: ${binding.error}`);
   }
+  if (!binding.agent) {
+    // v0.2: OAuth requires the per-agent URL. There is deliberately no
+    // screen on which a human chooses which agent a client acts as — that
+    // choice is where the v0.1 provenance mix-up happened.
+    return errorResponse(400, UNBOUND_OAUTH_MESSAGE);
+  }
   const hidden = `
   <input type="hidden" name="client_id" value="${esc(clientId)}">
   <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
@@ -274,27 +296,17 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   <input type="hidden" name="code_challenge" value="${esc(challenge)}">
   <input type="hidden" name="resource" value="${esc(p.get("resource") ?? "")}">
   <input type="hidden" name="agent" value="${esc(p.get("agent") ?? "")}">`;
-  let identityBlock: string;
-  if (binding.agent) {
-    // Bound by the connection URL: the agent is fixed here and shown, not chosen.
-    identityBlock = `<div class="notice">
+  // Bound by the connection URL: the agent is fixed here and shown, not chosen.
+  // Owner authentication: a browser that already holds the owner session
+  // (from /setup or a previous approval) skips the token field entirely —
+  // the consent click remains, the typing does not.
+  const sessionAuthed = await hasOwnerSession(request, deps.oauthSecret);
+  const identityBlock = `<div class="notice">
 <p><strong>この接続は <code>${esc(binding.agent)}</code> として記録されます。</strong></p>
 <p>名乗りは接続 URL（<code>/mcp/${esc(binding.agent)}</code>）から決まります。この画面では変更できません。別の AI として接続したい場合は、その AI 用の URL から接続し直してください。</p>
-<p>承認はオーナーのみが行えます。オーナートークンを入力してください。</p>
+<p>承認はオーナーのみが行えます。${sessionAuthed ? "このブラウザはオーナーとしてサインイン済みです。" : "オーナートークンを入力してください。"}</p>
 </div>`;
-  } else {
-    // Unbound (plain /mcp): the owner picks the agent, but nothing is
-    // preselected — submitting without an explicit choice is rejected.
-    const options = deps.config.agents
-      .map((a) => `<option value="${esc(a.id)}">${esc(a.id)}</option>`)
-      .join("");
-    identityBlock = `<p class="intro">承認はオーナーのみが行えます。オーナートークンを入力し、このクライアントに名乗らせる AI を選んでください。</p>
-  <label class="field"><span class="field-label">AI</span>
-    <select name="agent_id" required><option value="" disabled selected>選択してください</option>${options}</select></label>`;
-  }
-  const summaryAgent = binding.agent
-    ? `<code>${esc(binding.agent)}</code>（接続 URL で固定）`
-    : "この画面で選択します";
+  const summaryAgent = `<code>${esc(binding.agent)}</code>（接続 URL で固定）`;
   const body = `  <div class="brand">ctxbase</div>
   <h1>ctxbase への接続を承認</h1>
   <p class="lead">クライアント <code>${esc(clientId)}</code> が共有記憶に接続しようとしています。</p>
@@ -309,8 +321,10 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   </section>
   <form method="post" action="/oauth/authorize">${hidden}
 ${identityBlock}
-    <label class="field"><span class="field-label">オーナートークン</span>
-      <input type="password" name="owner_token" autocomplete="off"></label>
+${sessionAuthed
+    ? `    <input type="hidden" name="owner_session" value="1">`
+    : `    <label class="field"><span class="field-label">オーナートークン</span>
+      <input type="password" name="owner_token" autocomplete="current-password"></label>`}
     <button type="submit">承認する</button>
   </form>
   <p class="footnote">承認すると、このクライアントは上記の AI として共有記憶を読み書きできるようになります。</p>`;
@@ -327,9 +341,18 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
   const challenge = String(form.get("code_challenge") ?? "");
   const ownerToken = String(form.get("owner_token") ?? "");
   if (!validRedirectUri(redirectUri)) return errorResponse(400, "invalid redirect_uri");
-  const hash = await sha256Hex(ownerToken);
-  if (!constantTimeEqual(hash, deps.config.ownerTokenSha256)) {
-    return errorResponse(403, "owner authentication failed");
+  // Owner authentication: the session cookie (this browser typed the token
+  // once before) or the token itself. The consent click is always required.
+  const viaSession =
+    String(form.get("owner_session") ?? "") === "1" &&
+    (await hasOwnerSession(request, deps.oauthSecret));
+  let viaToken = false;
+  if (!viaSession) {
+    const hash = await sha256Hex(ownerToken);
+    viaToken = constantTimeEqual(hash, deps.config.ownerTokenSha256);
+    if (!viaToken) {
+      return errorResponse(403, "owner authentication failed");
+    }
   }
   // Re-derive the binding from the carried resource/agent fields. When the
   // request is bound, any agent_id in the form is ignored — the URL decided.
@@ -343,21 +366,8 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
     deps,
   );
   if (binding.error) return errorResponse(400, binding.error);
-  let agentId: string;
-  if (binding.agent) {
-    agentId = binding.agent;
-  } else {
-    agentId = String(form.get("agent_id") ?? "");
-    if (!agentId) {
-      return errorResponse(
-        400,
-        "agent が選択されていません。承認画面で、このクライアントに名乗らせる AI を選んでください。",
-      );
-    }
-    if (!deps.config.agents.some((a) => a.id === agentId)) {
-      return errorResponse(400, "unknown agent");
-    }
-  }
+  if (!binding.agent) return errorResponse(400, UNBOUND_OAUTH_MESSAGE);
+  const agentId = binding.agent;
   const now = Math.floor(Date.now() / 1000);
   const code = await issueAuthCode(
     { sub: agentId, exp: now + 300, clientId, redirectUri, codeChallenge: challenge },
@@ -366,19 +376,68 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
   if (state) target.searchParams.set("state", state);
-  return Response.redirect(target.toString(), 302);
+  const headers = new Headers({ location: target.toString() });
+  if (viaToken) {
+    // Typing the token once signs this browser in (same session as /setup),
+    // so later approvals from this browser need only the consent click.
+    headers.append("set-cookie", await ownerSessionSetCookie(deps.oauthSecret));
+  }
+  return new Response(null, { status: 302, headers });
+}
+
+async function issueTokenPair(
+  deps: WorkerDeps,
+  agentId: string,
+  now: number,
+): Promise<Response> {
+  const agent = deps.config.agents.find((a) => a.id === agentId);
+  if (!agent) return Response.json({ error: "invalid_grant" }, { status: 400 });
+  const epoch = agent.tokenEpoch ?? 0;
+  const accessToken = await issueAccessToken(agentId, deps.oauthSecret, now, 3600, epoch);
+  const refreshToken = await issueRefreshToken(agentId, deps.oauthSecret, now, epoch);
+  if (deps.recordSeen) {
+    try {
+      await deps.recordSeen(agentId);
+    } catch {
+      // heartbeat only; never fail a token issuance over it
+    }
+  }
+  return Response.json({
+    access_token: accessToken,
+    token_type: "Bearer",
+    expires_in: 3600,
+    refresh_token: refreshToken,
+    refresh_expires_in: REFRESH_TOKEN_TTL_SECONDS,
+    scope: "mcp",
+  });
 }
 
 export async function handleToken(request: Request, deps: WorkerDeps): Promise<Response> {
   const form = await request.formData();
-  if (String(form.get("grant_type") ?? "") !== "authorization_code") {
+  const grantType = String(form.get("grant_type") ?? "");
+  const now = Math.floor(Date.now() / 1000);
+
+  if (grantType === "refresh_token") {
+    const presented = String(form.get("refresh_token") ?? "");
+    const parsed = await readRefreshToken(presented, deps.oauthSecret, now);
+    if (!parsed) return Response.json({ error: "invalid_grant" }, { status: 400 });
+    const agent = deps.config.agents.find((a) => a.id === parsed.agentId);
+    if (!agent) return Response.json({ error: "invalid_grant" }, { status: 400 });
+    // Revocation check: a tokenEpoch bump in the GUI kills every refresh
+    // token issued under the older epoch, immediately and structurally.
+    if (parsed.epoch !== (agent.tokenEpoch ?? 0)) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    return issueTokenPair(deps, parsed.agentId, now);
+  }
+
+  if (grantType !== "authorization_code") {
     return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
   }
   const code = String(form.get("code") ?? "");
   const redirectUri = String(form.get("redirect_uri") ?? "");
   const clientId = String(form.get("client_id") ?? "");
   const verifier = String(form.get("code_verifier") ?? "");
-  const now = Math.floor(Date.now() / 1000);
   const payload = await readAuthCode(code, deps.oauthSecret, now);
   if (!payload) return Response.json({ error: "invalid_grant" }, { status: 400 });
   if (payload.redirectUri !== redirectUri || payload.clientId !== clientId) {
@@ -387,11 +446,5 @@ export async function handleToken(request: Request, deps: WorkerDeps): Promise<R
   if (!(await verifyPkce(verifier, payload.codeChallenge))) {
     return Response.json({ error: "invalid_grant" }, { status: 400 });
   }
-  const accessToken = await issueAccessToken(payload.sub, deps.oauthSecret, now);
-  return Response.json({
-    access_token: accessToken,
-    token_type: "Bearer",
-    expires_in: 3600,
-    scope: "mcp",
-  });
+  return issueTokenPair(deps, payload.sub, now);
 }

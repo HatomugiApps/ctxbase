@@ -5,27 +5,28 @@
 ## 手順
 
 1. 自分の ctxbase をデプロイしておく（[self-host.md](self-host.md)）。
-2. Gemini CLI の MCP 設定（`settings.json` の `mcpServers`）に、リモートサーバーとして登録する。
+2. `/setup`（管理画面）で対象の AI（例：`gemini-cli`）の「接続用コマンドを生成する」を押すと、トークン入りの設定スニペットが表示されます。それを Gemini CLI の MCP 設定（`settings.json` の `mcpServers`）に貼ります。
 
    ```json
    {
      "mcpServers": {
        "ctxbase": {
-         "httpUrl": "https://<あなたの Worker の URL>/mcp",
+         "httpUrl": "https://<あなたの Worker の URL>/mcp/gemini-cli",
          "headers": {
-           "Authorization": "Bearer <gemini-cli 用に発行したトークン>"
+           "Authorization": "Bearer <表示されたトークン>"
          }
        }
      }
    }
    ```
 
-3. トークンは、設定 JSON の `agents` に登録した該当 agent（例：`gemini-cli`）のものを使う。出所はこのトークンからサーバーが決める。
-4. 起動後の確認は、Gemini CLI に「ctxbase に『接続テストOK（gemini-cli）』と覚えておいて」と頼むのが確実。サーバー側の記録に、その追記が `via: gemini-cli` で付けば完了（起動しただけでは記録は増えない）。
+   トークンはブラウザで生成され、サーバーにはハッシュしか送られません。平文の表示は一度だけです。出所はこのトークンからサーバーが決めます。
+
+3. 接続の確認は `/setup` 画面で自動判定されます（対象の AI が「接続済み」になれば完了）。テスト用の書き込みは不要です。
 
 ## つまずき対処
 
-- 401 になる：トークンのハッシュが設定 JSON の `tokenSha256` と一致しているか（`node scripts/hash-token.mjs <トークン>` で再計算して比べる）。
+- 401 になる：`/setup` で「トークンを再発行する」を行い、表示されるスニペットで設定し直すのが確実です（再発行すると以前のトークンは使えなくなります）。
 - トークンの取り違えをエラーで分かるようにしたい：URL を `https://<あなたの Worker の URL>/mcp/gemini-cli` にすると、その agent のトークン以外は 401（agent_mismatch）で明示的に拒否される。黙って別の AI の名乗りで書き込まれることはない。
 
 ## 動作確認スナップショット

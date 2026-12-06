@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./system-config.js";
 export * from "./storage.js";
 export * from "./markdown.js";
 export * from "./acl.js";

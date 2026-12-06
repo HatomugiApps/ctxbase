@@ -104,8 +104,16 @@ export async function readAuthCode(code: string, secret: string, nowSeconds: num
   return p as AuthCodePayload;
 }
 
-export async function issueAccessToken(agentId: string, secret: string, nowSeconds: number, ttlSeconds = 3600): Promise<string> {
-  return signBlob("ctxa1", { sub: agentId, exp: nowSeconds + ttlSeconds, scope: "mcp" }, secret);
+export async function issueAccessToken(
+  agentId: string,
+  secret: string,
+  nowSeconds: number,
+  ttlSeconds = 3600,
+  epoch?: number,
+): Promise<string> {
+  const payload: SignedPayload = { sub: agentId, exp: nowSeconds + ttlSeconds, scope: "mcp" };
+  if (epoch !== undefined) payload.epoch = epoch;
+  return signBlob("ctxa1", payload, secret);
 }
 
 export async function readAccessToken(token: string, secret: string, nowSeconds: number): Promise<string | null> {
@@ -113,8 +121,76 @@ export async function readAccessToken(token: string, secret: string, nowSeconds:
   return p ? p.sub : null;
 }
 
+/** Full access-token payload (v0.2), including the issuance epoch used for
+ *  GUI-driven revocation. Tokens issued before v0.2 carry no epoch (= 0). */
+export async function readAccessTokenPayload(
+  token: string,
+  secret: string,
+  nowSeconds: number,
+): Promise<SignedPayload | null> {
+  return verifyBlob("ctxa1", token, secret, nowSeconds);
+}
+
+export function tokenEpochOf(payload: SignedPayload): number {
+  return typeof payload.epoch === "number" && Number.isFinite(payload.epoch) ? Math.floor(payload.epoch) : 0;
+}
+
 export function isAccessToken(token: string): boolean {
   return token.startsWith("ctxa1.");
+}
+
+// --- Refresh tokens (v0.2) -------------------------------------------------
+// Signed like access tokens ("ctxr1.…") but long-lived (30 days) and bound
+// to the agent's tokenEpoch at issuance. Exchanging one rotates it: the
+// token endpoint issues a fresh access token AND a fresh refresh token.
+// Revocation is structural: bumping the agent's tokenEpoch in configuration
+// makes every outstanding refresh (and access) token for that agent stale.
+
+export const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+
+export async function issueRefreshToken(
+  agentId: string,
+  secret: string,
+  nowSeconds: number,
+  epoch: number,
+  ttlSeconds = REFRESH_TOKEN_TTL_SECONDS,
+): Promise<string> {
+  return signBlob("ctxr1", { sub: agentId, exp: nowSeconds + ttlSeconds, epoch, scope: "refresh" }, secret);
+}
+
+export async function readRefreshToken(
+  token: string,
+  secret: string,
+  nowSeconds: number,
+): Promise<{ agentId: string; epoch: number } | null> {
+  const p = await verifyBlob("ctxr1", token, secret, nowSeconds);
+  if (!p) return null;
+  return { agentId: p.sub, epoch: tokenEpochOf(p) };
+}
+
+export function isRefreshToken(token: string): boolean {
+  return token.startsWith("ctxr1.");
+}
+
+// --- Owner browser session (v0.2) ------------------------------------------
+// A signed cookie value ("ctxs1.…") proving the browser once presented the
+// owner token. It carries no authority beyond owner-gated browser pages
+// (/setup, the OAuth consent screen); /export still requires the token
+// itself. Signed with the OAuth secret, so it cannot be forged offline.
+
+export const OWNER_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+
+export async function issueOwnerSession(
+  secret: string,
+  nowSeconds: number,
+  ttlSeconds = OWNER_SESSION_TTL_SECONDS,
+): Promise<string> {
+  return signBlob("ctxs1", { sub: "owner", exp: nowSeconds + ttlSeconds, scope: "owner-session" }, secret);
+}
+
+export async function readOwnerSession(token: string, secret: string, nowSeconds: number): Promise<boolean> {
+  const p = await verifyBlob("ctxs1", token, secret, nowSeconds);
+  return p !== null && p.sub === "owner";
 }
 
 /** PKCE S256: base64url(sha256(verifier)) === challenge */
