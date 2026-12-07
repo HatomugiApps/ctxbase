@@ -1,24 +1,31 @@
 # セルフホスト手順
 
-自分の Cloudflare アカウントに ctxbase を立てる手順です。正規手順は `npm run bootstrap` の1コマンドで、目安は数分です。その後の AI の接続や設定変更は、ブラウザの /setup 画面から行います。
+自分の Cloudflare アカウントに ctxbase を立てる手順です。やることは、リポジトリをコピーして、コマンドを1つ実行して、表示された住所をブラウザで開く、それだけです。目安は数分です。その後の AI の接続や設定変更は、ブラウザの設定画面（/setup）から行います。
+
+設定画面は、デプロイされた Worker の住所の下にあります。たとえば住所が `https://ctxbase.example.workers.dev` なら、設定画面は `https://ctxbase.example.workers.dev/setup` です。
 
 ## 前提
 
-- Cloudflare アカウント（Workers と R2 が使えること。R2 は無料枠があります）
+- Cloudflare アカウント（無料で始められます）
 - Node.js 20 以上
-- wrangler にログイン済みであること（`npx wrangler login`）
 
 ## 手順
 
 1. リポジトリを取得して依存を入れます。
 
    ```bash
-   git clone <このリポジトリ> ctxbase
+   git clone https://github.com/HatomugiApps/ctxbase.git
    cd ctxbase
    npm install
    ```
 
-2. bootstrap を実行します。
+2. Cloudflare にログインします。ブラウザが開くので、許可するだけです。
+
+   ```bash
+   npx wrangler login
+   ```
+
+3. bootstrap を実行します。
 
    ```bash
    npm run bootstrap
@@ -33,7 +40,7 @@
 
    完了時に、セットアップ画面の URL とオーナートークンが一度だけ表示されます。オーナートークンはパスワード管理ツールに保存してください。
 
-3. 表示された URL（`https://<あなたの Worker の URL>/setup`）をブラウザで開き、オーナートークンを入力します。初回はセットアップウィザードが始まります。
+4. 表示された URL（あなたの住所＋`/setup`）をブラウザで開き、オーナートークンを入力します。初回はセットアップウィザードが始まります。
 
    1. つなぐ AI を選ぶ
    2. AI を順に接続する（接続は通信検知で自動判定されます）
@@ -42,7 +49,7 @@
 
    完了後は、同じ /setup が管理画面になります（AI の追加・削除・失効、権限変更、禁止ワード、ルール編集、エクスポート）。
 
-4. AI アプリを接続します（docs/connect-*.md を参照）。接続に使う URL やコマンドは、ウィザードと管理画面が完成形で表示します。
+5. AI アプリを接続します（docs/connect-*.md を参照）。接続に使う URL やコマンドは、ウィザードと管理画面が完成形で表示します。
 
 ## オーナートークンを忘れたら
 

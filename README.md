@@ -107,12 +107,37 @@ R2 に保存されるエントリは、実際にはこういう姿です。
 
 v0.1.x からの移行手順と既存接続への影響は [self-host.md の移行節](docs/self-host.md#v01x-から移行する場合) を参照してください。
 
-## Quickstart
+## Quickstart（自分の環境に立てる）
 
-1. セルフホスト手順（bootstrap 1コマンド）：[docs/self-host.md](docs/self-host.md)
-2. 接続手順：[Claude](docs/connect-claude.md) / [ChatGPT](docs/connect-chatgpt.md) / [Gemini CLI](docs/connect-gemini-cli.md) / [Claude Code](docs/connect-claude-code.md)
-3. ユースケース集：[docs/use-cases.md](docs/use-cases.md) ／ カスタマイズ早見表：[docs/customization.md](docs/customization.md)
-4. 設計契約（最小仕様）：[docs/spec.md](docs/spec.md)
+やることは6つだけです。目安は数分です。
+
+1. Cloudflare のアカウントを作ります（無料で始められます）。
+2. このリポジトリを手元にコピーします。
+
+   ```bash
+   git clone https://github.com/HatomugiApps/ctxbase.git
+   cd ctxbase
+   npm install
+   ```
+
+3. Cloudflare にログインします。ブラウザが開くので、許可するだけです。
+
+   ```bash
+   npx wrangler login
+   ```
+
+4. セットアップを実行します。あとは自動で進みます。
+
+   ```bash
+   npm run bootstrap
+   ```
+
+5. 最後に、画面に2つ表示されます。「あなたの住所（URL）」と「オーナートークン」。オーナートークンはこのとき一度しか表示されません。パスワード管理ツールに保存してください。
+6. ブラウザで「あなたの住所/setup」を開き、オーナートークンを入力します。あとは画面の案内どおりに、つなぐ AI を選んでつなぐだけです。
+
+設定画面（/setup）は、あなたの Worker の住所の下にあります。たとえば住所が `https://ctxbase.example.workers.dev` なら、設定画面は `https://ctxbase.example.workers.dev/setup` です。
+
+詳しい手順：[セルフホスト手順](docs/self-host.md) ／ 接続手順：[Claude](docs/connect-claude.md) / [ChatGPT](docs/connect-chatgpt.md) / [Gemini CLI](docs/connect-gemini-cli.md) / [Claude Code](docs/connect-claude-code.md) ／ [ユースケース集](docs/use-cases.md) ／ [カスタマイズ早見表](docs/customization.md) ／ [設計契約（最小仕様）](docs/spec.md)
 
 ## リポジトリ構成
 
