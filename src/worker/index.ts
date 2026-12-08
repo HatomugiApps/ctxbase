@@ -393,8 +393,7 @@ export function createWorker(deps: {
       const isSetupMutation =
         url.pathname.startsWith("/setup/") &&
         request.method === "POST" &&
-        url.pathname !== "/setup/login" &&
-        url.pathname !== "/setup/blocktest";
+        url.pathname !== "/setup/login";
       const ctx = await buildContext(isSetupMutation);
       const agentExists = (c: RequestContext, id: string) => c.config.agents.some((a) => a.id === id);
 

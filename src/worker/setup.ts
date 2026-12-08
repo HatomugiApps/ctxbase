@@ -525,18 +525,29 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       system.rulesText = body.rulesText;
     }
     if (Array.isArray(body.extraBlockPatterns)) {
-      const patterns: { label: string; pattern: string }[] = [];
-      for (const p of body.extraBlockPatterns as { label?: unknown; pattern?: unknown }[]) {
-        if (typeof p?.label !== "string" || typeof p?.pattern !== "string") {
+      const patterns: { label: string; pattern: string; flags?: string }[] = [];
+      for (const p of body.extraBlockPatterns as { label?: unknown; pattern?: unknown; flags?: unknown }[]) {
+        if (
+          typeof p?.label !== "string" ||
+          typeof p?.pattern !== "string" ||
+          (p.flags !== undefined && typeof p.flags !== "string")
+        ) {
           return "禁止パターンの形式が不正です。";
+        }
+        if (p.label.trim().length === 0 || p.pattern.length === 0) {
+          return "禁止パターンのラベルと正規表現を入力してください。";
         }
         if (p.label.length > 100 || p.pattern.length > 1000) return "禁止パターンが長すぎます。";
         try {
-          new RegExp(p.pattern);
+          new RegExp(p.pattern, p.flags);
         } catch {
           return `正規表現が不正です: ${p.pattern}`;
         }
-        patterns.push({ label: p.label, pattern: p.pattern });
+        patterns.push(
+          p.flags !== undefined
+            ? { label: p.label, pattern: p.pattern, flags: p.flags }
+            : { label: p.label, pattern: p.pattern },
+        );
       }
       system.extraBlockPatterns = patterns;
     }

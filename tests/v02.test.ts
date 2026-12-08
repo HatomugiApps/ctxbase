@@ -446,6 +446,22 @@ test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP non
         cardCalls.length >= 3,
         `${label}: inline script #${idx} expected renderEntryCard definition + calls in wizard and admin`,
       );
+      assert.ok(
+        script.body.includes('{ label: "カスタム正規表現", pattern: v }'),
+        `${label}: inline script #${idx} must send extraBlockPatterns as { label, pattern } objects`,
+      );
+      assert.ok(
+        !script.body.includes("extraBlockPatterns || []).concat([v])"),
+        `${label}: inline script #${idx} must not send string array for extraBlockPatterns`,
+      );
+      assert.ok(
+        /function mergeStatus[\s\S]*?initSections\(\);/.test(script.body),
+        `${label}: inline script #${idx} must call initSections() inside mergeStatus() before renderBoot()`,
+      );
+      assert.ok(
+        /function renderAdminMatrix\(\)\s*\{\s*if \(!W\.sections \|\| W\.sections\.length === 0\) initSections\(\);/.test(script.body),
+        `${label}: inline script #${idx} must guard renderAdminMatrix() with initSections()`,
+      );
     });
   }
 });
@@ -594,6 +610,120 @@ test("GUI: a custom block word added in the GUI blocks remember and matches bloc
   const rem = await rpc(worker, "/mcp", 1, "tools/call",
     { name: "remember", arguments: { section: "shared", text: "社外秘ワードXYZ を保存する" } }, "alice-token");
   assert.equal(rem.json.result.isError, true);
+});
+
+test("GUI: extraBlockPatterns ({ label, pattern, flags? }) supports add, blocktest, remember block, delete, and rejects invalid shapes", async () => {
+  const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+
+  // String array (old broken UI shape) must be rejected with 400.
+  const badShape = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config?lite=1`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ extraBlockPatterns: ["CUST-\\d+"] }),
+    }),
+  );
+  assert.equal(badShape.status, 400);
+
+  // Empty pattern or invalid regex must be rejected with 400.
+  const emptyPat = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config?lite=1`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ extraBlockPatterns: [{ label: "空", pattern: "" }] }),
+    }),
+  );
+  assert.equal(emptyPat.status, 400);
+
+  const badRegex = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config?lite=1`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ extraBlockPatterns: [{ label: "壊れた正規表現", pattern: "[unclosed" }] }),
+    }),
+  );
+  assert.equal(badRegex.status, 400);
+
+  // Valid { label, pattern, flags? } entries succeed and round-trip through status + blocktest + MCP remember.
+  const add = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config?lite=1`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        extraBlockPatterns: [
+          { label: "カスタム正規表現", pattern: "PRJ-[0-9]{3}" },
+          { label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" },
+        ],
+      }),
+    }),
+  );
+  assert.equal(add.status, 200);
+  const addJson = (await add.json()) as any;
+  assert.deepEqual(addJson.extraBlockPatterns, [
+    { label: "カスタム正規表現", pattern: "PRJ-[0-9]{3}" },
+    { label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" },
+  ]);
+
+  const bt1 = await worker.fetch(
+    new Request(`${ORIGIN}/setup/blocktest`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ text: "案件 PRJ-456 について" }),
+    }),
+  );
+  assert.equal(((await bt1.json()) as any).matched, "カスタム正規表現");
+
+  const bt2 = await worker.fetch(
+    new Request(`${ORIGIN}/setup/blocktest`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ text: "顧客 CUST-999 の情報" }),
+    }),
+  );
+  assert.equal(((await bt2.json()) as any).matched, "顧客コード");
+
+  const blocked = await rpc(
+    worker,
+    "/mcp",
+    1,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "案件 PRJ-456 の記録" } },
+    "alice-token",
+  );
+  assert.equal(blocked.json.result.isError, true);
+
+  // Removing the first pattern leaves the second intact and unblocks PRJ-456.
+  const del = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config?lite=1`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({
+        extraBlockPatterns: [{ label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" }],
+      }),
+    }),
+  );
+  assert.equal(del.status, 200);
+  const delJson = (await del.json()) as any;
+  assert.deepEqual(delJson.extraBlockPatterns, [{ label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" }]);
+
+  const btAfter = await worker.fetch(
+    new Request(`${ORIGIN}/setup/blocktest`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ text: "案件 PRJ-456 について" }),
+    }),
+  );
+  assert.equal(((await btAfter.json()) as any).matched, null);
+
+  const allowed = await rpc(
+    worker,
+    "/mcp",
+    2,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "案件 PRJ-456 の記録" } },
+    "alice-token",
+  );
+  assert.equal(allowed.json.result.isError, false);
 });
 
 test("GUI: export works with the session cookie and still refuses agents", async () => {

@@ -1244,6 +1244,7 @@ function renderAdminAgents() {
 }
 var adminMatrix = null;
 function renderAdminMatrix() {
+  if (!W.sections || W.sections.length === 0) initSections();
   var c = $("adm-matrix"); c.textContent = "";
   c.appendChild(el("h2", null, "共有の範囲"));
   var wrap = el("div"); c.appendChild(wrap);
@@ -1568,27 +1569,26 @@ function renderAdminBlock() {
   det.appendChild(el("summary", null, "保存を拒否する語句（追加 " + customCount + " 件）"));
   var body = el("div", "fold-in");
   body.appendChild(el("p", "kv", "最初から自動で拒否される項目: " + (S.builtinBlockLabels || []).join("、")));
-  function wordRow(item, isRegex) {
+  function wordRow(item, isRegex, idx) {
     var display = isRegex && typeof item === "object" && item !== null ? item.pattern : String(item);
+    var customLabel = isRegex && typeof item === "object" && item !== null && typeof item.label === "string" && item.label && item.label !== "カスタム正規表現" ? item.label : "";
     var row = el("div", "row-flex"); row.style.marginBottom = "6px";
     row.appendChild(el("code", null, display));
-    if (isRegex) row.appendChild(el("span", "tag", "正規表現"));
+    if (isRegex) row.appendChild(el("span", "tag", customLabel ? "正規表現: " + customLabel : "正規表現"));
     var del = el("button", "btn-quiet", "削除"); del.type = "button";
     del.addEventListener("click", function () {
       var patch = {};
       if (isRegex) {
-        patch.extraBlockPatterns = (S.extraBlockPatterns || []).filter(function (x) {
-          return (typeof x === "object" && x !== null ? x.pattern : String(x)) !== display;
-        });
+        patch.extraBlockPatterns = (S.extraBlockPatterns || []).filter(function (_, i) { return i !== idx; });
       } else {
-        patch.extraBlockLiterals = (S.extraBlockLiterals || []).filter(function (x) { return x !== display; });
+        patch.extraBlockLiterals = (S.extraBlockLiterals || []).filter(function (_, i) { return i !== idx; });
       }
       postConfigThen(del, "削除中…", patch, "拒否語句を削除しました。");
     });
     row.appendChild(del); return row;
   }
-  (S.extraBlockLiterals || []).forEach(function (w) { body.appendChild(wordRow(w, false)); });
-  (S.extraBlockPatterns || []).forEach(function (w) { body.appendChild(wordRow(w, true)); });
+  (S.extraBlockLiterals || []).forEach(function (w, i) { body.appendChild(wordRow(w, false, i)); });
+  (S.extraBlockPatterns || []).forEach(function (w, i) { body.appendChild(wordRow(w, true, i)); });
   var row = el("div", "row-flex"); row.style.marginTop = "10px";
   var input = document.createElement("input"); input.type = "text"; input.placeholder = "残したくない社名や案件名"; input.setAttribute("aria-label", "拒否したい語句"); input.style.maxWidth = "280px";
   var rxLab = el("label", "chk-inline"); var rx = document.createElement("input"); rx.type = "checkbox"; rxLab.appendChild(rx); rxLab.appendChild(document.createTextNode("正規表現で指定する"));
