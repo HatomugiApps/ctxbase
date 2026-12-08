@@ -7,7 +7,8 @@
 //   GET  /export                               owner-only full export (owner token only)
 //   GET  /setup , GET /setup/status            owner setup screen + status JSON (v0.1.1, GUI in v0.2)
 //   POST /setup/login | /setup/logout          owner browser session (v0.2)
-//   POST /setup/agents | /setup/token-hash | /setup/config | /setup/revoke | /setup/blocktest
+//   POST /setup/agents | /setup/token-hash | /setup/config | /setup/revoke | /setup/blocktest | /setup/header
+//   POST /setup/proposals | /setup/proposals/prompt | /setup/proposals/generate | /setup/proposals/approve | /setup/proposals/reject
 //   GET  /setup/export                         owner-only export for the GUI (v0.2)
 //   GET  /.well-known/oauth-authorization-server
 //   GET  /.well-known/oauth-protected-resource[/mcp/<agent-id>]
@@ -20,13 +21,17 @@
 // credential created seconds earlier can never fail on a stale cache.
 
 import {
+  ConflictError,
   MemoryService,
+  ProposalStore,
   StorageAppendExecutor,
   VERSION,
   type AppendExecutor,
   type ArchiveOptions,
   type CtxbaseConfig,
   type Entry,
+  type HeaderUpdateOptions,
+  type HeaderUpdateSummary,
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
@@ -48,13 +53,24 @@ import {
   protectedResourceMetadata,
 } from "./oauth.js";
 import {
+  resolveProposalGenerator,
+  type PromotionLlmEnv,
+  type ProposalGenerator,
+} from "./promotion-llm.js";
+import {
   handleSetupAgents,
   handleSetupBlocktest,
   handleSetupConfig,
   handleSetupExport,
+  handleSetupHeader,
   handleSetupLogin,
   handleSetupLogout,
   handleSetupPage,
+  handleSetupProposalApprove,
+  handleSetupProposalGenerate,
+  handleSetupProposalPrompt,
+  handleSetupProposalReject,
+  handleSetupProposalSave,
   handleSetupRevoke,
   handleSetupStatus,
   handleSetupTokenHash,
@@ -67,7 +83,7 @@ const RESOURCE_AGENT_PATH_RE = /^\/\.well-known\/oauth-protected-resource\/mcp\/
 
 export { SectionAppender };
 
-export interface Env {
+export interface Env extends PromotionLlmEnv {
   CTXBASE_R2: R2Bucket;
   /** v0.2: SHA-256 hex of the owner token (secret). Preferred owner root. */
   CTXBASE_OWNER_TOKEN_HASH?: string;
@@ -100,6 +116,31 @@ class DoAppendExecutor implements AppendExecutor {
     if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
     return (await res.json()) as { rotated: boolean };
   }
+
+  async updateHeader(
+    section: string,
+    header: string,
+    opts?: HeaderUpdateOptions,
+  ): Promise<HeaderUpdateSummary> {
+    const stub = this.ns.get(this.ns.idFromName(section));
+    const res = await stub.fetch("https://append.internal/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        op: "updateHeader",
+        section,
+        header,
+        expectedHeaderSha256: opts?.expectedHeaderSha256,
+        coveredEntries: opts?.coveredEntries,
+      }),
+    });
+    if (res.status === 409) {
+      const data = (await res.json().catch(() => null)) as { message?: string } | null;
+      throw new ConflictError(data?.message ?? "提案作成後にヘッダーが変更されています。");
+    }
+    if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
+    return (await res.json()) as HeaderUpdateSummary;
+  }
 }
 
 export interface WorkerHandle {
@@ -112,12 +153,14 @@ export function createWorker(deps: {
   configProvider?: ConfigProvider;
   oauthSecret: string;
   appends?: AppendExecutor;
+  proposalGenerator?: ProposalGenerator | null;
 }): WorkerHandle {
   const provider: ConfigProvider =
     deps.configProvider ?? new StaticConfigProvider(deps.config as CtxbaseConfig, deps.storage);
   const appends: AppendExecutor =
     deps.appends ??
     new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
+  const proposals = new ProposalStore(deps.storage);
 
   interface RequestContext {
     config: CtxbaseConfig;
@@ -138,7 +181,13 @@ export function createWorker(deps: {
       config,
       workerDeps,
       service,
-      setup: { deps: workerDeps, provider, service },
+      setup: {
+        deps: workerDeps,
+        provider,
+        service,
+        proposals,
+        proposalGenerator: deps.proposalGenerator ?? null,
+      },
     };
   }
 
@@ -275,6 +324,30 @@ export function createWorker(deps: {
         if (request.method !== "POST") return new Response("not found", { status: 404 });
         return await handleSetupBlocktest(request, ctx.setup);
       }
+      if (url.pathname === "/setup/header") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupHeader(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/proposals/prompt") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupProposalPrompt(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/proposals/generate") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupProposalGenerate(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/proposals") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupProposalSave(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/proposals/approve") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupProposalApprove(request, ctx.setup);
+      }
+      if (url.pathname === "/setup/proposals/reject") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupProposalReject(request, ctx.setup);
+      }
       if (url.pathname === "/setup/export") {
         if (request.method !== "GET") return new Response("not found", { status: 404 });
         return await handleSetupExport(request, ctx.setup);
@@ -341,6 +414,7 @@ export default {
       configProvider: provider,
       oauthSecret: env.CTXBASE_OAUTH_SECRET,
       appends,
+      proposalGenerator: resolveProposalGenerator(env),
     });
     return worker.fetch(request);
   },

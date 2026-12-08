@@ -26,6 +26,19 @@ const worker = createWorker({
   storage: new InMemoryStorage(),
   config,
   oauthSecret: "smoke-oauth-secret",
+  proposalGenerator: {
+    provider: "smoke-mock",
+    async generate({ section, entries }) {
+      return {
+        model: "smoke-mock:v1",
+        summary: `${section} の ${entries.length} 件を整理`,
+        proposedHeader: `# ${section}\n\n- 昇格済み: スモークテストの記憶`,
+        promoted: [{ text: "スモークテストの記憶", reason: "via: claude-code" }],
+        merged: [],
+        dropped: [],
+      };
+    },
+  },
 });
 
 const server = createServer(async (req, res) => {
@@ -145,6 +158,57 @@ check(
 check(
   "/setup/status marks the agent connected via lastSeenAt",
   setupJson.agents.some((a) => a.id === "claude-code" && a.connected === true && typeof a.lastSeenAt === "string"),
+);
+
+// stage 4: promotion proposal generate -> reject (no change) -> generate -> approve (header updated + archived)
+const ownerPost = { authorization: "Bearer smoke-owner-token", "content-type": "application/json" };
+const propUnauth = await fetch(`${base}/setup/proposals/generate`, {
+  method: "POST",
+  headers: agentAuth,
+  body: JSON.stringify({ section: "shared" }),
+});
+check("proposal generate refuses agent token (401)", propUnauth.status === 401);
+
+const gen1 = await fetch(`${base}/setup/proposals/generate`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({ section: "shared" }),
+});
+const gen1Json = await gen1.json();
+check("proposal generate creates draft without mutating header", gen1.status === 200 && gen1Json.proposals?.length === 1);
+
+const rej = await fetch(`${base}/setup/proposals/reject`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({ section: "shared", proposalId: gen1Json.proposal.id }),
+});
+const rejJson = await rej.json();
+check(
+  "proposal reject discards draft and leaves entry intact",
+  rej.status === 200 &&
+    rejJson.proposals?.length === 0 &&
+    rejJson.sections?.find((s) => s.name === "shared")?.entryCount === 1,
+);
+
+const gen2 = await fetch(`${base}/setup/proposals/generate`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({ section: "shared" }),
+});
+const gen2Json = await gen2.json();
+const app = await fetch(`${base}/setup/proposals/approve`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({ section: "shared", proposalId: gen2Json.proposal.id }),
+});
+const appJson = await app.json();
+check(
+  "proposal approve updates header and archives entries",
+  app.status === 200 &&
+    appJson.archivedCount === 1 &&
+    appJson.proposals?.length === 0 &&
+    appJson.sections?.find((s) => s.name === "shared")?.entryCount === 0 &&
+    (appJson.sections?.find((s) => s.name === "shared")?.header ?? "").includes("昇格済み: スモークテストの記憶"),
 );
 
 server.close();

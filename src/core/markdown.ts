@@ -131,3 +131,63 @@ export function applyAppend(
   const archiveChunk = moved.map((e) => formatEntry(e)).join("\n");
   return { nextCurrent: content, archiveChunk, rotated: true };
 }
+
+export interface EntryFingerprint {
+  at: string;
+  via: string;
+}
+
+export interface HeaderUpdateResult {
+  nextCurrent: string;
+  /** Entries moved out of the current file to archive, oldest first. */
+  archivedEntries: Entry[];
+  /** Newer entries preserved in the current file (empty unless coveredEntries was specified). */
+  keptEntries: Entry[];
+}
+
+/**
+ * Pure computation for an owner header update: replaces the fixed header
+ * of a section and extracts covered entries so the caller can archive
+ * them verbatim without losing any provenance or body.
+ *
+ * When `coveredEntries` is omitted (manual /setup/header), all existing
+ * entries are archived. When `coveredEntries` is provided (proposal approval),
+ * only entries present in the proposal snapshot are archived, and any newer
+ * entries appended while the proposal was under review stay in the current file.
+ */
+export function applyHeaderUpdate(
+  currentContent: string | null,
+  newHeader: string,
+  opts?: { coveredEntries?: EntryFingerprint[] },
+): HeaderUpdateResult {
+  const parsed = currentContent ? parseFile(currentContent) : { header: "", entries: [] as Entry[] };
+  if (!opts?.coveredEntries) {
+    return {
+      nextCurrent: renderFile(newHeader, []),
+      archivedEntries: parsed.entries,
+      keptEntries: [],
+    };
+  }
+  const budget = new Map<string, number>();
+  for (const fp of opts.coveredEntries) {
+    const k = `${fp.at}|${fp.via}`;
+    budget.set(k, (budget.get(k) ?? 0) + 1);
+  }
+  const archivedEntries: Entry[] = [];
+  const keptEntries: Entry[] = [];
+  for (const e of parsed.entries) {
+    const k = `${e.at}|${e.via}`;
+    const remaining = budget.get(k) ?? 0;
+    if (remaining > 0) {
+      budget.set(k, remaining - 1);
+      archivedEntries.push(e);
+    } else {
+      keptEntries.push(e);
+    }
+  }
+  return {
+    nextCurrent: renderFile(newHeader, keptEntries),
+    archivedEntries,
+    keptEntries,
+  };
+}

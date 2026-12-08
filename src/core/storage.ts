@@ -1,9 +1,13 @@
 // Storage port: the only persistence interface the core depends on.
 // Keys are object paths such as "spaces/shared.md" and "spaces/archive/shared-2026-12.md".
 
+import { validateSectionName } from "./acl.js";
+
 export interface StoragePort {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
+  /** Remove an object if present (optional for minimal adapters). */
+  delete?(key: string): Promise<void>;
   /** Return all keys starting with prefix, sorted. */
   list(prefix: string): Promise<string[]>;
   /** Optimistic-concurrency read: value plus an opaque version tag. */
@@ -23,6 +27,12 @@ export interface StoragePort {
  */
 export const SYSTEM_CONFIG_KEY = "_system/config.json";
 export const SYSTEM_STATUS_KEY = "_system/status.json";
+export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
+
+export function proposalKey(section: string): string {
+  validateSectionName(section);
+  return `${SYSTEM_PROPOSALS_PREFIX}${section}.json`;
+}
 
 /** In-memory implementation for tests and local development. */
 export class InMemoryStorage implements StoragePort {
@@ -36,6 +46,11 @@ export class InMemoryStorage implements StoragePort {
   async put(key: string, value: string): Promise<void> {
     this.map.set(key, value);
     this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.map.delete(key);
+    this.versions.delete(key);
   }
 
   async list(prefix: string): Promise<string[]> {

@@ -6,9 +6,12 @@ import { fileURLToPath } from "node:url";
 import {
   InMemoryStorage,
   SYSTEM_CONFIG_KEY,
+  parseFile,
   sha256Hex,
   type CtxbaseConfig,
+  type StoragePort,
 } from "../src/core/index.js";
+import { SectionAppender } from "../src/worker/append-do.js";
 import {
   StaticConfigProvider,
   StorageConfigProvider,
@@ -541,4 +544,240 @@ test("GUI: export works with the session cookie and still refuses agents", async
     new Request(`${ORIGIN}/setup/export`, { headers: { authorization: "Bearer alice-token" } }),
   );
   assert.equal(agentTry.status, 401);
+});
+
+// ---------- /setup/header: owner-only header update + archive + concurrency ----------
+
+test("POST /setup/header updates header, archives all previous entries verbatim, and refuses non-owners", async () => {
+  const storage = new InMemoryStorage();
+  const worker = createWorker({ storage, config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+
+  // Seed entries across two writes via MCP
+  await rpc(worker, "/mcp", 1, "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "旧エントリ1" } }, "alice-token");
+  await rpc(worker, "/mcp", 2, "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "旧エントリ2" } }, "bob-token");
+  const beforeEntries = parseFile((await storage.get("spaces/shared.md")) as string).entries;
+  assert.equal(beforeEntries.length, 2);
+
+  // Unauthenticated, agent Bearer, and OAuth access tokens must all be refused (401).
+  const noAuth = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ section: "shared", header: "# hacked" }),
+    }),
+  );
+  assert.equal(noAuth.status, 401);
+
+  const agentBearer = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { authorization: "Bearer alice-token", "content-type": "application/json" },
+      body: JSON.stringify({ section: "shared", header: "# hacked" }),
+    }),
+  );
+  assert.equal(agentBearer.status, 401);
+
+  const oauth = await oauthPair(worker, "bob");
+  const agentOAuth = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${oauth.access}`, "content-type": "application/json" },
+      body: JSON.stringify({ section: "shared", header: "# hacked" }),
+    }),
+  );
+  assert.equal(agentOAuth.status, 401);
+
+  // Invalid section name is rejected with 400.
+  const badSection = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ section: "_system", header: "# nope" }),
+    }),
+  );
+  assert.equal(badSection.status, 400);
+
+  // Owner updates header via session cookie
+  const cookie = await loginCookie(worker);
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ section: "shared", header: "# shared\n\n正本ドキュメント「統合テスト」" }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  const json = (await res.json()) as any;
+  assert.equal(json.updatedSection, "shared");
+  assert.equal(json.archivedCount, 2);
+  const sharedSec = json.sections.find((s: any) => s.name === "shared");
+  assert.equal(sharedSec.header, "# shared\n\n正本ドキュメント「統合テスト」");
+  assert.equal(sharedSec.entryCount, 0);
+
+  // Current file has the new header and zero entries
+  const afterCurrent = parseFile((await storage.get("spaces/shared.md")) as string);
+  assert.equal(afterCurrent.header, "# shared\n\n正本ドキュメント「統合テスト」");
+  assert.equal(afterCurrent.entries.length, 0);
+
+  // All previous entries exist in archive with exact provenance intact
+  const archiveKeys = await storage.list("spaces/archive/shared-");
+  assert.ok(archiveKeys.length >= 1);
+  const archivedEntries = [];
+  for (const k of archiveKeys) {
+    archivedEntries.push(...parseFile((await storage.get(k)) as string).entries);
+  }
+  assert.deepEqual(archivedEntries, beforeEntries);
+
+  // Both new header and archived entries are searchable via MCP search
+  const searchHeader = await rpc(worker, "/mcp", 3, "tools/call",
+    { name: "search", arguments: { query: "統合テスト" } }, "alice-token");
+  assert.ok((searchHeader.json.result.content[0].text as string).includes("(header)"));
+  const searchOld = await rpc(worker, "/mcp", 4, "tools/call",
+    { name: "search", arguments: { query: "旧エントリ1" } }, "alice-token");
+  assert.ok((searchOld.json.result.content[0].text as string).includes("(archive)"));
+  assert.ok((searchOld.json.result.content[0].text as string).includes("via: alice"));
+
+  // /setup HTML includes the header editor card and endpoint
+  const setupHtml = await (await worker.fetch(new Request(`${ORIGIN}/setup`, { headers: { cookie } }))).text();
+  assert.ok(setupHtml.includes('id="adm-header"'));
+  assert.ok(setupHtml.includes('"/setup/header"'));
+});
+
+test("POST /setup/header and concurrent remember calls never lose an entry", async () => {
+  // Wrap storage with async delays so any unserialized read-modify-write races immediately.
+  const inner = new InMemoryStorage();
+  const delay = () => new Promise((r) => setTimeout(r, 5));
+  const slowStorage: StoragePort = {
+    async get(k) { await delay(); return inner.get(k); },
+    async put(k, v) { await delay(); return inner.put(k, v); },
+    async list(p) { return inner.list(p); },
+  };
+  const worker = createWorker({ storage: slowStorage, config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+
+  await rpc(worker, "/mcp", 1, "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "事前エントリ0" } }, "alice-token");
+
+  const ops = [
+    rpc(worker, "/mcp", 2, "tools/call",
+      { name: "remember", arguments: { section: "shared", text: "同時エントリA" } }, "alice-token"),
+    worker.fetch(
+      new Request(`${ORIGIN}/setup/header`, {
+        method: "POST",
+        headers: { ...ownerHeaders(), "content-type": "application/json" },
+        body: JSON.stringify({ section: "shared", header: "# shared\n\n同時更新ヘッダー" }),
+      }),
+    ),
+    rpc(worker, "/mcp", 3, "tools/call",
+      { name: "remember", arguments: { section: "shared", text: "同時エントリB" } }, "bob-token"),
+    rpc(worker, "/mcp", 4, "tools/call",
+      { name: "remember", arguments: { section: "shared", text: "同時エントリC" } }, "alice-token"),
+  ];
+  await Promise.all(ops);
+
+  const current = parseFile((await inner.get("spaces/shared.md")) as string);
+  assert.equal(current.header, "# shared\n\n同時更新ヘッダー");
+  const allEntries = [...current.entries];
+  for (const k of await inner.list("spaces/archive/shared-")) {
+    allEntries.push(...parseFile((await inner.get(k)) as string).entries);
+  }
+  const bodies = allEntries.map((e) => e.body).sort();
+  assert.deepEqual(bodies, ["事前エントリ0", "同時エントリA", "同時エントリB", "同時エントリC"]);
+});
+
+test("SectionAppender DO serializes concurrent append and updateHeader over async R2", async () => {
+  const objects = new Map<string, string>();
+  const delay = () => new Promise((r) => setTimeout(r, 5));
+  const fakeR2 = {
+    async get(key: string) {
+      await delay();
+      if (!objects.has(key)) return null;
+      const val = objects.get(key) as string;
+      return { text: async () => val, etag: "v1" };
+    },
+    async put(key: string, value: string) {
+      await delay();
+      objects.set(key, value);
+      return { etag: "v2" };
+    },
+    async list(opts: { prefix?: string }) {
+      const prefix = opts.prefix ?? "";
+      return {
+        objects: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })),
+        truncated: false,
+      };
+    },
+  } as unknown as R2Bucket;
+
+  const appender = new SectionAppender({} as DurableObjectState, { CTXBASE_R2: fakeR2 });
+  const req = (body: unknown) =>
+    new Request("https://append.internal/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  await appender.fetch(req({
+    section: "shared",
+    entry: { at: "2026-12-08T01:00:00Z", via: "alice", body: "DO事前" },
+  }));
+
+  await Promise.all([
+    appender.fetch(req({
+      section: "shared",
+      entry: { at: "2026-12-08T01:01:00Z", via: "bob", body: "DO同時1" },
+    })),
+    appender.fetch(req({
+      op: "updateHeader",
+      section: "shared",
+      header: "# shared\n\nDO更新ヘッダー",
+    })),
+    appender.fetch(req({
+      section: "shared",
+      entry: { at: "2026-12-08T01:02:00Z", via: "alice", body: "DO同時2" },
+    })),
+  ]);
+
+  const current = parseFile(objects.get("spaces/shared.md") as string);
+  assert.equal(current.header, "# shared\n\nDO更新ヘッダー");
+  const allEntries = [...current.entries];
+  for (const [k, v] of objects) {
+    if (k.startsWith("spaces/archive/shared-")) {
+      allEntries.push(...parseFile(v).entries);
+    }
+  }
+  assert.deepEqual(allEntries.map((e) => e.body).sort(), ["DO事前", "DO同時1", "DO同時2"]);
+});
+
+test("POST /setup/header groups archived entries by month and appends to existing archive files", async () => {
+  const storage = new InMemoryStorage();
+  await storage.put(
+    "spaces/archive/shared-2026-11.md",
+    "# archive: shared (2026-11)\n\n---\n[2026-11-01T00:00:00Z | via: alice]\n\n既存の11月アーカイブ\n",
+  );
+  await storage.put(
+    "spaces/shared.md",
+    "# shared\n\n旧ヘッダー\n\n---\n[2026-11-28T12:00:00Z | via: bob]\n\n11月末エントリ\n\n---\n[2026-12-08T05:00:00Z | via: alice]\n\n12月エントリ\n",
+  );
+  const worker = createWorker({ storage, config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}/setup/header`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ section: "shared", header: "# shared\n\n新ヘッダー" }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(((await res.json()) as any).archivedCount, 2);
+
+  const nov = parseFile((await storage.get("spaces/archive/shared-2026-11.md")) as string);
+  assert.deepEqual(nov.entries.map((e) => `${e.at}|${e.via}|${e.body}`), [
+    "2026-11-01T00:00:00Z|alice|既存の11月アーカイブ",
+    "2026-11-28T12:00:00Z|bob|11月末エントリ",
+  ]);
+  const dec = parseFile((await storage.get("spaces/archive/shared-2026-12.md")) as string);
+  assert.deepEqual(dec.entries.map((e) => `${e.at}|${e.via}|${e.body}`), [
+    "2026-12-08T05:00:00Z|alice|12月エントリ",
+  ]);
 });

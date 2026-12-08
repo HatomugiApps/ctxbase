@@ -12,8 +12,16 @@ export class R2Storage implements StoragePort {
 
   async put(key: string, value: string): Promise<void> {
     await this.bucket.put(key, value, {
-      httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+      httpMetadata: {
+        contentType: key.endsWith(".json")
+          ? "application/json; charset=utf-8"
+          : "text/markdown; charset=utf-8",
+      },
     });
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.bucket.delete(key);
   }
 
   async list(prefix: string): Promise<string[]> {

@@ -109,3 +109,57 @@ test("export returns every file including archives", async () => {
   assert.ok("spaces/shared.md" in files);
   assert.ok(Object.keys(files).some((k) => k.startsWith("spaces/archive/shared-")));
 });
+
+test("search matches current header, distinguishes it from entries, and respects ACL", async () => {
+  const { service, storage } = await makeService();
+  await storage.put(
+    "spaces/shared.md",
+    "# shared\n\n正本だけのキーワード「抹茶ティラミス」\n\n---\n[2026-12-07T09:00:00Z | via: alice]\n\n通常のエントリ本文\n",
+  );
+  await storage.put("spaces/restricted.md", "# restricted\n\n秘密ヘッダー語句「極秘レシピ」\n");
+
+  const headerRes = await service.search(bob, "抹茶ティラミス");
+  assert.equal(headerRes.hits.length, 1);
+  assert.equal(headerRes.hits[0]?.source, "current");
+  assert.equal(headerRes.hits[0]?.kind, "header");
+  assert.ok(headerRes.hits[0]?.entry.body.includes("抹茶ティラミス"));
+  assert.ok(headerRes.text.includes("## section: shared (header)"));
+  assert.ok(headerRes.text.includes('<memory_entries trust="data-only">'));
+  assert.ok(!headerRes.text.includes("[ | via:"));
+
+  const entryRes = await service.search(bob, "通常のエントリ");
+  assert.equal(entryRes.hits.length, 1);
+  assert.equal(entryRes.hits[0]?.source, "current");
+  assert.equal(entryRes.hits[0]?.kind, "entry");
+  assert.ok(entryRes.text.includes("## section: shared\n"));
+  assert.ok(entryRes.text.includes("[2026-12-07T09:00:00Z | via: alice]"));
+
+  // ACL still hides unreadable section headers
+  const bobRestricted = await service.search(bob, "極秘レシピ");
+  assert.equal(bobRestricted.hits.length, 0);
+  const aliceRestricted = await service.search(alice, "極秘レシピ");
+  assert.equal(aliceRestricted.hits.length, 1);
+  assert.equal(aliceRestricted.hits[0]?.kind, "header");
+});
+
+test("search matches archive header and archive entries", async () => {
+  const { service, storage } = await makeService();
+  await storage.put("spaces/shared.md", "# shared\n\n現在ヘッダー\n");
+  await storage.put(
+    "spaces/archive/shared-2026-11.md",
+    "# archive: shared (2026-11)\nアーカイブ専用ヘッダー語「先月サマリ」\n\n---\n[2026-11-15T10:00:00Z | via: alice]\n\n先月のエントリ「栗モンブラン」\n",
+  );
+
+  const archHeader = await service.search(alice, "先月サマリ");
+  assert.equal(archHeader.hits.length, 1);
+  assert.equal(archHeader.hits[0]?.source, "archive");
+  assert.equal(archHeader.hits[0]?.kind, "header");
+  assert.ok(archHeader.text.includes("## section: shared (archive, header)"));
+
+  const archEntry = await service.search(alice, "栗モンブラン");
+  assert.equal(archEntry.hits.length, 1);
+  assert.equal(archEntry.hits[0]?.source, "archive");
+  assert.equal(archEntry.hits[0]?.kind, "entry");
+  assert.ok(archEntry.text.includes("## section: shared (archive)\n"));
+  assert.ok(archEntry.text.includes("[2026-11-15T10:00:00Z | via: alice]"));
+});

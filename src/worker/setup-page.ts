@@ -159,6 +159,8 @@ ol.howto{margin:8px 0;padding-left:22px}
 <section class="card" id="adm-agents"></section>
 <section class="card" id="adm-matrix"></section>
 <section class="card" id="adm-preview"></section>
+<section class="card" id="adm-proposals"></section>
+<section class="card" id="adm-header"></section>
 <section class="card" id="adm-block"></section>
 <section class="card" id="adm-rules"></section>
 <section class="card" id="adm-misc"></section>
@@ -542,7 +544,7 @@ $("finish").addEventListener("click", function () {
 function showAdmin() {
   stopPoll();
   $("wizard").hidden = true; $("admin").hidden = false;
-  renderAdminAgents(); renderAdminMatrix(); renderAdminPreview(); renderAdminBlock(); renderAdminRules(); renderAdminMisc();
+  renderAdminAgents(); renderAdminMatrix(); renderAdminPreview(); renderAdminProposals(); renderAdminHeader(); renderAdminBlock(); renderAdminRules(); renderAdminMisc();
   window.scrollTo(0, 0);
 }
 function renderAdminAgents() {
@@ -631,6 +633,245 @@ function renderAdminPreview() {
   var reload = el("button", "btn-quiet", "最新の情報に更新"); reload.type = "button"; reload.style.marginTop = "8px";
   reload.addEventListener("click", function () { loadStatus().then(function () { if (S) renderAdminPreview(); }); });
   c.appendChild(reload);
+}
+var propSelected = "shared";
+function renderAdminProposals() {
+  var c = $("adm-proposals"); c.textContent = "";
+  c.appendChild(el("h2", null, "ヘッダー整理案（承認・昇格）"));
+  var proposals = S.proposals || [];
+  var bySec = {};
+  proposals.forEach(function (p) { bySec[p.section] = p; });
+
+  var f1 = el("div", "field");
+  var lab1 = el("label", "fl", "対象の欄"); lab1.htmlFor = "prop-section"; f1.appendChild(lab1);
+  var sel = document.createElement("select"); sel.id = "prop-section"; sel.style.maxWidth = "320px";
+  var hasSelected = false;
+  S.sections.forEach(function (s) {
+    var op = document.createElement("option");
+    op.value = s.name;
+    op.textContent = s.name + "（現在 " + s.entryCount + " 件" + (bySec[s.name] ? "・提案あり" : "") + "）";
+    if (s.name === propSelected) hasSelected = true;
+    sel.appendChild(op);
+  });
+  if (hasSelected) sel.value = propSelected;
+  else if (S.sections.length > 0) propSelected = sel.value = S.sections[0].name;
+  f1.appendChild(sel); c.appendChild(f1);
+
+  function currentSec() {
+    for (var i = 0; i < S.sections.length; i++) if (S.sections[i].name === sel.value) return S.sections[i];
+    return null;
+  }
+
+  var llm = S.promotionLlm || { configured: false, provider: null };
+  var genRow = el("div", "row-flex");
+  var genBtn = el("button", "btn-primary", "AIで整理案を作る"); genBtn.type = "button";
+  if (llm.configured) {
+    genRow.appendChild(genBtn);
+    genRow.appendChild(el("span", "tag", "LLM: " + llm.provider));
+  } else {
+    genBtn.disabled = true;
+    genRow.appendChild(genBtn);
+    genRow.appendChild(el("span", "muted", "LLM APIキー未設定（Worker Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY を設定すると有効になります）"));
+  }
+  c.appendChild(genRow);
+
+  var extDet = el("details", "agent"); extDet.style.marginTop = "12px";
+  if (!llm.configured) extDet.open = true;
+  extDet.appendChild(el("summary", null, "外部AIで整理案を作る（プロンプトコピー／JSON下書き登録）"));
+  var extIn = el("div", "in");
+  var promptBtn = el("button", "btn-sub", "整理用プロンプトをコピー"); promptBtn.type = "button";
+  extIn.appendChild(promptBtn);
+  var jsonField = el("div", "field"); jsonField.style.marginTop = "10px";
+  jsonField.appendChild(el("label", "fl", "外部AIが返した整理案JSON"));
+  var jsonTa = document.createElement("textarea"); jsonTa.rows = 5; jsonTa.placeholder = '{"summary":"...","proposedHeader":"...","promoted":[],"merged":[],"dropped":[]}';
+  jsonField.appendChild(jsonTa);
+  extIn.appendChild(jsonField);
+  var saveDraftBtn = el("button", "btn-quiet", "下書きとして保存"); saveDraftBtn.type = "button";
+  extIn.appendChild(saveDraftBtn);
+  extDet.appendChild(extIn);
+  c.appendChild(extDet);
+
+  function syncControls() {
+    propSelected = sel.value;
+    var sec = currentSec();
+    var hasEntries = !!(sec && sec.entryCount > 0);
+    genBtn.disabled = !llm.configured || !hasEntries;
+    promptBtn.disabled = !hasEntries;
+    saveDraftBtn.disabled = !hasEntries;
+  }
+  sel.addEventListener("change", syncControls);
+  syncControls();
+
+  genBtn.addEventListener("click", function () {
+    var sec = currentSec(); if (!sec) return;
+    if (bySec[sec.name] && !window.confirm(sec.name + " の既存の承認待ち整理案を上書きして作り直しますか？")) return;
+    genBtn.disabled = true; genBtn.textContent = "生成中...";
+    api("/setup/proposals/generate", { section: sec.name }).then(function (r) {
+      genBtn.textContent = "AIで整理案を作る";
+      if (r.status !== 200) { syncControls(); showMsg((r.json && r.json.error) || "整理案の生成に失敗しました。", true); return; }
+      S = r.json;
+      showMsg(sec.name + " の整理案を下書き保存しました。内容を確認してから承認してください（まだヘッダーは変わっていません）。");
+      showAdmin();
+    });
+  });
+
+  promptBtn.addEventListener("click", function () {
+    var sec = currentSec(); if (!sec) return;
+    promptBtn.disabled = true;
+    api("/setup/proposals/prompt", { section: sec.name }).then(function (r) {
+      promptBtn.disabled = false;
+      if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "プロンプトの作成に失敗しました。", true); return; }
+      copyText(r.json.prompt, promptBtn);
+    });
+  });
+
+  saveDraftBtn.addEventListener("click", function () {
+    var sec = currentSec(); if (!sec) return;
+    var raw = jsonTa.value.trim();
+    if (!raw) { showMsg("整理案の JSON を貼り付けてください。", true); return; }
+    saveDraftBtn.disabled = true;
+    api("/setup/proposals", { section: sec.name, rawJson: raw }).then(function (r) {
+      saveDraftBtn.disabled = false;
+      if (r.status !== 200) { showMsg((r.json && r.json.error) || "下書きの保存に失敗しました。", true); return; }
+      S = r.json;
+      showMsg(sec.name + " の整理案を下書き保存しました（まだヘッダーは変わっていません）。");
+      showAdmin();
+    });
+  });
+
+  c.appendChild(el("h3", null, "承認待ちの整理案（" + proposals.length + " 件）"));
+  if (proposals.length === 0) {
+    c.appendChild(el("p", "muted", "承認待ちの整理案はありません。"));
+    return;
+  }
+
+  function appendChangeList(parent, title, items) {
+    parent.appendChild(el("p", "kv", title + "（" + (items ? items.length : 0) + " 件）"));
+    if (!items || items.length === 0) {
+      parent.appendChild(el("p", "muted", "なし"));
+      return;
+    }
+    var ul = el("ul", "howto");
+    items.forEach(function (it) {
+      var text = it.reason ? it.text + " — " + it.reason : it.text;
+      ul.appendChild(el("li", null, text));
+    });
+    parent.appendChild(ul);
+  }
+
+  proposals.forEach(function (p) {
+    var box = el("div"); box.style.borderTop = "1px solid var(--line)"; box.style.padding = "14px 0 4px";
+    var h = el("h3"); h.style.marginTop = "0";
+    h.appendChild(document.createTextNode(p.section));
+    h.appendChild(el("span", "tag", "対象 " + p.sourceEntryCount + " 件"));
+    h.appendChild(el("span", "tag", p.model));
+    h.appendChild(el("span", "tag", fmtTime(p.createdAt)));
+    box.appendChild(h);
+    box.appendChild(el("p", "kv", p.summary));
+    appendChangeList(box, "昇格候補", p.promoted);
+    appendChangeList(box, "統合・更新候補", p.merged);
+    appendChangeList(box, "削除・アーカイブ候補", p.dropped);
+
+    var baseDet = el("details", "agent");
+    baseDet.appendChild(el("summary", null, "変更前のヘッダーを見る"));
+    var baseIn = el("div", "in");
+    baseIn.appendChild(el("pre", "entry", p.baseHeader || "（空）"));
+    baseDet.appendChild(baseIn);
+    box.appendChild(baseDet);
+
+    var editField = el("div", "field");
+    editField.appendChild(el("label", "fl", "提案ヘッダー（承認前に修正できます）"));
+    var ta = document.createElement("textarea"); ta.rows = 12; ta.value = p.proposedHeader || "";
+    editField.appendChild(ta);
+    box.appendChild(editField);
+
+    var row = el("div", "row-flex");
+    var okBtn = el("button", "btn-primary", "承認して反映・アーカイブ"); okBtn.type = "button";
+    okBtn.addEventListener("click", function () {
+      if (!window.confirm(p.section + " のヘッダーをこの案で更新し、対象 " + p.sourceEntryCount + " 件のエントリをアーカイブへ退避しますか？")) return;
+      okBtn.disabled = true;
+      api("/setup/proposals/approve", { section: p.section, proposalId: p.id, header: ta.value }).then(function (r) {
+        okBtn.disabled = false;
+        if (r.status !== 200) { showMsg((r.json && r.json.error) || "承認反映に失敗しました。", true); return; }
+        S = r.json;
+        var arch = r.json.archivedCount || 0;
+        var kept = r.json.keptCount || 0;
+        var note = p.section + " の整理案を承認し、ヘッダーを更新して " + arch + " 件をアーカイブへ退避しました。";
+        if (kept > 0) note += "（提案後に追記された " + kept + " 件はそのまま残しました）";
+        showMsg(note);
+        showAdmin();
+      });
+    });
+    var ngBtn = el("button", "btn-danger", "却下して破棄"); ngBtn.type = "button";
+    ngBtn.addEventListener("click", function () {
+      if (!window.confirm(p.section + " の整理案を破棄しますか？（ヘッダーとエントリは変わりません）")) return;
+      ngBtn.disabled = true;
+      api("/setup/proposals/reject", { section: p.section, proposalId: p.id }).then(function (r) {
+        ngBtn.disabled = false;
+        if (r.status !== 200) { showMsg((r.json && r.json.error) || "却下に失敗しました。", true); return; }
+        S = r.json;
+        showMsg(p.section + " の整理案を却下して破棄しました（ヘッダーとエントリは変更されていません）。");
+        showAdmin();
+      });
+    });
+    row.appendChild(okBtn); row.appendChild(ngBtn);
+    box.appendChild(row);
+    c.appendChild(box);
+  });
+}
+var hdrSelected = "shared";
+function renderAdminHeader() {
+  var c = $("adm-header"); c.textContent = "";
+  c.appendChild(el("h2", null, "ヘッダー編集"));
+  var f1 = el("div", "field");
+  var lab1 = el("label", "fl", "欄"); lab1.htmlFor = "hdr-section"; f1.appendChild(lab1);
+  var sel = document.createElement("select"); sel.id = "hdr-section"; sel.style.maxWidth = "260px";
+  var hasSelected = false;
+  S.sections.forEach(function (s) {
+    var op = document.createElement("option");
+    op.value = s.name;
+    op.textContent = s.name + "（現在 " + s.entryCount + " 件）";
+    if (s.name === hdrSelected) hasSelected = true;
+    sel.appendChild(op);
+  });
+  if (hasSelected) sel.value = hdrSelected;
+  else if (S.sections.length > 0) hdrSelected = sel.value = S.sections[0].name;
+  f1.appendChild(sel); c.appendChild(f1);
+
+  var f2 = el("div", "field");
+  var lab2 = el("label", "fl", "ヘッダー本文"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
+  var ta = document.createElement("textarea"); ta.id = "hdr-body"; ta.rows = 12;
+  f2.appendChild(ta); c.appendChild(f2);
+
+  var save = el("button", "btn-primary", "保存する"); save.type = "button";
+  function currentSec() {
+    for (var i = 0; i < S.sections.length; i++) if (S.sections[i].name === sel.value) return S.sections[i];
+    return null;
+  }
+  function sync() {
+    hdrSelected = sel.value;
+    var sec = currentSec();
+    ta.value = sec && typeof sec.header === "string" ? sec.header : "";
+    save.textContent = sec && sec.entryCount > 0 ? "保存して旧エントリを退避" : "保存する";
+  }
+  sel.addEventListener("change", sync);
+  sync();
+
+  save.addEventListener("click", function () {
+    var sec = currentSec();
+    if (!sec) return;
+    if (sec.entryCount > 0 && !window.confirm(sec.name + " のヘッダーを更新し、現在の " + sec.entryCount + " 件をアーカイブへ退避しますか？")) return;
+    save.disabled = true;
+    api("/setup/header", { section: sec.name, header: ta.value }).then(function (r) {
+      save.disabled = false;
+      if (r.status !== 200) { showMsg((r.json && r.json.error) || "保存できませんでした。", true); return; }
+      S = r.json;
+      var n = r.json.archivedCount || 0;
+      showMsg(n > 0 ? sec.name + " のヘッダーを保存し、" + n + " 件をアーカイブへ退避しました。" : sec.name + " のヘッダーを保存しました。");
+      showAdmin();
+    });
+  });
+  c.appendChild(save);
 }
 function postConfigThen(body, msg) {
   return api("/setup/config", body).then(function (r) {

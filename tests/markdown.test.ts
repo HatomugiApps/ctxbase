@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyAppend, formatEntry, parseFile, renderFile, type Entry } from "../src/core/index.js";
+import { applyAppend, applyHeaderUpdate, formatEntry, parseFile, renderFile, type Entry } from "../src/core/index.js";
 
 const e = (n: number): Entry => ({
   at: `2026-12-07T09:0${n}:00Z`,
@@ -67,4 +67,17 @@ test("applyAppend also rotates on entry-count threshold", () => {
   const res = applyAppend(content, "shared", e(4), opts);
   assert.equal(res.rotated, true);
   assert.deepEqual(parseFile(res.nextCurrent).entries.map((x) => x.body), ["エントリ3", "エントリ4"]);
+});
+
+test("applyHeaderUpdate replaces header and extracts all existing entries verbatim", () => {
+  const initial = renderFile("# shared\n\n旧ヘッダー", [e(1), e(2)]);
+  const res = applyHeaderUpdate(initial, "# shared\n\n新しい正本ヘッダー");
+  const next = parseFile(res.nextCurrent);
+  assert.equal(next.header, "# shared\n\n新しい正本ヘッダー");
+  assert.equal(next.entries.length, 0);
+  assert.deepEqual(res.archivedEntries, [e(1), e(2)]);
+
+  const fresh = applyHeaderUpdate(null, "# brand-new");
+  assert.equal(parseFile(fresh.nextCurrent).header, "# brand-new");
+  assert.equal(fresh.archivedEntries.length, 0);
 });

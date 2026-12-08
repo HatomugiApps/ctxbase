@@ -8,10 +8,13 @@
 // so policy behavior cannot diverge between paths.
 
 import {
+  ConflictError,
   DEFAULT_ARCHIVE,
+  KeyedMutex,
   StorageAppendExecutor,
   type CtxbaseConfig,
   type Entry,
+  type EntryFingerprint,
 } from "../core/index.js";
 import { R2Storage } from "./r2-storage.js";
 
@@ -22,9 +25,27 @@ export interface AppendDoEnv {
   CTXBASE_CONFIG?: string;
 }
 
+type AppendDoJob =
+  | {
+      op?: "append";
+      section: string;
+      entry: Entry;
+      archive?: typeof DEFAULT_ARCHIVE;
+    }
+  | {
+      op: "updateHeader";
+      section: string;
+      header: string;
+      expectedHeaderSha256?: string;
+      coveredEntries?: EntryFingerprint[];
+    };
+
 export class SectionAppender {
   private readonly storage: R2Storage;
   private readonly fallbackArchive: typeof DEFAULT_ARCHIVE;
+  /** Shared across concurrent fetch() calls within this DO instance so R2
+   *  read-modify-write cycles (append and owner header update) never interleave. */
+  private readonly mutex = new KeyedMutex();
 
   constructor(_state: DurableObjectState, env: AppendDoEnv) {
     let archive = DEFAULT_ARCHIVE;
@@ -44,15 +65,30 @@ export class SectionAppender {
     if (request.method !== "POST") {
       return new Response("method not allowed", { status: 405 });
     }
-    const job = (await request.json()) as {
-      section: string;
-      entry: Entry;
-      archive?: typeof DEFAULT_ARCHIVE;
-    };
+    const job = (await request.json()) as AppendDoJob;
+    if (job.op === "updateHeader") {
+      const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+      try {
+        const result = await executor.updateHeader(job.section, job.header, {
+          expectedHeaderSha256: job.expectedHeaderSha256,
+          coveredEntries: job.coveredEntries,
+        });
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof ConflictError) {
+          return Response.json({ error: "conflict", message: err.message }, { status: 409 });
+        }
+        throw err;
+      }
+    }
     // Archive settings are operator-editable at runtime (v0.2); the calling
     // worker sends its current values with every job so this DO never acts
     // on a stale copy captured at construction time.
-    const executor = new StorageAppendExecutor(this.storage, job.archive ?? this.fallbackArchive);
+    const executor = new StorageAppendExecutor(
+      this.storage,
+      job.archive ?? this.fallbackArchive,
+      this.mutex,
+    );
     const result = await executor.append(job.section, job.entry);
     return Response.json(result);
   }

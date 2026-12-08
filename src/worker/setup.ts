@@ -11,6 +11,12 @@
 // POST /setup/revoke    revoke an agent's credentials (OAuth epoch bump and
 //                       Bearer hash removal in one action)
 // POST /setup/blocktest test a text against the effective blocklist
+// POST /setup/header    owner-only header update + archive old entries (via DO)
+// POST /setup/proposals/prompt    owner-only prompt preview for external AI drafting
+// POST /setup/proposals/generate  owner-only AI draft generation (never mutates header)
+// POST /setup/proposals           owner-only save draft from external AI / manual input
+// POST /setup/proposals/approve   owner-only approve draft -> DO header update + archive
+// POST /setup/proposals/reject    owner-only discard draft (never mutates header)
 // GET  /setup/export    full export (same payload as /export, cookie-friendly)
 //
 // Authentication: the owner token (Authorization header) or the signed
@@ -23,18 +29,30 @@
 
 import {
   Blocklist,
+  ConflictError,
   DEFAULT_BLOCK_PATTERNS,
   DEFAULT_RULES,
   MANDATORY_RULES,
+  MAX_HEADER_BYTES,
+  ProposalStore,
   VERSION,
+  ValidationError,
+  buildPromotionPrompt,
+  byteLength,
   isValidAgentId,
   literalPattern,
   normalizeSystemConfig,
+  parseProposalOutput,
+  sha256Hex,
+  validateProposedHeader,
+  validateProposalDraftObject,
   validateSectionName,
   type MemoryService,
+  type PromotionProposal,
   type SystemConfig,
 } from "../core/index.js";
 import { isOwnerToken, type ConfigProvider, type WorkerDeps } from "./config.js";
+import type { ProposalGenerator } from "./promotion-llm.js";
 import {
   hasOwnerSession,
   ownerSessionClearCookie,
@@ -46,6 +64,8 @@ export interface SetupContext {
   deps: WorkerDeps;
   provider: ConfigProvider;
   service: MemoryService;
+  proposals: ProposalStore;
+  proposalGenerator?: ProposalGenerator | null;
 }
 
 /** Owner gate for every /setup* route: token header or session cookie. */
@@ -82,13 +102,15 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
 
   const sections = [];
   for (const name of [...sectionNames].sort()) {
-    const entries = existing.includes(name) ? await ctx.service.sectionEntries(name) : [];
+    const file = existing.includes(name) ? await ctx.service.sectionFile(name) : { header: "", entries: [] };
+    const { header, entries } = file;
     const kind = name === "inbox" ? "inbox" : name.startsWith("agent-") ? "agent" : "normal";
     sections.push({
       name,
       kind,
       ownerAgent: kind === "agent" ? name.slice("agent-".length) : null,
       exists: existing.includes(name),
+      header,
       entryCount: entries.length,
       recent: entries
         .slice(-10)
@@ -122,6 +144,8 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
     .slice(0, 10)
     .map((e) => ({ at: e.at, via: e.via, excerpt: e.body.slice(0, 80) }));
 
+  const proposals = await ctx.proposals.list();
+
   return {
     version: VERSION,
     onboardingCompleted: system.onboardingCompleted ?? false,
@@ -129,6 +153,11 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
     sections,
     knownSections: system.knownSections,
     recentShared,
+    proposals,
+    promotionLlm: {
+      configured: Boolean(ctx.proposalGenerator),
+      provider: ctx.proposalGenerator?.provider ?? null,
+    },
     archive: system.archive,
     maxEntryChars: ctx.deps.config.maxEntryChars ?? 4000,
     rulesText: system.rulesText ?? null,
@@ -379,6 +408,227 @@ export async function handleSetupBlocktest(request: Request, ctx: SetupContext):
     ...(ctx.deps.config.extraBlockLiterals ?? []).filter((s) => s.length > 0).map(literalPattern),
   ]);
   return Response.json({ matched: blocklist.check(body.text) });
+}
+
+export async function handleSetupHeader(request: Request, ctx: SetupContext): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const body = await readJsonBody(request);
+  if (!body || typeof body.section !== "string" || typeof body.header !== "string") {
+    return Response.json({ error: "section と header（文字列）を指定してください。" }, { status: 400 });
+  }
+  try {
+    validateSectionName(body.section);
+  } catch {
+    return Response.json({ error: "欄名が不正です（英小文字・数字・ハイフンのみ）。" }, { status: 400 });
+  }
+  if (byteLength(body.header) > MAX_HEADER_BYTES) {
+    return Response.json({ error: `header が長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。` }, { status: 400 });
+  }
+  const { archivedCount } = await ctx.service.updateSectionHeader(body.section, body.header);
+  const status = await buildStatus(ctx);
+  return Response.json({ ...status, updatedSection: body.section, archivedCount });
+}
+
+// --- Promotion proposals (stage 4: AI draft -> owner approve/reject) -------
+
+function parseSectionField(body: Record<string, unknown> | null): string | Response {
+  if (!body || typeof body.section !== "string") {
+    return Response.json({ error: "section（文字列）を指定してください。" }, { status: 400 });
+  }
+  try {
+    validateSectionName(body.section);
+  } catch {
+    return Response.json({ error: "欄名が不正です（英小文字・数字・ハイフンのみ）。" }, { status: 400 });
+  }
+  return body.section;
+}
+
+export async function handleSetupProposalPrompt(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const section = parseSectionField(await readJsonBody(request));
+  if (section instanceof Response) return section;
+  const { header, entries } = await ctx.service.sectionFile(section);
+  if (entries.length === 0) {
+    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+  }
+  return Response.json({
+    section,
+    entryCount: entries.length,
+    prompt: buildPromotionPrompt(section, header, entries),
+  });
+}
+
+export async function handleSetupProposalGenerate(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const section = parseSectionField(await readJsonBody(request));
+  if (section instanceof Response) return section;
+  if (!ctx.proposalGenerator) {
+    return Response.json(
+      {
+        error:
+          "整理案生成用の LLM API キーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY のいずれかを設定するか、プロンプトを外部 AI に渡して下書き登録してください。",
+      },
+      { status: 503 },
+    );
+  }
+  const { header, entries } = await ctx.service.sectionFile(section);
+  if (entries.length === 0) {
+    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+  }
+  let draft;
+  try {
+    draft = await ctx.proposalGenerator.generate({ section, header, entries });
+    validateProposedHeader(draft.proposedHeader);
+  } catch (err) {
+    return Response.json(
+      { error: `整理案の生成に失敗しました: ${err instanceof Error ? err.message : String(err)}` },
+      { status: 502 },
+    );
+  }
+  const proposal: PromotionProposal = {
+    id: crypto.randomUUID(),
+    section,
+    createdAt: new Date().toISOString(),
+    ...draft,
+    baseHeader: header,
+    baseHeaderSha256: await sha256Hex(header),
+    sourceEntryCount: entries.length,
+    sourceEntries: entries.map((e) => ({ at: e.at, via: e.via })),
+  };
+  await ctx.proposals.save(proposal);
+  const status = await buildStatus(ctx);
+  return Response.json({ ...status, proposal });
+}
+
+export async function handleSetupProposalSave(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const body = await readJsonBody(request);
+  const section = parseSectionField(body);
+  if (section instanceof Response) return section;
+  const { header, entries } = await ctx.service.sectionFile(section);
+  if (entries.length === 0) {
+    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+  }
+  const model =
+    typeof body?.model === "string" && body.model.trim()
+      ? body.model.trim()
+      : typeof body?.rawJson === "string"
+        ? "external-ai"
+        : "manual";
+  let draft;
+  try {
+    draft =
+      typeof body?.rawJson === "string"
+        ? parseProposalOutput(body.rawJson, model)
+        : validateProposalDraftObject(body ?? {}, model);
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof ValidationError ? err.message : "整理案の形式が不正です。" },
+      { status: 400 },
+    );
+  }
+  const proposal: PromotionProposal = {
+    id: crypto.randomUUID(),
+    section,
+    createdAt: new Date().toISOString(),
+    ...draft,
+    baseHeader: header,
+    baseHeaderSha256: await sha256Hex(header),
+    sourceEntryCount: entries.length,
+    sourceEntries: entries.map((e) => ({ at: e.at, via: e.via })),
+  };
+  await ctx.proposals.save(proposal);
+  const status = await buildStatus(ctx);
+  return Response.json({ ...status, proposal });
+}
+
+export async function handleSetupProposalApprove(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const body = await readJsonBody(request);
+  const section = parseSectionField(body);
+  if (section instanceof Response) return section;
+  const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
+  if (!proposalId) {
+    return Response.json({ error: "proposalId を指定してください。" }, { status: 400 });
+  }
+  const proposal = await ctx.proposals.get(section);
+  if (!proposal) {
+    return Response.json({ error: "承認対象の整理案が見つかりません。" }, { status: 404 });
+  }
+  if (proposal.id !== proposalId) {
+    return Response.json(
+      { error: "整理案が更新されています。画面を更新して最新の案を確認してください。" },
+      { status: 409 },
+    );
+  }
+  const finalHeader = typeof body?.header === "string" ? body.header : proposal.proposedHeader;
+  try {
+    validateProposedHeader(finalHeader);
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof ValidationError ? err.message : "header が不正です。" },
+      { status: 400 },
+    );
+  }
+  let archivedCount: number;
+  let keptCount: number;
+  try {
+    const res = await ctx.service.updateSectionHeader(section, finalHeader, {
+      expectedHeaderSha256: proposal.baseHeaderSha256,
+      coveredEntries: proposal.sourceEntries,
+    });
+    archivedCount = res.archivedCount;
+    keptCount = res.keptCount;
+  } catch (err) {
+    if (err instanceof ConflictError) {
+      return Response.json({ error: err.message }, { status: 409 });
+    }
+    throw err;
+  }
+  await ctx.proposals.delete(section);
+  const status = await buildStatus(ctx);
+  return Response.json({
+    ...status,
+    approvedSection: section,
+    proposalId: proposal.id,
+    archivedCount,
+    keptCount,
+  });
+}
+
+export async function handleSetupProposalReject(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const body = await readJsonBody(request);
+  const section = parseSectionField(body);
+  if (section instanceof Response) return section;
+  const proposal = await ctx.proposals.get(section);
+  if (!proposal) {
+    return Response.json({ error: "却下対象の整理案が見つかりません。" }, { status: 404 });
+  }
+  if (typeof body?.proposalId === "string" && body.proposalId.trim() && proposal.id !== body.proposalId.trim()) {
+    return Response.json(
+      { error: "整理案が更新されています。画面を更新して最新の案を確認してください。" },
+      { status: 409 },
+    );
+  }
+  await ctx.proposals.delete(section);
+  const status = await buildStatus(ctx);
+  return Response.json({ ...status, rejectedSection: section, proposalId: proposal.id });
 }
 
 export async function handleSetupExport(request: Request, ctx: SetupContext): Promise<Response> {

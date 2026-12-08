@@ -92,6 +92,7 @@ export const DEFAULT_ARCHIVE: ArchiveOptions = {
 };
 
 export const DEFAULT_MAX_ENTRY_CHARS = 4000;
+export const MAX_HEADER_BYTES = 512 * 1024;
 
 export class CtxbaseError extends Error {
   readonly code: string;
@@ -119,5 +120,11 @@ export class BlockedError extends CtxbaseError {
 export class ValidationError extends CtxbaseError {
   constructor(message: string) {
     super("invalid_argument", message);
+  }
+}
+
+export class ConflictError extends CtxbaseError {
+  constructor(message: string) {
+    super("conflict", message);
   }
 }

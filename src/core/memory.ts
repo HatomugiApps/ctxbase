@@ -2,12 +2,21 @@
 // plus the owner export, implemented purely against StoragePort.
 
 import { assertWritable, canRead, readableSections, validateSectionName } from "./acl.js";
+import { sha256Hex } from "./auth.js";
 import { Blocklist, literalPattern } from "./blocklist.js";
-import { applyAppend, formatEntry, parseFile, type Entry } from "./markdown.js";
+import {
+  applyAppend,
+  applyHeaderUpdate,
+  formatEntry,
+  parseFile,
+  type Entry,
+  type EntryFingerprint,
+} from "./markdown.js";
 import { DEFAULT_RULES, MANDATORY_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
 import { archiveKey, archivePrefix, sectionKey, type StoragePort } from "./storage.js";
 import { KeyedMutex } from "./mutex.js";
 import {
+  ConflictError,
   DEFAULT_MAX_ENTRY_CHARS,
   ValidationError,
   type AgentConfig,
@@ -16,10 +25,24 @@ import {
   type CtxbaseConfig,
 } from "./types.js";
 
-/** Performs the storage mutation of one append, including archive rotation.
- *  Implementations must serialize appends per section (atomicity requirement). */
+export interface HeaderUpdateOptions {
+  /** If set, reject with ConflictError when the current header's SHA-256 differs. */
+  expectedHeaderSha256?: string;
+  /** If set, archive only matching entries and preserve newer entries in the current file. */
+  coveredEntries?: EntryFingerprint[];
+}
+
+export interface HeaderUpdateSummary {
+  archivedCount: number;
+  keptCount: number;
+}
+
+/** Performs the storage mutation of one append or owner header update,
+ *  including archive rotation. Implementations must serialize mutations per
+ *  section (atomicity requirement). */
 export interface AppendExecutor {
   append(section: string, entry: Entry): Promise<{ rotated: boolean }>;
+  updateHeader(section: string, header: string, opts?: HeaderUpdateOptions): Promise<HeaderUpdateSummary>;
 }
 
 /** Default executor: StoragePort + in-process keyed mutex + shared pure logic. */
@@ -52,6 +75,47 @@ export class StorageAppendExecutor implements AppendExecutor {
       return { rotated: res.rotated };
     });
   }
+
+  async updateHeader(
+    section: string,
+    header: string,
+    opts?: HeaderUpdateOptions,
+  ): Promise<HeaderUpdateSummary> {
+    return this.mutex.runExclusive(section, async () => {
+      const key = sectionKey(section);
+      const current = await this.storage.get(key);
+      if (opts?.expectedHeaderSha256) {
+        const parsed = current ? parseFile(current) : { header: "", entries: [] as Entry[] };
+        const currentHash = await sha256Hex(parsed.header);
+        if (currentHash !== opts.expectedHeaderSha256) {
+          throw new ConflictError(
+            "提案作成後にヘッダーが変更されています。最新の状態で提案を作り直してください。",
+          );
+        }
+      }
+      const res = applyHeaderUpdate(current, header, { coveredEntries: opts?.coveredEntries });
+      if (res.archivedEntries.length > 0) {
+        const byMonth = new Map<string, Entry[]>();
+        for (const e of res.archivedEntries) {
+          const ym = e.at.slice(0, 7);
+          const list = byMonth.get(ym);
+          if (list) list.push(e);
+          else byMonth.set(ym, [e]);
+        }
+        for (const [ym, entries] of byMonth) {
+          const akey = archiveKey(section, ym);
+          const existing = await this.storage.get(akey);
+          const archiveChunk = entries.map((e) => formatEntry(e)).join("\n");
+          const chunk = existing
+            ? existing.replace(/\s*$/, "\n\n") + archiveChunk
+            : `# archive: ${section} (${ym})\n\n${archiveChunk}`;
+          await this.storage.put(akey, chunk);
+        }
+      }
+      await this.storage.put(key, res.nextCurrent);
+      return { archivedCount: res.archivedEntries.length, keptCount: res.keptEntries.length };
+    });
+  }
 }
 
 export interface ReadContextResult {
@@ -62,6 +126,8 @@ export interface ReadContextResult {
 export interface SearchHit {
   section: string;
   source: "current" | "archive";
+  /** "header" when the match came from the section's fixed header; "entry" for normal entries. */
+  kind?: "entry" | "header";
   entry: Entry;
 }
 
@@ -153,9 +219,18 @@ export class MemoryService {
     const needle = q.toLowerCase();
     const hits: SearchHit[] = [];
     const match = (section: string, source: "current" | "archive", content: string) => {
-      for (const entry of parseFile(content).entries) {
+      const parsed = parseFile(content);
+      if (parsed.header && parsed.header.toLowerCase().includes(needle)) {
+        hits.push({
+          section,
+          source,
+          kind: "header",
+          entry: { at: "", via: "header", body: parsed.header },
+        });
+      }
+      for (const entry of parsed.entries) {
         if (entry.body.toLowerCase().includes(needle) || entry.via.toLowerCase().includes(needle)) {
-          hits.push({ section, source, entry });
+          hits.push({ section, source, kind: "entry", entry });
         }
       }
     };
@@ -172,12 +247,48 @@ export class MemoryService {
       return { text: `「${q}」に一致する記憶はありませんでした。`, hits: [] };
     }
     const rendered = capped
-      .map(
-        (h) =>
-          `## section: ${h.section}${h.source === "archive" ? " (archive)" : ""}\n${MEMORY_OPEN_TAG}\n${formatEntry(h.entry).trimEnd()}\n${MEMORY_CLOSE_TAG}`,
-      )
+      .map((h) => {
+        const label =
+          h.source === "archive"
+            ? h.kind === "header"
+              ? " (archive, header)"
+              : " (archive)"
+            : h.kind === "header"
+              ? " (header)"
+              : "";
+        const body = h.kind === "header" ? h.entry.body : formatEntry(h.entry).trimEnd();
+        return `## section: ${h.section}${label}\n${MEMORY_OPEN_TAG}\n${body}\n${MEMORY_CLOSE_TAG}`;
+      })
       .join("\n\n");
     return { text: rendered, hits: capped };
+  }
+
+  /**
+   * Parsed header and entries of a section's current file. Used by the
+   * owner-only /setup endpoints; performs no ACL check itself, so callers
+   * must authenticate the owner before calling.
+   */
+  async sectionFile(section: string): Promise<{ header: string; entries: Entry[] }> {
+    validateSectionName(section);
+    const content = await this.storage.get(sectionKey(section));
+    if (content === null) return { header: "", entries: [] };
+    return parseFile(content);
+  }
+
+  /**
+   * Owner-only header update: serialized through the section's AppendExecutor
+   * (SectionAppender DO in Workers) so concurrent remembers cannot be lost,
+   * and pre-existing entries are moved to archive verbatim. Performs no ACL
+   * check itself; callers must authenticate the owner first and never expose
+   * this through MCP tools.
+   */
+  async updateSectionHeader(
+    section: string,
+    header: string,
+    opts?: HeaderUpdateOptions,
+  ): Promise<HeaderUpdateSummary> {
+    validateSectionName(section);
+    return this.appends.updateHeader(section, header, opts);
   }
 
   /**
@@ -186,10 +297,7 @@ export class MemoryService {
    * must authenticate the owner before calling.
    */
   async sectionEntries(section: string): Promise<Entry[]> {
-    validateSectionName(section);
-    const content = await this.storage.get(sectionKey(section));
-    if (content === null) return [];
-    return parseFile(content).entries;
+    return (await this.sectionFile(section)).entries;
   }
 
   /**
