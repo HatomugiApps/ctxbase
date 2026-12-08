@@ -177,7 +177,7 @@ export function buildPromotionPrompt(section: string, header: string, entries: E
     "{",
     '  "summary": "整理の要点（1〜3文の日本語）",',
     '  "proposedHeader": "更新後の固定ヘッダー全文（Markdown）",',
-    '  "promoted": [{ "text": "昇格した内容", "reason": "根拠・出所（例: 2026-12-08 via: muse）" }],',
+    '  "promoted": [{ "text": "昇格した内容", "reason": "根拠・出所（例: 2026-12-08 via: claude-code）" }],',
     '  "merged": [{ "text": "統合・訂正した内容", "reason": "元の記述との関係" }],',
     '  "dropped": [{ "text": "削除・見送り候補", "reason": "理由（例: 接続テスト記録のためアーカイブ送り）" }]',
     "}",
@@ -225,12 +225,12 @@ export class ProposalStore {
   }
 
   async list(): Promise<PromotionProposal[]> {
-    const keys = await this.storage.list(SYSTEM_PROPOSALS_PREFIX);
+    const keys = (await this.storage.list(SYSTEM_PROPOSALS_PREFIX)).filter((k) =>
+      /^_system\/proposals\/([a-z0-9][a-z0-9-]*)\.json$/.test(k),
+    );
+    const raws = await Promise.all(keys.map((key) => this.storage.get(key)));
     const proposals: PromotionProposal[] = [];
-    for (const key of keys) {
-      const m = /^_system\/proposals\/([a-z0-9][a-z0-9-]*)\.json$/.exec(key);
-      if (!m) continue;
-      const raw = await this.storage.get(key);
+    for (const raw of raws) {
       if (!raw) continue;
       try {
         const parsed = JSON.parse(raw) as unknown;

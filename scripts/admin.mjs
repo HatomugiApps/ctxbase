@@ -1,0 +1,360 @@
+// Owner CLI for day-to-day administration without opening /setup in a browser.
+//
+// Usage:
+//   CTXBASE_URL=https://your-worker.example.workers.dev \
+//   CTXBASE_OWNER_TOKEN=ctxo_... \
+//   npm run admin -- <command> [args]
+//
+// Commands:
+//   status
+//   agent add <id> [--bearer|--oauth] [--label <name>]
+//   agent issue-token <id>
+//   agent revoke <id>
+//   agent remove <id>
+//   acl <id> [--read sec1,sec2] [--write sec1,sec2]
+//   block list | add <word> [--regex] | remove <word> | test <text>
+//   proposal list | show <section> | generate <section> | approve <section> | reject <section>
+//
+// Security invariant: Bearer tokens are generated locally in this process;
+// only their SHA-256 hash is sent to the server, matching the browser flow.
+import { createHash, randomBytes } from "node:crypto";
+
+const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
+
+環境変数:
+  CTXBASE_URL          例: https://ctxbase.example.workers.dev
+  CTXBASE_OWNER_TOKEN  オーナートークン（ctxo_...）
+
+コマンド:
+  npm run admin -- status
+  npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
+  npm run admin -- agent issue-token <id>
+  npm run admin -- agent revoke <id>
+  npm run admin -- agent remove <id>
+  npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]
+  npm run admin -- block list
+  npm run admin -- block add <語句> [--regex]
+  npm run admin -- block remove <語句>
+  npm run admin -- block test <判定したい文字列>
+  npm run admin -- proposal list
+  npm run admin -- proposal show <欄名>
+  npm run admin -- proposal generate <欄名>
+  npm run admin -- proposal approve <欄名>
+  npm run admin -- proposal reject <欄名>
+`;
+
+const argv = process.argv.slice(2);
+if (argv.length === 0 || argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
+  console.log(HELP.trimEnd());
+  process.exit(0);
+}
+
+function takeOption(args, flag) {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  args.splice(idx, 2);
+  return val;
+}
+
+function takeBool(args, flag) {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return false;
+  args.splice(idx, 1);
+  return true;
+}
+
+const args = [...argv];
+const baseRaw = takeOption(args, "--url") ?? process.env.CTXBASE_URL ?? "";
+const ownerToken = takeOption(args, "--token") ?? process.env.CTXBASE_OWNER_TOKEN ?? "";
+const base = baseRaw.replace(/\/$/, "");
+
+if (!base || !ownerToken) {
+  console.error("エラー: 環境変数 CTXBASE_URL と CTXBASE_OWNER_TOKEN を設定してください（--help で使い方表示）。");
+  process.exit(1);
+}
+
+const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
+
+async function callSetup(path, method = "GET", body = undefined) {
+  const headers = { authorization: `Bearer ${ownerToken}` };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    const msg = (json && json.error) || `HTTP ${res.status}`;
+    console.error(`失敗 (${path}): ${msg}`);
+    process.exit(1);
+  }
+  return json;
+}
+
+function snippetFor(agentId, token) {
+  const url = `${base}/mcp/${agentId}`;
+  if (agentId === "claude-code") {
+    return `claude mcp add --transport http ctxbase ${url} --header "Authorization: Bearer ${token}"`;
+  }
+  if (agentId === "gemini-cli") {
+    return JSON.stringify(
+      { mcpServers: { ctxbase: { httpUrl: url, headers: { Authorization: `Bearer ${token}` } } } },
+      null,
+      2,
+    );
+  }
+  return `接続URL: ${url}\nAuthorization: Bearer ${token}`;
+}
+
+async function issueLocalBearerToken(agentId) {
+  const b64 = randomBytes(32).toString("base64url");
+  const token = `ctxb_${agentId}_${b64}`;
+  await callSetup("/setup/token-hash?lite=1", "POST", {
+    agentId,
+    tokenSha256: sha256Hex(token),
+  });
+  return token;
+}
+
+function parseCsv(val) {
+  if (!val || val === "none" || val === "-") return [];
+  return val
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+const cmd = args.shift();
+
+if (cmd === "status") {
+  const st = await callSetup("/setup/status");
+  console.log(`ctxbase v${st.version} (${base})`);
+  console.log("\n[つないでいるAI]");
+  if (!st.agents || st.agents.length === 0) {
+    console.log("  （なし）");
+  } else {
+    for (const a of st.agents) {
+      const name = a.label && a.label !== a.id ? `${a.label} (${a.id})` : a.id;
+      const state = a.connected ? `接続済み (${a.lastSeenAt})` : "未接続";
+      console.log(`  - ${name} [${a.authKind}] ${state}`);
+      console.log(`    read=${(a.read || []).join(",") || "なし"} / write=${(a.write || []).join(",") || "なし"}`);
+    }
+  }
+  console.log("\n[記憶の欄]");
+  for (const s of st.sections || []) {
+    const hdr = s.header ? `まとめ ${s.header.length}文字` : "まとめなし";
+    console.log(`  - ${s.name}: 追記 ${s.entryCount} 件（${hdr}）`);
+  }
+  const props = st.proposals || [];
+  console.log(`\n[確認待ちのまとめ案] ${props.length} 件`);
+  for (const p of props) {
+    console.log(`  - ${p.section}: 対象 ${p.sourceEntryCount} 件 (${p.model}) — ${p.summary}`);
+  }
+} else if (cmd === "agent") {
+  const sub = args.shift();
+  if (sub === "add") {
+    const isOAuth = takeBool(args, "--oauth");
+    takeBool(args, "--bearer");
+    const label = takeOption(args, "--label");
+    const id = args.shift();
+    if (!id) {
+      console.error("使い方: npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]");
+      process.exit(1);
+    }
+    const authKind = isOAuth ? "oauth" : "bearer";
+    const addPayload = { id, authKind };
+    if (label) addPayload.label = label;
+    await callSetup("/setup/agents?lite=1", "POST", { add: addPayload });
+    console.log(`追加しました: ${label ? `${label} (${id})` : id} [${authKind}]`);
+    if (authKind === "oauth") {
+      console.log(`専用接続URL: ${base}/mcp/${id}`);
+    } else {
+      const token = await issueLocalBearerToken(id);
+      console.log("接続設定（キー本体の表示はこの1回だけです）:\n");
+      console.log(snippetFor(id, token));
+    }
+  } else if (sub === "issue-token") {
+    const id = args.shift();
+    if (!id) {
+      console.error("使い方: npm run admin -- agent issue-token <id>");
+      process.exit(1);
+    }
+    const token = await issueLocalBearerToken(id);
+    console.log(`${id} の接続キーを発行しました（表示はこの1回だけです）:\n`);
+    console.log(snippetFor(id, token));
+  } else if (sub === "revoke") {
+    const id = args.shift();
+    if (!id) {
+      console.error("使い方: npm run admin -- agent revoke <id>");
+      process.exit(1);
+    }
+    await callSetup("/setup/revoke?lite=1", "POST", { agentId: id });
+    console.log(`${id} の接続を無効にしました。`);
+  } else if (sub === "remove") {
+    const id = args.shift();
+    if (!id) {
+      console.error("使い方: npm run admin -- agent remove <id>");
+      process.exit(1);
+    }
+    await callSetup("/setup/agents?lite=1", "POST", { remove: id });
+    console.log(`${id} を一覧から削除しました（過去の記録は残っています）。`);
+  } else {
+    console.error(`不明な agent サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else if (cmd === "acl") {
+  const readOpt = takeOption(args, "--read");
+  const writeOpt = takeOption(args, "--write");
+  const id = args.shift();
+  if (!id || (readOpt === undefined && writeOpt === undefined)) {
+    console.error("使い方: npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]");
+    process.exit(1);
+  }
+  const st = await callSetup("/setup/status?lite=1");
+  const target = (st.agents || []).find((a) => a.id === id);
+  if (!target) {
+    console.error(`指定されたAI（${id}）は登録されていません。`);
+    process.exit(1);
+  }
+  const nextRead = readOpt !== undefined ? parseCsv(readOpt) : target.read;
+  const nextWrite = writeOpt !== undefined ? parseCsv(writeOpt) : target.write;
+  const known = new Set(["shared", "inbox", ...(st.knownSections || [])]);
+  for (const s of [...nextRead, ...nextWrite]) {
+    if (!s.startsWith("agent-")) known.add(s);
+  }
+  const patchAgents = st.agents.map((a) =>
+    a.id === id ? { id: a.id, read: nextRead, write: nextWrite } : { id: a.id, read: a.read, write: a.write },
+  );
+  await callSetup("/setup/config?lite=1", "POST", {
+    agents: patchAgents,
+    knownSections: [...known],
+  });
+  console.log(`${id} の共有範囲を更新しました: read=[${nextRead.join(",")}] write=[${nextWrite.join(",")}]`);
+} else if (cmd === "block") {
+  const sub = args.shift();
+  if (sub === "list") {
+    const st = await callSetup("/setup/status?lite=1");
+    console.log("組み込み:", (st.builtinBlockLabels || []).join("、"));
+    console.log("追加語句:", (st.extraBlockLiterals || []).join(", ") || "（なし）");
+    console.log(
+      "追加正規表現:",
+      (st.extraBlockPatterns || []).map((p) => p.pattern).join(", ") || "（なし）",
+    );
+  } else if (sub === "add") {
+    const isRegex = takeBool(args, "--regex");
+    const word = args.join(" ").trim();
+    if (!word) {
+      console.error("使い方: npm run admin -- block add <語句> [--regex]");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    if (isRegex) {
+      const next = [...(st.extraBlockPatterns || []), { label: "カスタム正規表現", pattern: word }];
+      await callSetup("/setup/config?lite=1", "POST", { extraBlockPatterns: next });
+    } else {
+      const next = [...new Set([...(st.extraBlockLiterals || []), word])];
+      await callSetup("/setup/config?lite=1", "POST", { extraBlockLiterals: next });
+    }
+    console.log(`拒否語句を追加しました: ${word}${isRegex ? " (正規表現)" : ""}`);
+  } else if (sub === "remove") {
+    const word = args.join(" ").trim();
+    if (!word) {
+      console.error("使い方: npm run admin -- block remove <語句>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const nextLit = (st.extraBlockLiterals || []).filter((x) => x !== word);
+    const nextPat = (st.extraBlockPatterns || []).filter((p) => p.pattern !== word);
+    await callSetup("/setup/config?lite=1", "POST", {
+      extraBlockLiterals: nextLit,
+      extraBlockPatterns: nextPat,
+    });
+    console.log(`拒否語句を削除しました: ${word}`);
+  } else if (sub === "test") {
+    const text = args.join(" ");
+    const res = await callSetup("/setup/blocktest", "POST", { text });
+    console.log(res.matched ? `保存を拒否します（一致: ${res.matched}）` : "保存できます（該当なし）");
+  } else {
+    console.error(`不明な block サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else if (cmd === "proposal") {
+  const sub = args.shift();
+  if (sub === "list") {
+    const st = await callSetup("/setup/status");
+    const props = st.proposals || [];
+    if (props.length === 0) {
+      console.log("確認待ちのまとめ案はありません。");
+    } else {
+      for (const p of props) {
+        console.log(`- ${p.section} (id=${p.id}, 対象 ${p.sourceEntryCount} 件, model=${p.model})\n  ${p.summary}`);
+      }
+    }
+  } else if (sub === "show") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal show <欄名>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status");
+    const p = (st.proposals || []).find((x) => x.section === section);
+    if (!p) {
+      console.error(`${section} に確認待ちのまとめ案はありません。`);
+      process.exit(1);
+    }
+    console.log(`=== ${p.section} (${p.model} / 対象 ${p.sourceEntryCount} 件) ===`);
+    console.log(`概要: ${p.summary}\n`);
+    console.log("--- 更新後のまとめ ---");
+    console.log(p.proposedHeader);
+  } else if (sub === "generate") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal generate <欄名>");
+      process.exit(1);
+    }
+    const res = await callSetup("/setup/proposals/generate", "POST", { section });
+    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, 対象 ${res.proposal.sourceEntryCount} 件)`);
+    console.log(`概要: ${res.proposal.summary}`);
+  } else if (sub === "approve") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal approve <欄名>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status");
+    const p = (st.proposals || []).find((x) => x.section === section);
+    if (!p) {
+      console.error(`${section} に確認待ちのまとめ案はありません。`);
+      process.exit(1);
+    }
+    const res = await callSetup("/setup/proposals/approve", "POST", {
+      section,
+      proposalId: p.id,
+    });
+    console.log(
+      `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount} 件、維持: ${res.keptCount} 件）。`,
+    );
+  } else if (sub === "reject") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal reject <欄名>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status");
+    const p = (st.proposals || []).find((x) => x.section === section);
+    if (!p) {
+      console.error(`${section} に確認待ちのまとめ案はありません。`);
+      process.exit(1);
+    }
+    await callSetup("/setup/proposals/reject", "POST", { section, proposalId: p.id });
+    console.log(`${section} のまとめ案を破棄しました。`);
+  } else {
+    console.error(`不明な proposal サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else {
+  console.error(`不明なコマンドです: ${cmd}（--help で使い方表示）`);
+  process.exit(1);
+}

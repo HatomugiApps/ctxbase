@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import vm from "node:vm";
+
+const execFileAsync = promisify(execFile);
 
 import {
   InMemoryStorage,
@@ -833,4 +838,230 @@ test("POST /setup/header groups archived entries by month and appends to existin
   assert.deepEqual(dec.entries.map((e) => `${e.at}|${e.via}|${e.body}`), [
     "2026-12-08T05:00:00Z|alice|12月エントリ",
   ]);
+});
+
+// ---------- /setup UX overhaul: speed (batch + lite + 0-R2 shell), copy guardrails, admin CLI ----------
+
+test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutations avoid spaces/* reads", async () => {
+  const inner = new InMemoryStorage();
+  await inner.put("spaces/shared.md", "# shared\n\n---\n[2026-12-08T00:00:00Z | via: alice]\n\n記録1\n");
+  await inner.put("spaces/projects.md", "# projects\n");
+  const ops: string[] = [];
+  const counted: StoragePort = {
+    async get(k) { ops.push(`GET ${k}`); return inner.get(k); },
+    async put(k, v) { ops.push(`PUT ${k}`); return inner.put(k, v); },
+    async delete(k) { ops.push(`DEL ${k}`); return inner.delete ? inner.delete(k) : inner.put(k, ""); },
+    async list(p) { ops.push(`LIST ${p}`); return inner.list(p); },
+    async getVersioned(k) {
+      ops.push(`GET_V ${k}`);
+      const v = await inner.get(k);
+      return v === null ? null : { value: v, version: `etag-${v.length}` };
+    },
+    async putVersioned(k, v) {
+      ops.push(`PUT_V ${k}`);
+      await inner.put(k, v);
+      return `etag-${v.length}`;
+    },
+  };
+
+  const ownerHash = await sha256Hex("owner-token");
+  const newWorker = () =>
+    createWorker({
+      storage: counted,
+      configProvider: new StorageConfigProvider(counted, { ownerTokenHash: ownerHash }),
+      oauthSecret: OAUTH_SECRET,
+    });
+
+  // 1. Unauthenticated and session-cookie GET /setup must perform 0 R2 calls.
+  ops.splice(0);
+  const unauthPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`));
+  assert.equal(unauthPage.status, 401);
+  assert.deepEqual(ops, []);
+
+  const cookie = await loginCookie(newWorker());
+  ops.splice(0);
+  const authedPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`, { headers: { cookie } }));
+  assert.equal(authedPage.status, 200);
+  assert.deepEqual(ops, []);
+
+  // 2. Step 1 -> Step 2 batch add of 4 presets with ?lite=1 does 1 GET_V + 1 PUT_V + 1 status GET (3 R2 ops, 0 spaces/* reads).
+  ops.splice(0);
+  const batchRes = await newWorker().fetch(
+    new Request(`${ORIGIN}/setup/agents?lite=1`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({
+        add: [
+          { id: "claude-web", label: "Claude", authKind: "oauth" },
+          { id: "chatgpt", label: "ChatGPT", authKind: "oauth" },
+          { id: "claude-code", label: "Claude Code", authKind: "bearer" },
+          { id: "gemini-cli", label: "Gemini CLI", authKind: "bearer" },
+        ],
+      }),
+    }),
+  );
+  assert.equal(batchRes.status, 200);
+  const batchJson = (await batchRes.json()) as any;
+  assert.equal(batchJson.lite, true);
+  assert.deepEqual(
+    batchJson.agents.map((a: any) => a.id),
+    ["claude-web", "chatgpt", "claude-code", "gemini-cli"],
+  );
+  assert.equal(ops.length, 3, `expected 3 R2 ops for batch add, got ${ops.length}: ${ops.join(", ")}`);
+  assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
+
+  // 3. Step 2 background poll GET /setup/status?lite=1 does 2 R2 reads and 0 spaces/* reads.
+  ops.splice(0);
+  const pollRes = await newWorker().fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: { cookie } }));
+  assert.equal(pollRes.status, 200);
+  assert.equal(ops.length, 2, `expected 2 R2 ops for lite status poll, got ${ops.length}: ${ops.join(", ")}`);
+  assert.ok(!ops.some((o: string) => o.includes("spaces/")));
+
+  // 4. Full GET /setup/status never reads spaces/shared.md twice.
+  ops.splice(0);
+  const fullRes = await newWorker().fetch(new Request(`${ORIGIN}/setup/status`, { headers: { cookie } }));
+  assert.equal(fullRes.status, 200);
+  const sharedGets = ops.filter((o: string) => o === "GET spaces/shared.md");
+  assert.equal(sharedGets.length, 1, `spaces/shared.md should be read once, got ${sharedGets.length}`);
+});
+
+test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded character names in /setup", async () => {
+  const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const html = await (await worker.fetch(new Request(`${ORIGIN}/setup`, { headers: ownerHeaders() }))).text();
+
+  const bannedPhrases = [
+    "出所つき",
+    "アーカイブへ退避",
+    "旧エントリを退避",
+    "昇格候補",
+    "慎重スタート",
+    "選ぶと起きること",
+    "agent-<id>",
+    "刻印します",
+    "推論で見た平文",
+    "構造では防げません",
+  ];
+  for (const phrase of bannedPhrases) {
+    assert.ok(!html.includes(phrase), `/setup must not contain banned slop/jargon phrase: ${phrase}`);
+  }
+
+  const bannedNames = [
+    /\bfuka\b/i,
+    /\breina\b/i,
+    /\bmuse\b/i,
+    /\bkasumi\b/i,
+    /\bhinata\b/i,
+    /風花/,
+    /玲奈/,
+    /かすみ/,
+    /ひなた/,
+    /むぎ/,
+  ];
+  for (const re of bannedNames) {
+    assert.ok(!re.test(html), `/setup must not hardcode personal/character proper noun matching ${re}`);
+  }
+
+  // Required DADS layout & loading elements
+  assert.ok(html.includes('id="boot-loading"'));
+  assert.ok(html.includes('id="save-state"'));
+  assert.ok(html.includes("withBusy"));
+  assert.ok(html.includes("共有欄"));
+  assert.ok(html.includes("メモ箱（片道）"));
+  assert.ok(html.includes("agentLabel(receiver)"));
+  assert.ok(html.includes("agentLabel(sender)"));
+});
+
+test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and proposals without browser", async () => {
+  const storage = new InMemoryStorage();
+  await storage.put("spaces/shared.md", "# shared\n\n初期まとめ\n");
+  const provider = new StaticConfigProvider(await baseConfig(), storage);
+  const worker = createWorker({
+    storage,
+    configProvider: provider,
+    oauthSecret: OAUTH_SECRET,
+    proposalGenerator: {
+      provider: "cli-mock",
+      async generate({ section, entries }) {
+        return {
+          model: "cli-mock:v1",
+          summary: `${section} の ${entries.length} 件を整理`,
+          proposedHeader: `# ${section}\n\n- CLI承認済みのまとめ`,
+          promoted: [{ text: "CLI承認済みのまとめ", reason: "via: cursor" }],
+          merged: [],
+          dropped: [],
+        };
+      },
+    },
+  });
+
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = Buffer.concat(chunks);
+    const request = new Request(`http://127.0.0.1${req.url}`, {
+      method: req.method,
+      headers: req.headers as Record<string, string>,
+      body: body.length ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const runCli = async (...cliArgs: string[]) => {
+    const { stdout } = await execFileAsync("node", ["scripts/admin.mjs", ...cliArgs], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, CTXBASE_URL: baseUrl, CTXBASE_OWNER_TOKEN: "owner-token" },
+    });
+    return stdout;
+  };
+
+  try {
+    assert.ok((await runCli("--help")).includes("ctxbase owner admin CLI"));
+
+    // Add agent + locally generated Bearer token
+    const added = await runCli("agent", "add", "cursor", "--bearer", "--label", "Cursor");
+    const tokMatch = /ctxb_cursor_[A-Za-z0-9_-]+/.exec(added);
+    assert.ok(tokMatch, `expected bearer token in CLI output: ${added}`);
+    const cursorToken = tokMatch[0];
+
+    // Connect and write an entry using the CLI-issued token
+    const rem = await rpc(
+      worker,
+      "/mcp/cursor",
+      1,
+      "tools/call",
+      { name: "remember", arguments: { section: "shared", text: "CLI経由で追加したAIからの記録" } },
+      cursorToken,
+    );
+    assert.equal(rem.json.result.isError, false);
+
+    // Blocklist add + test
+    await runCli("block", "add", "極秘コード999");
+    const bt = await runCli("block", "test", "これは極秘コード999を含む");
+    assert.ok(bt.includes("保存を拒否します"));
+
+    // Proposal generate + approve via CLI
+    const genOut = await runCli("proposal", "generate", "shared");
+    assert.ok(genOut.includes("まとめ案を下書きしました"));
+    const appOut = await runCli("proposal", "approve", "shared");
+    assert.ok(appOut.includes("まとめを更新しました"));
+    assert.ok(((await storage.get("spaces/shared.md")) ?? "").includes("CLI承認済みのまとめ"));
+
+    // ACL update + revoke via CLI
+    await runCli("acl", "cursor", "--read", "shared", "--write", "inbox");
+    await runCli("agent", "revoke", "cursor");
+    const dead = await rpc(worker, "/mcp/cursor", 2, "initialize", {}, cursorToken);
+    assert.equal(dead.status, 401);
+
+    const statusOut = await runCli("status");
+    assert.ok(statusOut.includes("Cursor (cursor)"));
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
 });

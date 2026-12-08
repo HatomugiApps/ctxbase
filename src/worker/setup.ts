@@ -92,36 +92,13 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
 
 const BODY_PREVIEW_CHARS = 500;
 
-export async function buildStatus(ctx: SetupContext): Promise<Record<string, unknown>> {
-  const system = await ctx.provider.getSystem();
-  const status = await ctx.provider.status.loadStatus();
-  const existing = await ctx.service.existingSections();
-
-  const sectionNames = new Set<string>(["shared", "inbox", ...system.knownSections, ...existing]);
-  for (const a of system.agents) sectionNames.add(`agent-${a.id}`);
-
-  const sections = [];
-  for (const name of [...sectionNames].sort()) {
-    const file = existing.includes(name) ? await ctx.service.sectionFile(name) : { header: "", entries: [] };
-    const { header, entries } = file;
-    const kind = name === "inbox" ? "inbox" : name.startsWith("agent-") ? "agent" : "normal";
-    sections.push({
-      name,
-      kind,
-      ownerAgent: kind === "agent" ? name.slice("agent-".length) : null,
-      exists: existing.includes(name),
-      header,
-      entryCount: entries.length,
-      recent: entries
-        .slice(-10)
-        .reverse()
-        .map((e) => ({ at: e.at, via: e.via, body: e.body.slice(0, BODY_PREVIEW_CHARS) })),
-    });
-  }
-
-  const sharedEntries = existing.includes("shared") ? await ctx.service.sectionEntries("shared") : [];
-  const agents = system.agents.map((a) => {
-    const mine = sharedEntries.filter((e) => e.via === a.id);
+export function buildAgentsSummary(
+  system: SystemConfig,
+  status: { agents: Record<string, { lastSeenAt?: string }> },
+  sharedEntries?: { at: string; via: string; body: string }[],
+) {
+  return system.agents.map((a) => {
+    const mine = sharedEntries ? sharedEntries.filter((e) => e.via === a.id) : [];
     const last = mine[mine.length - 1];
     const lastSeenAt = status.agents[a.id]?.lastSeenAt ?? null;
     return {
@@ -134,17 +111,88 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
       write: a.write,
       lastSeenAt,
       connected: lastSeenAt !== null,
-      sharedRecorded: mine.length > 0,
-      sharedLastAt: last ? last.at : null,
+      ...(sharedEntries
+        ? {
+            sharedRecorded: mine.length > 0,
+            sharedLastAt: last ? last.at : null,
+          }
+        : {}),
     };
   });
+}
+
+export async function buildLiteStatus(
+  ctx: SetupContext,
+  preloadedSystem?: SystemConfig,
+): Promise<Record<string, unknown>> {
+  const [system, status] = await Promise.all([
+    preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
+    ctx.provider.status.loadStatus(),
+  ]);
+  return {
+    lite: true,
+    version: VERSION,
+    onboardingCompleted: system.onboardingCompleted ?? false,
+    agents: buildAgentsSummary(system, status),
+    knownSections: system.knownSections,
+    promotionLlm: {
+      configured: Boolean(ctx.proposalGenerator),
+      provider: ctx.proposalGenerator?.provider ?? null,
+    },
+    archive: system.archive,
+    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? 4000,
+    rulesText: system.rulesText ?? null,
+    defaultRules: DEFAULT_RULES,
+    mandatoryRules: MANDATORY_RULES,
+    extraBlockPatterns: system.extraBlockPatterns ?? [],
+    extraBlockLiterals: system.extraBlockLiterals ?? [],
+    builtinBlockLabels: DEFAULT_BLOCK_PATTERNS.map((p) => p.label),
+  };
+}
+
+export async function buildStatus(ctx: SetupContext): Promise<Record<string, unknown>> {
+  const [system, status, existing, proposals] = await Promise.all([
+    ctx.provider.getSystem(),
+    ctx.provider.status.loadStatus(),
+    ctx.service.existingSections(),
+    ctx.proposals.list(),
+  ]);
+
+  const existingSet = new Set(existing);
+  const fileEntries = await Promise.all(
+    existing.map(async (name) => [name, await ctx.service.sectionFile(name)] as const),
+  );
+  const fileByName = new Map(fileEntries);
+
+  const sectionNames = new Set<string>(["shared", "inbox", ...system.knownSections, ...existing]);
+  for (const a of system.agents) sectionNames.add(`agent-${a.id}`);
+
+  const sections = [];
+  for (const name of [...sectionNames].sort()) {
+    const file = fileByName.get(name) ?? { header: "", entries: [] };
+    const { header, entries } = file;
+    const kind = name === "inbox" ? "inbox" : name.startsWith("agent-") ? "agent" : "normal";
+    sections.push({
+      name,
+      kind,
+      ownerAgent: kind === "agent" ? name.slice("agent-".length) : null,
+      exists: existingSet.has(name),
+      header,
+      entryCount: entries.length,
+      recent: entries
+        .slice(-10)
+        .reverse()
+        .map((e) => ({ at: e.at, via: e.via, body: e.body.slice(0, BODY_PREVIEW_CHARS) })),
+    });
+  }
+
+  const sharedEntries = fileByName.get("shared")?.entries ?? [];
+  const agents = buildAgentsSummary(system, status, sharedEntries);
 
   const recentShared = [...sharedEntries]
     .reverse()
     .slice(0, 10)
     .map((e) => ({ at: e.at, via: e.via, excerpt: e.body.slice(0, 80) }));
-
-  const proposals = await ctx.proposals.list();
 
   return {
     version: VERSION,
@@ -159,7 +207,7 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
       provider: ctx.proposalGenerator?.provider ?? null,
     },
     archive: system.archive,
-    maxEntryChars: ctx.deps.config.maxEntryChars ?? 4000,
+    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? 4000,
     rulesText: system.rulesText ?? null,
     defaultRules: DEFAULT_RULES,
     mandatoryRules: MANDATORY_RULES,
@@ -171,7 +219,8 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
 
 export async function handleSetupStatus(request: Request, ctx: SetupContext): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  return Response.json(await buildStatus(ctx));
+  const lite = new URL(request.url).searchParams.get("lite") === "1";
+  return Response.json(lite ? await buildLiteStatus(ctx) : await buildStatus(ctx));
 }
 
 // --- Session ---------------------------------------------------------------
@@ -230,8 +279,32 @@ async function mutate(
   const system = structuredClone(await ctx.provider.getSystem());
   const error = fn(system);
   if (error) return Response.json({ error }, { status: 400 });
-  await ctx.provider.saveSystem(normalizeSystemConfig(system));
-  return Response.json(await buildStatus(ctx));
+  const normalized = normalizeSystemConfig(system);
+  await ctx.provider.saveSystem(normalized);
+  const lite = new URL(request.url).searchParams.get("lite") === "1";
+  return Response.json(lite ? await buildLiteStatus(ctx, normalized) : await buildStatus(ctx));
+}
+
+function addOneAgent(system: SystemConfig, raw: unknown): string | null {
+  const add = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  if (!isValidAgentId(add.id)) {
+    return "識別名は英小文字・数字・ハイフンで入力してください（先頭は英小文字または数字）。";
+  }
+  const id = add.id as string;
+  if (system.agents.some((a) => a.id === id)) return null; // idempotent re-add
+  const authKind = add.authKind === "oauth" ? "oauth" : "bearer";
+  system.agents.push({
+    id,
+    ...(typeof add.label === "string" && add.label ? { label: add.label.slice(0, 60) } : {}),
+    authKind,
+    tokenEpoch: 0,
+    read: ["shared"],
+    write: ["shared", "inbox"],
+  });
+  for (const s of ["shared", "inbox"]) {
+    if (!system.knownSections.includes(s)) system.knownSections.push(s);
+  }
+  return null;
 }
 
 export async function handleSetupAgents(request: Request, ctx: SetupContext): Promise<Response> {
@@ -241,28 +314,17 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
     if (typeof body.remove === "string") {
       const before = system.agents.length;
       system.agents = system.agents.filter((a) => a.id !== body.remove);
-      if (system.agents.length === before) return `agent "${body.remove}" は登録されていません。`;
+      if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
       return null;
     }
-    const add = (typeof body.add === "object" && body.add !== null ? body.add : {}) as Record<string, unknown>;
-    if (!isValidAgentId(add.id)) {
-      return "agent の ID が不正です（英小文字・数字・ハイフンのみ、先頭は英小文字または数字）。";
+    if (Array.isArray(body.add)) {
+      for (const item of body.add) {
+        const err = addOneAgent(system, item);
+        if (err) return err;
+      }
+      return null;
     }
-    const id = add.id as string;
-    if (system.agents.some((a) => a.id === id)) return null; // idempotent re-add
-    const authKind = add.authKind === "oauth" ? "oauth" : "bearer";
-    system.agents.push({
-      id,
-      ...(typeof add.label === "string" && add.label ? { label: add.label.slice(0, 60) } : {}),
-      authKind,
-      tokenEpoch: 0,
-      read: ["shared"],
-      write: ["shared", "inbox"],
-    });
-    for (const s of ["shared", "inbox"]) {
-      if (!system.knownSections.includes(s)) system.knownSections.push(s);
-    }
-    return null;
+    return addOneAgent(system, body.add);
   });
 }
 
@@ -271,9 +333,9 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
   if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
   return mutate(request, ctx, (system) => {
     const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `agent "${String(body.agentId)}" は登録されていません。`;
+    if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
     if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
-      return "tokenSha256 が不正です（SHA-256 の16進数64文字）。";
+      return "トークンのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
     }
     agent.tokenSha256 = body.tokenSha256;
     return null;
@@ -285,7 +347,7 @@ export async function handleSetupRevoke(request: Request, ctx: SetupContext): Pr
   if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
   return mutate(request, ctx, (system) => {
     const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `agent "${String(body.agentId)}" は登録されていません。`;
+    if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
     // One action revokes both credential kinds: OAuth tokens die by epoch,
     // the Bearer credential dies by removing its hash.
     agent.tokenEpoch = (agent.tokenEpoch ?? 0) + 1;
@@ -317,10 +379,10 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       for (const patchRaw of body.agents) {
         const patch = patchRaw as { id?: unknown; read?: unknown; write?: unknown };
         const agent = system.agents.find((a) => a.id === patch.id);
-        if (!agent) return `agent "${String(patch.id)}" は登録されていません。`;
+        if (!agent) return `指定されたAI（${String(patch.id)}）は登録されていません。`;
         const read = validSectionList(patch.read);
         const write = validSectionList(patch.write);
-        if (read === null || write === null) return "欄名が不正です（英小文字・数字・ハイフンのみ）。";
+        if (read === null || write === null) return "欄の名前は英小文字・数字・ハイフンで入力してください。";
         // Structural rules are normalized here too, so the stored config
         // never claims a permission the ACL would silently ignore:
         // inbox is never readable by agents, and agent-<id> sections belong
@@ -331,7 +393,7 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
     }
     if (body.knownSections !== undefined) {
       const sections = validSectionList(body.knownSections);
-      if (sections === null) return "欄名が不正です（英小文字・数字・ハイフンのみ）。";
+      if (sections === null) return "欄の名前は英小文字・数字・ハイフンで入力してください。";
       system.knownSections = sections;
     }
     if (typeof body.onboardingCompleted === "boolean") {
@@ -343,27 +405,27 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       const maxEntries = Number(a.maxEntries);
       const keepEntries = Number(a.keepEntries);
       if (!Number.isInteger(thresholdBytes) || thresholdBytes < 1024 || thresholdBytes > 10_000_000) {
-        return "archive.thresholdBytes は 1024〜10000000 の整数にしてください。";
+        return "サイズ上限は 1024〜10000000 の整数で入力してください。";
       }
       if (!Number.isInteger(maxEntries) || maxEntries < 10 || maxEntries > 10_000) {
-        return "archive.maxEntries は 10〜10000 の整数にしてください。";
+        return "件数上限は 10〜10000 の整数で入力してください。";
       }
       if (!Number.isInteger(keepEntries) || keepEntries < 0 || keepEntries > maxEntries) {
-        return "archive.keepEntries は 0〜maxEntries の整数にしてください。";
+        return "手元に残す件数は 0〜件数上限の整数で入力してください。";
       }
       system.archive = { thresholdBytes, maxEntries, keepEntries };
     }
     if (body.maxEntryChars !== undefined) {
       const n = Number(body.maxEntryChars);
       if (!Number.isInteger(n) || n < 100 || n > 100_000) {
-        return "maxEntryChars は 100〜100000 の整数にしてください。";
+        return "1回の最大文字数は 100〜100000 の整数で入力してください。";
       }
       system.maxEntryChars = n;
     }
     if (body.rulesText === null) {
       delete system.rulesText;
     } else if (typeof body.rulesText === "string") {
-      if (body.rulesText.length > 20_000) return "rulesText が長すぎます（上限 20000 文字）。";
+      if (body.rulesText.length > 20_000) return "ルールが長すぎます（上限 20000 文字）。";
       system.rulesText = body.rulesText;
     }
     if (Array.isArray(body.extraBlockPatterns)) {
@@ -419,10 +481,10 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json({ error: "欄名が不正です（英小文字・数字・ハイフンのみ）。" }, { status: 400 });
+    return Response.json({ error: "欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
   }
   if (byteLength(body.header) > MAX_HEADER_BYTES) {
-    return Response.json({ error: `header が長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。` }, { status: 400 });
+    return Response.json({ error: `冒頭のまとめが長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。` }, { status: 400 });
   }
   const { archivedCount } = await ctx.service.updateSectionHeader(body.section, body.header);
   const status = await buildStatus(ctx);
@@ -438,7 +500,7 @@ function parseSectionField(body: Record<string, unknown> | null): string | Respo
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json({ error: "欄名が不正です（英小文字・数字・ハイフンのみ）。" }, { status: 400 });
+    return Response.json({ error: "欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
   }
   return body.section;
 }
@@ -452,7 +514,7 @@ export async function handleSetupProposalPrompt(
   if (section instanceof Response) return section;
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   return Response.json({
     section,
@@ -472,14 +534,14 @@ export async function handleSetupProposalGenerate(
     return Response.json(
       {
         error:
-          "整理案生成用の LLM API キーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY のいずれかを設定するか、プロンプトを外部 AI に渡して下書き登録してください。",
+          "サーバーにAPIキーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY を設定するか、依頼文をコピーして手元のAIで作成してください。",
       },
       { status: 503 },
     );
   }
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   let draft;
   try {
@@ -487,7 +549,7 @@ export async function handleSetupProposalGenerate(
     validateProposedHeader(draft.proposedHeader);
   } catch (err) {
     return Response.json(
-      { error: `整理案の生成に失敗しました: ${err instanceof Error ? err.message : String(err)}` },
+      { error: `まとめ案の作成に失敗しました: ${err instanceof Error ? err.message : String(err)}` },
       { status: 502 },
     );
   }
@@ -516,7 +578,7 @@ export async function handleSetupProposalSave(
   if (section instanceof Response) return section;
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄には整理対象の追記エントリがありません。" }, { status: 400 });
+    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   const model =
     typeof body?.model === "string" && body.model.trim()
@@ -652,8 +714,7 @@ export async function handleSetupExport(request: Request, ctx: SetupContext): Pr
  * assets; the single inline script is bound by a per-request nonce under
  * a strict CSP.
  */
-export async function handleSetupPage(request: Request, ctx: SetupContext): Promise<Response> {
-  const authed = await isOwnerRequest(request, ctx.deps);
+export function renderSetupPageResponse(authed: boolean): Response {
   const nonceBytes = new Uint8Array(16);
   crypto.getRandomValues(nonceBytes);
   let nonce = "";
@@ -672,4 +733,9 @@ export async function handleSetupPage(request: Request, ctx: SetupContext): Prom
     status: authed ? 200 : 401,
     headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp },
   });
+}
+
+export async function handleSetupPage(request: Request, ctx: SetupContext): Promise<Response> {
+  const authed = await isOwnerRequest(request, ctx.deps);
+  return renderSetupPageResponse(authed);
 }

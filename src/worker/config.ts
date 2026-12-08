@@ -90,7 +90,12 @@ const CACHE_TTL_MS = 3000;
 
 /** R2-backed provider with legacy-secret fallback and a short-lived cache. */
 export class StorageConfigProvider implements ConfigProvider {
-  private cache: { at: number; system: SystemConfig; combined: CtxbaseConfig } | null = null;
+  private cache: {
+    at: number;
+    system: SystemConfig;
+    combined: CtxbaseConfig;
+    version: string | null | undefined;
+  } | null = null;
   private legacyParsed: CtxbaseConfig | null | undefined = undefined;
   readonly status: SystemStore;
   private readonly store: SystemStore;
@@ -122,16 +127,22 @@ export class StorageConfigProvider implements ConfigProvider {
     return this.legacy()?.ownerTokenSha256 ?? "";
   }
 
-  private async load(): Promise<{ system: SystemConfig; combined: CtxbaseConfig }> {
+  private async load(): Promise<{
+    system: SystemConfig;
+    combined: CtxbaseConfig;
+    version: string | null;
+  }> {
     const stored = await this.store.loadSystemConfig();
     let system: SystemConfig;
+    let version: string | null = null;
     if (stored) {
       system = stored.config;
+      version = stored.version;
     } else {
       const legacy = this.legacy();
       system = legacy ? systemFromLegacy(legacy) : emptySystemConfig();
     }
-    return { system, combined: combineConfig(this.ownerHash(), system) };
+    return { system, combined: combineConfig(this.ownerHash(), system), version };
   }
 
   async get(force = false): Promise<CtxbaseConfig> {
@@ -150,11 +161,13 @@ export class StorageConfigProvider implements ConfigProvider {
 
   async saveSystem(system: SystemConfig): Promise<void> {
     const normalized = normalizeSystemConfig(system);
-    const ok = await this.store.saveSystemConfig(normalized);
-    if (!ok) throw new Error("設定の保存が競合しました。もう一度お試しください。");
+    const knownVersion = this.cache ? this.cache.version : undefined;
+    const saved = await this.store.saveSystemConfig(normalized, knownVersion);
+    if (!saved.ok) throw new Error("設定の保存が競合しました。もう一度お試しください。");
     this.cache = {
       system: normalized,
       combined: combineConfig(this.ownerHash(), normalized),
+      version: saved.version,
       at: Date.now(),
     };
   }

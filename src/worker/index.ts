@@ -57,6 +57,7 @@ import {
   type PromotionLlmEnv,
   type ProposalGenerator,
 } from "./promotion-llm.js";
+import { hasOwnerSession } from "./session.js";
 import {
   handleSetupAgents,
   handleSetupBlocktest,
@@ -74,6 +75,7 @@ import {
   handleSetupRevoke,
   handleSetupStatus,
   handleSetupTokenHash,
+  renderSetupPageResponse,
   type SetupContext,
 } from "./setup.js";
 import { R2Storage } from "./r2-storage.js";
@@ -266,6 +268,18 @@ export function createWorker(deps: {
     const url = new URL(request.url);
     const origin = url.origin;
     try {
+      // Zero-R2 fast paths: static / stateless endpoints never need to read `_system/config.json`.
+      if (url.pathname === "/health" && request.method === "GET") {
+        return new Response("ok");
+      }
+      if (url.pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
+        const authed = await hasOwnerSession(request, deps.oauthSecret);
+        return renderSetupPageResponse(authed);
+      }
+      if (url.pathname === "/setup/logout" && request.method === "POST") {
+        return await handleSetupLogout(request, {} as SetupContext);
+      }
+
       const ctx = await buildContext();
       const agentExists = (c: RequestContext, id: string) => c.config.agents.some((a) => a.id === id);
 

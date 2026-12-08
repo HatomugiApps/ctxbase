@@ -18,6 +18,7 @@
   "test": "npm run build && node --test dist/tests/*.test.js",
   "typecheck": "tsc --noEmit",
   "bootstrap": "node scripts/bootstrap.mjs",
+  "admin": "node scripts/admin.mjs",
   "reset-owner-token": "node scripts/reset-owner-token.mjs"
  },
  "type": "module",

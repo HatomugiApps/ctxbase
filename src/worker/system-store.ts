@@ -40,24 +40,27 @@ export class SystemStore {
     }
   }
 
-  /** Save with a compare-and-swap on the version read just before. Retries
-   *  once on conflict; returns false if the write kept losing the race. */
-  async saveSystemConfig(config: SystemConfig): Promise<boolean> {
+  /** Save with a compare-and-swap on `knownVersion` when supplied (saving one
+   *  R2 read on the common get->mutate->save path), or on the version read just
+   *  before. Retries once on conflict; returns false if the write kept losing. */
+  async saveSystemConfig(
+    config: SystemConfig,
+    knownVersion?: string | null,
+  ): Promise<{ ok: boolean; version: string | null }> {
     const value = JSON.stringify(config);
     if (this.storage.putVersioned) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const current = await this.loadSystemConfig();
-        const next = await this.storage.putVersioned(
-          SYSTEM_CONFIG_KEY,
-          value,
-          current ? current.version : null,
-        );
-        if (next !== null) return true;
+        const expectedVersion =
+          attempt === 0 && knownVersion !== undefined
+            ? knownVersion
+            : (await this.loadSystemConfig())?.version ?? null;
+        const next = await this.storage.putVersioned(SYSTEM_CONFIG_KEY, value, expectedVersion);
+        if (next !== null) return { ok: true, version: next };
       }
-      return false;
+      return { ok: false, version: null };
     }
     await this.storage.put(SYSTEM_CONFIG_KEY, value);
-    return true;
+    return { ok: true, version: null };
   }
 
   async loadStatus(): Promise<SystemStatus> {
