@@ -1109,6 +1109,7 @@ function renderAllAdminSections() {
 }
 function showAdmin() {
   stopPoll();
+  initSections();
   $("wizard").hidden = true; $("admin").hidden = false;
   renderTopActions();
   renderAllAdminSections();

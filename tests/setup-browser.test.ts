@@ -318,6 +318,37 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
     `);
     assert.deepEqual(thsOnReload, ["AI", "共有メモ", "work", "一時預かり", "AI別の専用メモ"]);
 
+    // 2b. Adding an unsaved section in wizard Step 3 and returning to admin resets matrix columns to saved state.
+    await browser.evaluate(`(() => {
+      document.querySelector("#adm-misc details.fold").open = true;
+      [...document.querySelectorAll("#adm-misc button")].find((b) => b.textContent.trim() === "初回セットアップ画面を見直す").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wizard").hidden`, "wizard reopened");
+    await browser.evaluate(`(() => {
+      document.getElementById("to-step2").click();
+      document.getElementById("to-step3").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wstep3").hidden`, "wizard step 3 visible");
+    await browser.evaluate(`(() => {
+      document.getElementById("new-section").value = "unsaved-temp";
+      document.getElementById("add-section").click();
+    })()`);
+    await browser.waitFor(
+      `[...document.querySelectorAll("#matrix-wrap th .th-main")].some((el) => el.textContent.trim() === "unsaved-temp")`,
+      "unsaved temp section added in wizard",
+    );
+    await browser.evaluate(`(() => {
+      [...document.querySelectorAll("#top-actions button")].find((b) => b.textContent.trim() === "設定と管理へ戻る").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "returned to admin");
+    const thsAfterReturn = await browser.evaluate<string[]>(`
+      [...document.querySelectorAll("#adm-matrix table.matrix th")].map((th) => {
+        const m = th.querySelector(".th-main");
+        return m ? m.textContent.trim() : th.textContent.trim();
+      })
+    `);
+    assert.deepEqual(thsAfterReturn, ["AI", "共有メモ", "work", "一時預かり", "AI別の専用メモ"]);
+
     // 3. extraBlockPatterns UI: display existing object entry, add new regex, verify blocktest, reject invalid regex, delete.
     await browser.evaluate(`document.querySelector("#adm-block details.fold").open = true`);
     const readBlockRows = () =>

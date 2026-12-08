@@ -459,6 +459,10 @@ test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP non
         `${label}: inline script #${idx} must call initSections() inside mergeStatus() before renderBoot()`,
       );
       assert.ok(
+        /function showAdmin\(\)\s*\{\s*stopPoll\(\);\s*initSections\(\);/.test(script.body),
+        `${label}: inline script #${idx} must call initSections() inside showAdmin()`,
+      );
+      assert.ok(
         /function renderAdminMatrix\(\)\s*\{\s*if \(!W\.sections \|\| W\.sections\.length === 0\) initSections\(\);/.test(script.body),
         `${label}: inline script #${idx} must guard renderAdminMatrix() with initSections()`,
       );
