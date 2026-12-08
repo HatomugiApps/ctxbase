@@ -4,6 +4,7 @@
 // plus an unauthenticated 401 check. Run after `npm run build`.
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import vm from "node:vm";
 
 import { InMemoryStorage } from "../dist/src/core/index.js";
 import { createWorker } from "../dist/src/worker/index.js";
@@ -129,6 +130,22 @@ check("per-agent URL with unknown agent is 404", unknownAgent.status === 404);
 
 const setupLocked = await fetch(`${base}/setup`);
 check("/setup without owner token is 401", setupLocked.status === 401);
+const setupLockedHtml = await setupLocked.text();
+const setupScripts = [...setupLockedHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1] ?? "");
+let setupScriptParseErr = "";
+if (setupScripts.length === 0) {
+  setupScriptParseErr = "no inline <script> found";
+} else {
+  for (let i = 0; i < setupScripts.length; i++) {
+    try {
+      new vm.Script(setupScripts[i], { filename: `/setup#inline-script-${i}.js` });
+    } catch (err) {
+      setupScriptParseErr = err instanceof Error ? err.message : String(err);
+      break;
+    }
+  }
+}
+check("/setup inline script passes JS syntax check", setupScriptParseErr === "", setupScriptParseErr);
 
 const setupStatus = await fetch(`${base}/setup/status`, {
   headers: { authorization: "Bearer smoke-owner-token" },

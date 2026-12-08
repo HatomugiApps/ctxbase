@@ -353,7 +353,7 @@ function snippetFor(a, token) {
   var url = ORIGIN + "/mcp/" + a.id;
   if (a.id === "claude-code") return 'claude mcp add --transport http ctxbase ' + url + ' --header "Authorization: Bearer ' + token + '"';
   if (a.id === "gemini-cli") return JSON.stringify({ mcpServers: { ctxbase: { httpUrl: url, headers: { Authorization: "Bearer " + token } } } }, null, 2);
-  return "接続 URL: " + url + "\nAuthorization: Bearer " + token;
+  return "接続 URL: " + url + "\\nAuthorization: Bearer " + token;
 }
 function issueToken(a, slot) {
   var rnd = new Uint8Array(32); crypto.getRandomValues(rnd);
@@ -480,7 +480,7 @@ function setChip(key) {
 }
 function updateActTexts() {
   var target = W.actTarget;
-  $("act1-prompt").textContent = "ctxbase に次を覚えておいてください（欄: " + target + "）:\n" + $("tmpl").value;
+  $("act1-prompt").textContent = "ctxbase に次を覚えておいてください（欄: " + target + "）:\\n" + $("tmpl").value;
   $("act2-prompt").textContent = TEMPLATES[W.chip].ask;
 }
 function renderAct() {
@@ -525,7 +525,7 @@ function updateActPreview() {
   if (!sec || !sec.recent || sec.recent.length === 0) return;
   var e = sec.recent[0];
   wrap.textContent = "";
-  wrap.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.agent + "]\n" + e.body));
+  wrap.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.via + "]\\n" + e.body));
   wrap.appendChild(el("p", "kv", "via はサーバーが接続資格情報から刻印します。AI の自己申告は使いません。"));
   wrap.appendChild(el("p", "kv", "保存先は R2 の spaces/" + W.actTarget + ".md です。接続した AI からは上書き・削除できません。"));
 }
@@ -627,7 +627,7 @@ function renderAdminPreview() {
     list.textContent = "";
     var sec = null; S.sections.forEach(function (s) { if (s.name === sel.value) sec = s; });
     if (!sec || sec.recent.length === 0) { list.appendChild(el("p", "muted", "記録はまだありません。")); return; }
-    sec.recent.forEach(function (e) { list.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.agent + "]\n" + e.body)); });
+    sec.recent.forEach(function (e) { list.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.via + "]\\n" + e.body)); });
   }
   sel.addEventListener("change", draw); draw();
   var reload = el("button", "btn-quiet", "最新の情報に更新"); reload.type = "button"; reload.style.marginTop = "8px";

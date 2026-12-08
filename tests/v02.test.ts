@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import {
   InMemoryStorage,
@@ -383,6 +384,58 @@ test("GUI: /setup serves the unlock screen with a strict CSP, and the session co
     new Request(`${ORIGIN}/setup/status`, { headers: { authorization: "Bearer alice-token" } }),
   );
   assert.equal(agentTry.status, 401);
+});
+
+function extractInlineScripts(html: string): { attrs: string; body: string }[] {
+  const scripts: { attrs: string; body: string }[] = [];
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html)) !== null) {
+    scripts.push({ attrs: match[1] ?? "", body: match[2] ?? "" });
+  }
+  return scripts;
+}
+
+test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP nonce", async () => {
+  const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const cookie = await loginCookie(worker);
+
+  for (const [label, req, expectedStatus] of [
+    ["unauthenticated (401)", new Request(`${ORIGIN}/setup`), 401],
+    ["authenticated (200)", new Request(`${ORIGIN}/setup`, { headers: { cookie } }), 200],
+  ] as const) {
+    const res = await worker.fetch(req);
+    assert.equal(res.status, expectedStatus, label);
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+    assert.ok(nonceMatch?.[1], `${label}: CSP nonce missing`);
+    const expectedNonce = nonceMatch[1];
+
+    const html = await res.text();
+    const scripts = extractInlineScripts(html);
+    assert.ok(scripts.length >= 1, `${label}: expected at least one inline <script>`);
+
+    scripts.forEach((script, idx) => {
+      assert.ok(
+        script.attrs.includes(`nonce="${expectedNonce}"`),
+        `${label}: script #${idx} missing matching CSP nonce`,
+      );
+      assert.doesNotThrow(
+        () => new vm.Script(script.body, { filename: `/setup#inline-script-${idx}.js` }),
+        `${label}: inline script #${idx} failed JavaScript syntax check`,
+      );
+      assert.ok(
+        !script.body.includes("e.agent"),
+        `${label}: inline script #${idx} must use e.via (not e.agent) for recent entries`,
+      );
+      const viaMatches = script.body.match(/via: " \+ e\.via/g) ?? [];
+      assert.equal(
+        viaMatches.length,
+        2,
+        `${label}: inline script #${idx} expected both recent previews to format e.via`,
+      );
+    });
+  }
 });
 
 test("GUI: consent screen skips the token field for session browsers, and typing the token once starts the session", async () => {
