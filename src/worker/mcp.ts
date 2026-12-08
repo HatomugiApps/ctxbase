@@ -85,7 +85,7 @@ async function callTool(
         // Any author/agent fields inside args are deliberately ignored.
         const res = await service.remember(agent, String(args.section ?? ""), String(args.text ?? ""));
         return toolText(
-          `追記しました（section: ${res.section}, at: ${res.at}${res.rotated ? ", アーカイブへ退避済み" : ""}）。`,
+          `追記しました（section: ${res.section}, at: ${res.at}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
         );
       }
       case "search": {

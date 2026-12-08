@@ -124,10 +124,11 @@ export function buildAgentsSummary(
 export async function buildLiteStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig,
+  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
 ): Promise<Record<string, unknown>> {
   const [system, status] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
-    ctx.provider.status.loadStatus(),
+    preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
   ]);
   return {
     lite: true,
@@ -280,9 +281,16 @@ async function mutate(
   const error = fn(system);
   if (error) return Response.json({ error }, { status: 400 });
   const normalized = normalizeSystemConfig(system);
-  await ctx.provider.saveSystem(normalized);
   const lite = new URL(request.url).searchParams.get("lite") === "1";
-  return Response.json(lite ? await buildLiteStatus(ctx, normalized) : await buildStatus(ctx));
+  if (lite) {
+    const [, status] = await Promise.all([
+      ctx.provider.saveSystem(normalized),
+      ctx.provider.status.loadStatus(),
+    ]);
+    return Response.json(await buildLiteStatus(ctx, normalized, status));
+  }
+  await ctx.provider.saveSystem(normalized);
+  return Response.json(await buildStatus(ctx));
 }
 
 function addOneAgent(system: SystemConfig, raw: unknown): string | null {
@@ -729,7 +737,7 @@ export function renderSetupPageResponse(authed: boolean): Response {
     "form-action 'self'",
     "frame-ancestors 'none'",
   ].join("; ");
-  return new Response(setupPageHtml(nonce), {
+  return new Response(setupPageHtml(nonce, authed), {
     status: authed ? 200 : 401,
     headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp },
   });

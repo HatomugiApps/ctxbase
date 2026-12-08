@@ -18,6 +18,7 @@
 // Security invariant: Bearer tokens are generated locally in this process;
 // only their SHA-256 hash is sent to the server, matching the browser flow.
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
 
@@ -41,6 +42,11 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- proposal generate <欄名>
   npm run admin -- proposal approve <欄名>
   npm run admin -- proposal reject <欄名>
+  npm run admin -- header show <欄名>
+  npm run admin -- header set <欄名> <Markdownファイルパス>
+  npm run admin -- rules show
+  npm run admin -- rules set <テキストファイルパス>
+  npm run admin -- rules reset
 `;
 
 const argv = process.argv.slice(2);
@@ -352,6 +358,58 @@ if (cmd === "status") {
     console.log(`${section} のまとめ案を破棄しました。`);
   } else {
     console.error(`不明な proposal サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else if (cmd === "header") {
+  const sub = args.shift();
+  if (sub === "show") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- header show <欄名>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status");
+    const sec = (st.sections || []).find((s) => s.name === section);
+    if (!sec) {
+      console.error(`欄 ${section} は見つかりません。`);
+      process.exit(1);
+    }
+    console.log(sec.header || "");
+  } else if (sub === "set") {
+    const section = args.shift();
+    const filePath = args.shift();
+    if (!section || !filePath) {
+      console.error("使い方: npm run admin -- header set <欄名> <Markdownファイルパス>");
+      process.exit(1);
+    }
+    const header = readFileSync(filePath, "utf8");
+    const res = await callSetup("/setup/header", "POST", { section, header });
+    console.log(`${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount || 0} 件）。`);
+  } else {
+    console.error(`不明な header サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else if (cmd === "rules") {
+  const sub = args.shift();
+  if (sub === "show") {
+    const st = await callSetup("/setup/status?lite=1");
+    console.log(st.mandatoryRules || "");
+    console.log("");
+    console.log(st.rulesText ?? st.defaultRules ?? "");
+  } else if (sub === "set") {
+    const filePath = args.shift();
+    if (!filePath) {
+      console.error("使い方: npm run admin -- rules set <テキストファイルパス>");
+      process.exit(1);
+    }
+    const rulesText = readFileSync(filePath, "utf8");
+    await callSetup("/setup/config?lite=1", "POST", { rulesText });
+    console.log("共通ルールを更新しました。");
+  } else if (sub === "reset") {
+    await callSetup("/setup/config?lite=1", "POST", { rulesText: null });
+    console.log("標準ルールに戻しました。");
+  } else {
+    console.error(`不明な rules サブコマンドです: ${sub ?? ""}`);
     process.exit(1);
   }
 } else {

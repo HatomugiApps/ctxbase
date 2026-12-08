@@ -7,7 +7,7 @@
  * dynamic strings are rendered with textContent; the inline script is
  * nonce-bound under a strict CSP set by the handler.
  */
-export function setupPageHtml(nonce: string): string {
+export function setupPageHtml(nonce: string, authed = true): string {
   return `<!doctype html>
 <html lang="ja">
 <head>
@@ -90,11 +90,11 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <main>
 <div id="msg" class="msg" hidden role="status"></div>
 
-<section id="boot-loading" class="card" aria-live="polite">
+<section id="boot-loading" class="card" aria-live="polite"${authed ? "" : " hidden"}>
 <div class="busy-line"><span class="spin" aria-hidden="true"></span><span>状態を読み込んでいます…</span></div>
 </section>
 
-<section id="unlock" class="card" hidden>
+<section id="unlock" class="card"${authed ? " hidden" : ""}>
 <h1>オーナートークンで開く</h1>
 <form id="login-form" method="post" action="/setup/login">
 <input type="text" name="username" value="owner" autocomplete="username" hidden>
@@ -195,6 +195,7 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 </main>
 <script nonce="${nonce}">
 "use strict";
+var INITIAL_AUTHED = ${authed ? "true" : "false"};
 var S = null;
 var W = {
   step: 1,
@@ -238,7 +239,7 @@ function sectionTitle(name) {
 }
 function sectionOptionText(s) {
   var base = (s.name === "shared" || s.name === "inbox" || s.name.indexOf("agent-") === 0)
-    ? sectionTitle(s.name) + " / " + s.name
+    ? sectionTitle(s.name) + "（" + s.name + "）"
     : s.name;
   return base + "（追記 " + s.entryCount + " 件）";
 }
@@ -428,7 +429,13 @@ function gotoStep(n) {
   if (n === 1) { stopPoll(); renderStep1(); }
   else if (n === 2) { renderConnect(); startPoll(true); }
   else if (n === 3) { stopPoll(); initSections(); renderMatrix($("matrix-wrap")); syncPresetRadios(); }
-  else if (n === 4) { renderAct(); startPoll(false); }
+  else if (n === 4) {
+    renderAct();
+    startPoll(false);
+    W.pendingSave.catch(function () {}).then(function () {
+      if (W.step === 4) loadStatus(false).then(function () { if (S && W.step === 4) updateActPreview(); });
+    });
+  }
   window.scrollTo(0, 0);
 }
 function startPoll(lite) {
@@ -486,7 +493,7 @@ function updatePreview() {
   var names = selectedAgents().map(function (a) { return agentLabel(a); });
   var t = $("preview-text");
   if (names.length === 0) t.textContent = "つなぐAIを1つ以上選んでください。";
-  else if (names.length === 1) t.textContent = names[0] + " に覚えた内容を、新しいチャットでもそのまま引き継げます。";
+  else if (names.length === 1) t.textContent = names[0] + " に伝えた前提を、新しいチャットでもそのまま引き継げます。";
   else if (names.length === 2) t.textContent = names[0] + " で話した前提を、" + names[1] + " でもそのまま引き継げます。";
   else t.textContent = names[0] + " で話した前提を、" + names[1] + " や他の" + (names.length - 2) + "つのAIでもそのまま引き継げます。";
 }
@@ -830,13 +837,13 @@ function renderAct() {
     ? agentLabel(sender) + " に下の文をコピーして送ってください。"
     : "書き込めるAIがありません。「戻る」から共有の範囲を見直してください。";
   if (target === "inbox") {
-    $("act2-desc").textContent = "メモ箱（inbox）はオーナー確認用の片道設定です。届いた記録は上の欄で確認でき、どのAIからも読み出せません。";
+    $("act2-desc").textContent = "メモ箱（inbox）は書き込み専用の欄です。届いた記録は上の欄で確認でき、どのAIからも読み出せません。";
     $("act2-prompt").hidden = true; $("act2-copy").hidden = true;
   } else if (receiver) {
-    $("act2-desc").textContent = agentLabel(receiver) + " を開いて、下の質問を送ってみてください。" + (sender ? agentLabel(sender) + " に覚えた内容をそのまま引き継いで答えます。" : "さきほど覚えた内容をそのまま引き継いで答えます。");
+    $("act2-desc").textContent = agentLabel(receiver) + " を開いて、下の質問を送ってみてください。" + (sender ? agentLabel(sender) + " に伝えた内容をそのまま引き継いで答えます。" : "さきほど伝えた内容をそのまま引き継いで答えます。");
     $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
   } else if (sender) {
-    $("act2-desc").textContent = agentLabel(sender) + " で新しいチャットを開き、下の質問を送ってみてください。チャットを変えても覚えた内容を引き継いで答えます。";
+    $("act2-desc").textContent = agentLabel(sender) + " で新しいチャットを開き、下の質問を送ってみてください。チャットを変えても伝えた内容を引き継いで答えます。";
     $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
   }
   $("act3-prompt").textContent = "ctxbase に次を覚えておいてください: APIキー sk-proj-1234567890abcdefghijklmnop";
@@ -915,7 +922,8 @@ function renderAdminAgents() {
     badge.style.marginLeft = "8px"; h.appendChild(badge);
     box.appendChild(h);
     box.appendChild(el("p", "kv", "最終接続: " + fmtTime(a.lastSeenAt)));
-    box.appendChild(el("p", "kv", "読める欄: " + formatPermList(a.read) + " ／ 書ける欄: " + formatPermList(a.write)));
+    box.appendChild(el("p", "kv", "読める欄: " + formatPermList(a.read)));
+    box.appendChild(el("p", "kv", "書ける欄: " + formatPermList(a.write)));
     var row = el("div", "row-flex");
     var slot = el("div"); slot.setAttribute("data-snippet", a.id);
     if (a.authKind === "bearer") {
@@ -1421,12 +1429,16 @@ function renderAdminMisc() {
 }
 
 /* ---------- init ---------- */
-loadStatus(false).then(function () {
+if (!INITIAL_AUTHED) {
   renderBoot();
-}).catch(function () {
-  $("boot-loading").hidden = true;
-  showMsg("サーバーの状態を読み込めませんでした。ページを再読み込みしてください。", true);
-});
+} else {
+  loadStatus(false).then(function () {
+    renderBoot();
+  }).catch(function () {
+    $("boot-loading").hidden = true;
+    showMsg("サーバーの状態を読み込めませんでした。ページを再読み込みしてください。", true);
+  });
+}
 </script>
 </body>
 </html>`;

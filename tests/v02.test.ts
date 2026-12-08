@@ -877,12 +877,17 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const unauthPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`));
   assert.equal(unauthPage.status, 401);
   assert.deepEqual(ops, []);
+  const unauthHtml = await unauthPage.text();
+  assert.ok(unauthHtml.includes("var INITIAL_AUTHED = false;"));
+  assert.ok(unauthHtml.includes('<section id="unlock" class="card">'));
 
   const cookie = await loginCookie(newWorker());
   ops.splice(0);
   const authedPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`, { headers: { cookie } }));
   assert.equal(authedPage.status, 200);
   assert.deepEqual(ops, []);
+  const authedHtml = await authedPage.text();
+  assert.ok(authedHtml.includes("var INITIAL_AUTHED = true;"));
 
   // 2. Step 1 -> Step 2 batch add of 4 presets with ?lite=1 does 1 GET_V + 1 PUT_V + 1 status GET (3 R2 ops, 0 spaces/* reads).
   ops.splice(0);
@@ -1060,6 +1065,8 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
 
     const statusOut = await runCli("status");
     assert.ok(statusOut.includes("Cursor (cursor)"));
+    assert.ok((await runCli("header", "show", "shared")).includes("CLI承認済みのまとめ"));
+    assert.ok((await runCli("rules", "show")).includes("サーバー固定の注意事項"));
   } finally {
     server.closeAllConnections?.();
     server.close();
