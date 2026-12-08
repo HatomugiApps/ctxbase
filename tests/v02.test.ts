@@ -1005,6 +1005,9 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     "初回構築",
     "ヘッダー整理案",
     "ヘッダー編集",
+    "前提を1つ覚えさせる",
+    "詳細設定",
+    "Claude や ChatGPT は",
   ];
   for (const phrase of bannedPhrases) {
     assert.ok(!html.includes(phrase), `/setup must not contain banned slop/jargon phrase: ${phrase}`);

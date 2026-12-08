@@ -28,7 +28,7 @@ main{max-width:920px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:26px;line-height:1.5;margin:4px 0 16px}
 h2{font-size:20px;line-height:1.5;margin:0 0 12px}
 h3{font-size:18px;line-height:1.5;margin:16px 0 8px}
-.sec-div{font-size:16px;color:var(--gray);margin:28px 0 10px;font-weight:700}
+#adm-proposals{margin-top:28px}
 .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:20px;margin:0 0 16px}
 button{font:inherit;cursor:pointer;border-radius:8px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:opacity .15s,background-color .15s}
 button:disabled{opacity:.65;cursor:not-allowed}
@@ -155,8 +155,8 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section id="wstep3" class="card" hidden>
 <h2>共有の範囲を決める</h2>
 <div id="preset-radios">
-<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">すべてのAIで読み書きする</span><br>つないだAI全員が共有メモを読み書きできます。</span></label>
-<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">ブラウザのAIには共有メモを書かせない</span><br>Claude や ChatGPT は共有メモを読むだけにします。メモを残したいときは一時預かりへ送れます。</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">すべてのAIで読み書きする（おすすめ）</span><br>どのAIで話した内容も、つないだAI全員に引き継がれます。</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">ブラウザのAIには共有メモを書かせない</span><br>ブラウザでつないだAIは共有メモを読むだけにします。新しく残すメモは一時預かりに届き、他のAIには混ざりません。</span></label>
 </div>
 <div id="matrix-wrap"></div>
 <details class="agent" style="margin:0 0 16px"><summary>共有メモを増やす（AIごとに見せる範囲を分けたいとき）</summary>
@@ -172,7 +172,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <h2>動作を確かめる（任意）</h2>
 <button class="btn-quiet" id="skip-finish" type="button">今は試さず完了する</button>
 </div>
-<div class="card"><h3 style="margin-top:0">1. 前提を1つ覚えさせる</h3>
+<div class="card"><h3 style="margin-top:0">1. 1つ覚えさせる</h3>
 <div id="chips"></div>
 <textarea id="tmpl" rows="4" aria-label="覚えさせる内容"></textarea>
 <p id="act1-target" class="muted"></p>
@@ -203,7 +203,6 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section class="card" id="adm-preview"></section>
 <section class="card" id="adm-agents"></section>
 <section class="card" id="adm-matrix"></section>
-<p class="sec-div">詳細設定</p>
 <section class="card" id="adm-proposals"></section>
 <section class="card" id="adm-header"></section>
 <section class="card" id="adm-block"></section>
@@ -268,9 +267,9 @@ function sectionTitle(name) {
 function sectionOptionText(s, hasProposal) {
   return sectionTitle(s.name) + "（追記 " + s.entryCount + " 件" + (hasProposal ? "・確認待ち" : "") + "）";
 }
-function formatPermList(list) {
-  if (!list || list.length === 0) return "なし";
-  return list.map(function (n) { return sectionTitle(n); }).join("、");
+function wasFoldOpen(cardEl) {
+  var prev = cardEl && cardEl.querySelector("details.fold");
+  return !!(prev && prev.open);
 }
 function senderNameFor(via) {
   if (!via) return "不明";
@@ -1151,10 +1150,8 @@ function renderAdminAgents() {
     var badge = el("span", "badge " + (a.connected ? "ok" : "ng"), a.connected ? "接続済み" : "未接続");
     badge.style.marginLeft = "8px"; h.appendChild(badge);
     box.appendChild(h);
-    box.appendChild(el("p", "kv", "最終接続: " + fmtTime(a.lastSeenAt)));
-    box.appendChild(el("p", "kv", "読めるメモ: " + formatPermList(a.read)));
-    box.appendChild(el("p", "kv", "書けるメモ: " + formatPermList(a.write)));
-    var row = el("div", "row-flex");
+    box.appendChild(el("p", "kv muted", "最終接続: " + fmtTime(a.lastSeenAt)));
+    var row = el("div", "row-flex"); row.style.marginTop = "8px";
     var slot = el("div"); slot.setAttribute("data-snippet", a.id);
     if (a.authKind === "bearer") {
       var re = el("button", "btn-quiet", a.bearerConfigured ? "接続キーを再発行" : "接続キーを発行"); re.type = "button";
@@ -1257,6 +1254,7 @@ var propSelected = "shared";
 function renderAdminProposals() {
   var topCard = $("adm-proposals-top");
   var bottomCard = $("adm-proposals");
+  var keepOpen = wasFoldOpen(bottomCard);
   topCard.textContent = "";
   bottomCard.textContent = "";
   if (S.lite) {
@@ -1355,6 +1353,7 @@ function renderAdminProposals() {
 
   bottomCard.hidden = false;
   var det = el("details", "fold");
+  det.open = keepOpen;
   det.appendChild(el("summary", null, "記録のまとめ案を作る"));
   var body = el("div", "fold-in");
   var f1 = el("div", "field");
@@ -1461,8 +1460,8 @@ function renderAdminProposals() {
 }
 var hdrSelected = "shared";
 function renderAdminHeader() {
-  var c = $("adm-header"); c.textContent = "";
-  var det = el("details", "fold");
+  var c = $("adm-header"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
   det.appendChild(el("summary", null, "冒頭のまとめを直接編集する"));
   var body = el("div", "fold-in");
   if (S.lite) {
@@ -1486,7 +1485,7 @@ function renderAdminHeader() {
   f1.appendChild(sel); body.appendChild(f1);
 
   var f2 = el("div", "field");
-  var lab2 = el("label", "fl", "冒頭のまとめ（会話の最初にAIへ渡される前提）"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
+  var lab2 = el("label", "fl", "冒頭のまとめ（会話の最初に毎回AIへ渡される文章）"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
   var ta = document.createElement("textarea"); ta.id = "hdr-body"; ta.rows = 12;
   f2.appendChild(ta); body.appendChild(f2);
 
@@ -1534,8 +1533,8 @@ function postConfigThen(btn, busyText, body, msg) {
   });
 }
 function renderAdminBlock() {
-  var c = $("adm-block"); c.textContent = "";
-  var det = el("details", "fold");
+  var c = $("adm-block"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
   var customCount = (S.extraBlockLiterals || []).length + (S.extraBlockPatterns || []).length;
   det.appendChild(el("summary", null, "保存を拒否する語句（追加 " + customCount + " 件）"));
   var body = el("div", "fold-in");
@@ -1590,8 +1589,8 @@ function renderAdminBlock() {
   c.appendChild(det);
 }
 function renderAdminRules() {
-  var c = $("adm-rules"); c.textContent = "";
-  var det = el("details", "fold");
+  var c = $("adm-rules"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
   det.appendChild(el("summary", null, "AIに配る共通ルール" + (S.rulesText ? "（カスタム設定中）" : "（標準）")));
   var body = el("div", "fold-in");
   body.appendChild(el("p", "muted", "サーバーが必ず添える注意事項（変更不可）"));
@@ -1610,8 +1609,8 @@ function renderAdminRules() {
   c.appendChild(det);
 }
 function renderAdminMisc() {
-  var c = $("adm-misc"); c.textContent = "";
-  var det = el("details", "fold");
+  var c = $("adm-misc"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
   det.appendChild(el("summary", null, "バックアップと保管件数の上限"));
   var body = el("div", "fold-in");
   body.appendChild(el("p", "muted", "ターミナルで npm run pull を実行すると全記録を Markdown のまま ./backup/ へ保存でき、npm run admin でこの画面の操作をコマンドからも実行できます。"));
