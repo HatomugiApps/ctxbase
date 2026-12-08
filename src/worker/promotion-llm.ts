@@ -25,16 +25,39 @@ export interface PromotionLlmEnv {
   PROMOTION_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_BASE_URL?: string;
   OPENAI_API_KEY?: string;
   OPENAI_MODEL?: string;
   OPENAI_BASE_URL?: string;
   ANTHROPIC_API_KEY?: string;
   ANTHROPIC_MODEL?: string;
+  ANTHROPIC_BASE_URL?: string;
 }
 
 const DEFAULT_GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_OPENAI_MODEL = "gpt-4.1-mini";
+const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5";
+const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
+
+/**
+ * Invoke fetch without binding it to a generator instance.
+ *
+ * In Cloudflare Workers (workerd), calling the global `fetch` as a method on
+ * another object (e.g. `this.fetchImpl(...)`) throws:
+ *   TypeError: Illegal invocation: function called with incorrect `this` reference.
+ */
+function invokeFetch(
+  fetchImpl: typeof fetch | undefined,
+  input: Parameters<typeof fetch>[0],
+  init?: Parameters<typeof fetch>[1],
+): ReturnType<typeof fetch> {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch(input, init);
+  }
+  return fetchImpl(input, init);
+}
 
 export class GeminiProposalGenerator implements ProposalGenerator {
   readonly provider = "gemini";
@@ -42,7 +65,8 @@ export class GeminiProposalGenerator implements ProposalGenerator {
   constructor(
     private readonly apiKey: string,
     private readonly models: string[] = DEFAULT_GEMINI_MODELS,
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fetchImpl?: typeof fetch,
+    private readonly baseUrl: string = DEFAULT_GEMINI_BASE_URL,
   ) {}
 
   async generate(input: {
@@ -51,10 +75,12 @@ export class GeminiProposalGenerator implements ProposalGenerator {
     entries: Entry[];
   }): Promise<GeneratedProposalDraft> {
     const prompt = buildPromotionPrompt(input.section, input.header, input.entries);
+    const base = this.baseUrl.replace(/\/+$/, "");
     let lastError = "";
     for (const model of this.models) {
-      const res = await this.fetchImpl(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      const res = await invokeFetch(
+        this.fetchImpl,
+        `${base}/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: "POST",
           headers: {
@@ -68,6 +94,7 @@ export class GeminiProposalGenerator implements ProposalGenerator {
         },
       );
       if (res.status === 429 || res.status === 404) {
+        await res.body?.cancel().catch(() => {});
         lastError = `${model}: ${res.status}`;
         continue;
       }
@@ -90,8 +117,8 @@ export class OpenAiProposalGenerator implements ProposalGenerator {
   constructor(
     private readonly apiKey: string,
     private readonly model: string = DEFAULT_OPENAI_MODEL,
-    private readonly baseUrl: string = "https://api.openai.com/v1",
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly baseUrl: string = DEFAULT_OPENAI_BASE_URL,
+    private readonly fetchImpl?: typeof fetch,
   ) {}
 
   async generate(input: {
@@ -101,7 +128,7 @@ export class OpenAiProposalGenerator implements ProposalGenerator {
   }): Promise<GeneratedProposalDraft> {
     const prompt = buildPromotionPrompt(input.section, input.header, input.entries);
     const url = `${this.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-    const res = await this.fetchImpl(url, {
+    const res = await invokeFetch(this.fetchImpl, url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -130,7 +157,8 @@ export class AnthropicProposalGenerator implements ProposalGenerator {
   constructor(
     private readonly apiKey: string,
     private readonly model: string = DEFAULT_ANTHROPIC_MODEL,
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fetchImpl?: typeof fetch,
+    private readonly baseUrl: string = DEFAULT_ANTHROPIC_BASE_URL,
   ) {}
 
   async generate(input: {
@@ -139,7 +167,8 @@ export class AnthropicProposalGenerator implements ProposalGenerator {
     entries: Entry[];
   }): Promise<GeneratedProposalDraft> {
     const prompt = buildPromotionPrompt(input.section, input.header, input.entries);
-    const res = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
+    const url = `${this.baseUrl.replace(/\/+$/, "")}/messages`;
+    const res = await invokeFetch(this.fetchImpl, url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -174,7 +203,7 @@ export class AnthropicProposalGenerator implements ProposalGenerator {
  */
 export function resolveProposalGenerator(
   env: PromotionLlmEnv,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
 ): ProposalGenerator | null {
   const explicit = env.PROMOTION_PROVIDER?.trim().toLowerCase();
   const buildGemini = () => {
@@ -183,17 +212,19 @@ export function resolveProposalGenerator(
     const models = custom
       ? [custom, ...DEFAULT_GEMINI_MODELS.filter((m) => m !== custom)]
       : DEFAULT_GEMINI_MODELS;
-    return new GeminiProposalGenerator(env.GEMINI_API_KEY, models, fetchImpl);
+    const baseUrl = env.GEMINI_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL;
+    return new GeminiProposalGenerator(env.GEMINI_API_KEY, models, fetchImpl, baseUrl);
   };
   const buildAnthropic = () => {
     if (!env.ANTHROPIC_API_KEY) return null;
     const model = env.PROMOTION_MODEL?.trim() || env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
-    return new AnthropicProposalGenerator(env.ANTHROPIC_API_KEY, model, fetchImpl);
+    const baseUrl = env.ANTHROPIC_BASE_URL?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
+    return new AnthropicProposalGenerator(env.ANTHROPIC_API_KEY, model, fetchImpl, baseUrl);
   };
   const buildOpenAi = () => {
     if (!env.OPENAI_API_KEY) return null;
     const model = env.PROMOTION_MODEL?.trim() || env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL;
-    const baseUrl = env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1";
+    const baseUrl = env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE_URL;
     return new OpenAiProposalGenerator(env.OPENAI_API_KEY, model, baseUrl, fetchImpl);
   };
 

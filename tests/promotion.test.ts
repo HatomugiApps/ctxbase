@@ -704,3 +704,75 @@ test("LLM generators (Gemini fallback, OpenAI, Anthropic) and resolveProposalGen
     "openai",
   );
 });
+
+test("LLM generators never bind fetch to the generator instance (workerd Illegal invocation guard)", async () => {
+  const sampleJson = JSON.stringify({
+    summary: "this 束縛検証",
+    proposedHeader: "# shared\n\n- 検証済み",
+    promoted: [{ text: "検証済み", reason: "alice" }],
+    merged: [],
+    dropped: [],
+  });
+  const sampleInput = {
+    section: "shared",
+    header: "# shared",
+    entries: [{ at: "2026-12-08T00:00:00Z", via: "alice", body: "検証済み" }],
+  };
+
+  // Emulate Cloudflare Workers' strict `this` check on native fetch:
+  // throwing when invoked as a method on a non-global object (e.g. `this.fetchImpl(...)`).
+  function makeStrictFetch(payload: unknown): typeof fetch {
+    return (async function strictFetch(this: unknown) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+      }
+      return Response.json(payload);
+    }) as typeof fetch;
+  }
+
+  const gStrict = resolveProposalGenerator(
+    { GEMINI_API_KEY: "g-key" },
+    makeStrictFetch({ candidates: [{ content: { parts: [{ text: sampleJson }] } }] }),
+  );
+  assert.ok(gStrict);
+  assert.equal((await gStrict.generate(sampleInput)).summary, "this 束縛検証");
+
+  const oStrict = resolveProposalGenerator(
+    { PROMOTION_PROVIDER: "openai", OPENAI_API_KEY: "o-key" },
+    makeStrictFetch({ choices: [{ message: { content: sampleJson } }] }),
+  );
+  assert.ok(oStrict);
+  assert.equal((await oStrict.generate(sampleInput)).summary, "this 束縛検証");
+
+  const aStrict = resolveProposalGenerator(
+    { PROMOTION_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "a-key" },
+    makeStrictFetch({ content: [{ type: "text", text: sampleJson }] }),
+  );
+  assert.ok(aStrict);
+  assert.equal((await aStrict.generate(sampleInput)).summary, "this 束縛検証");
+
+  // Default path (no fetchImpl argument) and explicit globalThis.fetch must invoke with `this === globalThis`.
+  const originalFetch = globalThis.fetch;
+  let seenThis: unknown = null;
+  globalThis.fetch = (async function globalStrictFetch(this: unknown) {
+    seenThis = this;
+    if (this !== globalThis) {
+      throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+    }
+    return Response.json({ candidates: [{ content: { parts: [{ text: sampleJson }] } }] });
+  }) as typeof fetch;
+  try {
+    const gDefault = resolveProposalGenerator({ GEMINI_API_KEY: "g-key" });
+    assert.ok(gDefault);
+    await gDefault.generate(sampleInput);
+    assert.equal(seenThis, globalThis);
+
+    seenThis = null;
+    const gExplicitGlobal = resolveProposalGenerator({ GEMINI_API_KEY: "g-key" }, globalThis.fetch);
+    assert.ok(gExplicitGlobal);
+    await gExplicitGlobal.generate(sampleInput);
+    assert.equal(seenThis, globalThis);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
