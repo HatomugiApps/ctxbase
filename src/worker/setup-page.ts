@@ -18,7 +18,7 @@ export function setupPageHtml(nonce: string, authed = true): string {
 :root{--blue:#0017c1;--blue-dark:#00118f;--ink:#1a1a1a;--gray:#595959;--line:#c6c6c6;--bg:#f2f2f2;--error:#ec0000;--ok:#0b6e4f;--focus:#ffd43d}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font-family:"Noto Sans JP","Hiragino Kaku Gothic ProN",system-ui,-apple-system,sans-serif;font-size:16px;line-height:1.7}
-header.top{background:#fff;border-bottom:1px solid var(--line)}
+header.top{position:sticky;top:0;z-index:10;background:#fff;border-bottom:1px solid var(--line)}
 .top-in{max-width:920px;margin:0 auto;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px}
 .top-right{display:flex;align-items:center;gap:12px}
 .wordmark{font-weight:700;font-size:20px}
@@ -26,8 +26,11 @@ main{max-width:920px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:26px;margin:8px 0 16px}
 h2{font-size:20px;margin:0 0 12px}
 h3{font-size:17px;margin:16px 0 8px}
-.sec-div{font-size:16px;color:var(--gray);margin:28px 0 10px;font-weight:700}
+.sec-div{font-size:16px;color:var(--gray);margin:16px 0 6px;font-weight:700}
+.admin-stack{display:flex;flex-direction:column;gap:16px}
+.admin-stack>.card{margin:0}
 .card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:20px;margin:0 0 16px}
+.card.priority{border-left:4px solid var(--blue)}
 button{font:inherit;cursor:pointer;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:opacity .12s}
 button:disabled{opacity:.68;cursor:not-allowed}
 .btn-primary{background:var(--blue);color:#fff;border:1px solid var(--blue);padding:10px 20px;font-weight:700}
@@ -64,7 +67,7 @@ table.matrix th{background:#f7f7f7;vertical-align:top}
 table.matrix select{width:auto;min-width:124px}
 .msg{margin:0 0 16px;padding:10px 14px;border-radius:6px;background:#e6f4ec;border:1px solid var(--ok)}
 .msg.err{background:#fdecec;border-color:var(--error)}
-.notice-bar{background:#fff;border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:6px;padding:12px 16px;margin:0 0 16px}
+.notice-bar{background:#fff;border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:6px;padding:12px 16px;margin:0}
 .notice-bar.action{border-left-color:var(--blue);background:#f5f7ff}
 .muted{color:var(--gray)}
 .row-flex{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
@@ -91,7 +94,7 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <div id="msg" class="msg" hidden role="status"></div>
 
 <section id="boot-loading" class="card" aria-live="polite"${authed ? "" : " hidden"}>
-<div class="busy-line"><span class="spin" aria-hidden="true"></span><span>状態を読み込んでいます…</span></div>
+<div class="busy-line"><span class="spin" aria-hidden="true"></span><span>読み込んでいます…</span></div>
 </section>
 
 <section id="unlock" class="card"${authed ? " hidden" : ""}>
@@ -103,7 +106,7 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <p id="login-err" class="msg err" hidden>オーナートークンが違います。</p>
 <button class="btn-primary" id="login-btn" type="submit">開く</button>
 </form>
-<p class="muted" style="margin-bottom:0">初回構築（<code>npm run bootstrap</code>）の最後に一度だけ表示された文字列です。忘れたときは <code>npm run reset-owner-token</code> で再発行できます（保存済みの記憶と設定は消えません）。一度開くと、このブラウザでは30日間入力なしで使えます。</p>
+<p class="muted" style="margin-bottom:0"><code>npm run bootstrap</code> を実行したときに表示された文字列です。忘れたときは <code>npm run reset-owner-token</code> で再発行できます（これまでの記録や設定は消えません）。一度開くと、このブラウザでは30日間そのまま使えます。</p>
 </section>
 
 <div id="app" hidden>
@@ -113,7 +116,7 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <li data-s="1"><span class="n">1</span>つなぐAIを選ぶ</li>
 <li data-s="2"><span class="n">2</span>AIを接続する</li>
 <li data-s="3"><span class="n">3</span>共有の範囲を決める</li>
-<li data-s="4"><span class="n">4</span>動作を確かめる</li>
+<li data-s="4"><span class="n">4</span>動作を試す</li>
 </ol>
 
 <section id="wstep1" class="card">
@@ -125,13 +128,12 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <select id="custom-kind" aria-label="接続方式"><option value="oauth">ブラウザで承認（OAuth）</option><option value="bearer">接続キー（コマンド・設定用）</option></select>
 <button class="btn-sub" id="custom-add" type="button">追加する</button>
 </div></div></details>
-<p id="preview-text" class="muted" style="margin:0 0 16px"></p>
 <button class="btn-primary" id="to-step2" type="button">接続手順へ進む</button>
 </section>
 
 <section id="wstep2" class="card" hidden>
 <h2>AIを接続する</h2>
-<p class="muted" style="margin-top:0">AIアプリ側で登録を終えると、数秒で自動的に「接続済み」に変わります。あとからつなぐAIはそのまま飛ばして次へ進めます。</p>
+<p class="muted" style="margin-top:0">アプリ側で追加すると、数秒で「接続済み」に変わります。あとでつなぐAIは飛ばして次へ進めます。</p>
 <div id="connect-list"></div>
 <div class="row-flex"><button class="btn-quiet" id="back-step1" type="button">戻る</button><button class="btn-primary" id="to-step3" type="button">共有の範囲へ進む</button></div>
 </section>
@@ -139,22 +141,22 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <section id="wstep3" class="card" hidden>
 <h2>共有の範囲を決める</h2>
 <div id="preset-radios">
-<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">すべて共有（おすすめ）</span><br>つないだAI同士で同じ共有欄を読み書きします。</span></label>
-<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">ブラウザのAIは読み取り専用にする</span><br>ブラウザのAI（Claude・ChatGPTなど）は共有欄を読むだけにして、新しく覚える内容はオーナー確認用のメモ箱へ送ります。手元のツール（Claude Codeなど）は共有欄も読み書きできます。</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">すべてのAIで読み書きする（おすすめ）</span><br>どのAIで話した内容も、つないだAI全員に引き継がれます。</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">ブラウザのAIには共有メモを書かせない</span><br>Claude や ChatGPT は共有メモを読むだけにします。新しく覚えた内容は確認用の一時預かりに届き、他のAIには混ざりません。</span></label>
 </div>
 <div id="matrix-wrap"></div>
-<details class="agent" style="margin:0 0 16px"><summary>共有欄を増やす（AIごとに見せる範囲を分けたいとき）</summary>
+<details class="agent" style="margin:0 0 16px"><summary>共有メモの場所を増やす（AIごとに見せる範囲を分けたいとき）</summary>
 <div class="in">
-<p class="muted" style="margin:6px 0 10px">話題ごとに分ける必要はありません。見せたいAI・書かせたいAIの組み合わせを変えたいときだけ追加してください。</p>
-<div class="row-flex"><input type="text" id="new-section" placeholder="例: work" aria-label="新しい欄の名前" style="max-width:240px"><button class="btn-sub" id="add-section" type="button">欄を追加する</button></div>
+<p class="muted" style="margin:6px 0 10px">話題ごとに分ける必要はありません。見せるAIの組み合わせを変えたいときだけ追加してください。</p>
+<div class="row-flex"><input type="text" id="new-section" placeholder="例: work" aria-label="新しい共有メモの名前" style="max-width:240px"><button class="btn-sub" id="add-section" type="button">追加する</button></div>
 </div></details>
 <div class="row-flex"><button class="btn-quiet" id="back-step2" type="button">戻る</button><button class="btn-primary" id="to-step4" type="button">保存して次へ</button></div>
 </section>
 
 <section id="wstep4" hidden>
-<h2>動作を確かめる（任意）</h2>
-<p class="muted" style="margin:0 0 16px">実際のAIから1つ覚えさせて引き継げるか試せます。いま試さない場合は、一番下の「セットアップを完了する」を押せばすぐ使い始められます。</p>
-<div class="card"><h3 style="margin-top:0">1. 前提を1つ覚えさせる</h3>
+<h2>動作を試す（任意）</h2>
+<p class="muted" style="margin:0 0 16px">すぐ使い始める場合は、一番下の「セットアップを完了する」を押してください。</p>
+<div class="card"><h3 style="margin-top:0">1. 1つ覚えさせる</h3>
 <div id="chips"></div>
 <textarea id="tmpl" rows="4" aria-label="覚えさせる内容"></textarea>
 <p id="act1-target" class="muted"></p>
@@ -163,16 +165,16 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 <h3>届いた記録</h3>
 <div id="act1-preview"><p class="muted">まだ記録はありません。AIに送ると、数秒後にここへ表示されます。</p></div>
 </div>
-<div class="card" id="act2-card"><h3 style="margin-top:0">2. 別のAIで引き継げているか聞く</h3>
+<div class="card" id="act2-card"><h3 style="margin-top:0">2. 別のAIに聞いてみる</h3>
 <p id="act2-desc"></p>
 <pre class="code" id="act2-prompt"></pre>
 <button class="btn-sub" id="act2-copy" type="button">質問文をコピー</button></div>
 <details class="agent" style="margin:0 0 16px"><summary>3. 秘密情報が拒否されるか試す（任意）</summary>
 <div class="in">
-<p style="margin:8px 0">APIキーや電話番号のような文字列は、サーバーが自動で拒否して保存しません。</p>
+<p style="margin:8px 0">APIキーや電話番号のような文字列は、サーバーが自動で弾いて保存しません。</p>
 <pre class="code" id="act3-prompt"></pre>
 <button class="btn-sub" id="act3-copy" type="button">テスト文をコピー</button>
-<p class="muted" style="margin:10px 0 0">※保存は拒否されますが、チャット欄に入力した文字そのものは送信先のAIに届きます。確認には上のダミー文字列を使ってください。</p>
+<p class="muted" style="margin:10px 0 0">※保存は拒否されますが、チャット欄に打ち込んだ文字そのものは送信先のAIに届きます。試すときは上のダミー文字列を使ってください。</p>
 </div></details>
 <div class="row-flex"><button class="btn-quiet" id="back-step3" type="button">戻る</button><button class="btn-primary" id="finish" type="button">セットアップを完了する</button></div>
 </section>
@@ -180,16 +182,18 @@ ol.howto,ul.howto{margin:8px 0;padding-left:22px}
 
 <div id="admin" hidden>
 <h1>設定と管理</h1>
-<div id="adm-autonomy"></div>
-<section class="card" id="adm-proposals"></section>
+<div class="admin-stack" id="admin-stack">
+<div id="adm-autonomy" style="order:-2;display:flex;flex-direction:column;gap:12px"></div>
 <section class="card" id="adm-agents"></section>
 <section class="card" id="adm-matrix"></section>
 <section class="card" id="adm-preview"></section>
 <p class="sec-div">詳細設定（普段は変更不要）</p>
+<section class="card" id="adm-proposals"></section>
 <section class="card" id="adm-header"></section>
 <section class="card" id="adm-block"></section>
 <section class="card" id="adm-rules"></section>
 <section class="card" id="adm-misc"></section>
+</div>
 </div>
 </div>
 </main>
@@ -208,32 +212,34 @@ var W = {
   actReceiver: null,
   pendingSave: Promise.resolve(true),
   pendingCount: 0,
-  saveHideTimer: null
+  saveHideTimer: null,
+  fullLoading: false
 };
 var ORIGIN = location.origin;
 var PRESETS = [
-  { id: "claude-web", label: "Claude", kind: "oauth", steps: ["Claude のサイドバーで「プラグイン」を開く", "追加ボタンから「カスタムコネクタを追加」を選ぶ", "上の接続URLを貼り付けて追加し、開いた画面で承認する"] },
-  { id: "chatgpt", label: "ChatGPT", kind: "oauth", steps: ["ChatGPT のサイドバーで「プラグイン」を開く", "追加ボタンから「カスタムMCPサーバーを追加」を選ぶ", "上の接続URLを貼り付けて追加し、開いた画面で承認する"] },
+  { id: "claude-web", label: "Claude", kind: "oauth", steps: ["Claude のサイドバーで「プラグイン」を開く", "追加ボタンから「カスタムコネクタを追加」を選ぶ", "上のURLを貼り付けて追加し、開いた画面で承認する"] },
+  { id: "chatgpt", label: "ChatGPT", kind: "oauth", steps: ["ChatGPT のサイドバーで「プラグイン」を開く", "追加ボタンから「カスタムMCPサーバーを追加」を選ぶ", "上のURLを貼り付けて追加し、開いた画面で承認する"] },
   { id: "claude-code", label: "Claude Code", kind: "bearer" },
   { id: "gemini-cli", label: "Gemini CLI", kind: "bearer" }
 ];
 var TEMPLATES = {
   A: { label: "開発環境", body: "普段の開発環境は [Windows + WSL2] で、パッケージ管理は [pnpm] を使う。返答は [日本語] で結論から短く書く。", ask: "私の開発環境とパッケージ管理の好みを教えて" },
-  B: { label: "いま作っているもの", body: "いま [サービス名] を作っている。技術は [TypeScript] を使い、次にやることは [ログイン画面の作成]。", ask: "私がいま作っているものと、次にやることを教えて" },
-  C: { label: "呼び名と話し方", body: "私のことは [ニックネーム] と呼んでください。説明は [結論から手短に] お願いします。", ask: "私の呼び名と、好みの説明のしかたを教えて" }
+  B: { label: "いま作っているもの", body: "いま [サービス名] を作っている。技術は [TypeScript] を使い、次にやることは [ログイン画面の作成]。", ask: "私がいま作っているものと次にやることを教えて" },
+  C: { label: "呼び名と話し方", body: "私のことは [ニックネーム] と呼んでください。説明は [結論から手短に] お願いします。", ask: "私の呼び名と好みの説明のしかたを教えて" }
 };
 function $(id) { return document.getElementById(id); }
 function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = text; return n; }
 function showMsg(text, isErr) { var m = $("msg"); m.textContent = text; m.className = isErr ? "msg err" : "msg"; m.hidden = false; window.scrollTo(0, 0); }
 function hideMsg() { $("msg").hidden = true; }
-function authKindLabel(kind) { return kind === "bearer" ? "接続キー" : "ブラウザ承認（OAuth）"; }
+function authKindLabel(kind) { return kind === "bearer" ? "接続キー" : "ブラウザで承認"; }
+function isLockedAgent(a) { return !!(a && (a.connected || a.bearerConfigured || a.sharedRecorded)); }
 function sectionTitle(name) {
-  if (name === "shared") return "共有欄";
-  if (name === "inbox") return "メモ箱（片道）";
+  if (name === "shared") return "共有メモ";
+  if (name === "inbox") return "一時預かり";
   if (name.indexOf("agent-") === 0) {
     var ownerId = name.slice(6);
     var a = agentById(ownerId);
-    return (a ? agentLabel(a) : ownerId) + " 専用メモ";
+    return (a ? agentLabel(a) : ownerId) + " の専用メモ";
   }
   return name;
 }
@@ -241,13 +247,7 @@ function sectionOptionText(s) {
   var base = (s.name === "shared" || s.name === "inbox" || s.name.indexOf("agent-") === 0)
     ? sectionTitle(s.name) + "（" + s.name + "）"
     : s.name;
-  return base + "（追記 " + s.entryCount + " 件）";
-}
-function formatPermList(list) {
-  if (!list || list.length === 0) return "なし";
-  return list.map(function (n) {
-    return (n === "shared" || n === "inbox") ? sectionTitle(n) + " (" + n + ")" : n;
-  }).join("、");
+  return W.fullLoading && !s.exists && s.entryCount === 0 ? base : base + "・" + s.entryCount + " 件";
 }
 function withBusy(btn, busyText, promiseFn) {
   if (!btn || btn.getAttribute("aria-busy") === "true") return Promise.resolve();
@@ -316,9 +316,38 @@ function api(path, body) {
     return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, json: j }; });
   });
 }
+function ensureLocalSections(target) {
+  if (!target.sections) target.sections = [];
+  var secByName = {};
+  target.sections.forEach(function (s) { secByName[s.name] = s; });
+  function ensureSec(name) {
+    if (!name || secByName[name]) return;
+    var kind = name === "inbox" ? "inbox" : name.indexOf("agent-") === 0 ? "agent" : "normal";
+    var entry = { name: name, kind: kind, ownerAgent: kind === "agent" ? name.slice(6) : null, exists: false, header: "", entryCount: 0, recent: [] };
+    secByName[name] = entry;
+    target.sections.push(entry);
+  }
+  ensureSec("shared"); ensureSec("inbox");
+  (target.knownSections || []).forEach(ensureSec);
+  (target.agents || []).forEach(function (a) { ensureSec("agent-" + a.id); });
+  target.sections.sort(function (a, b) { return a.name.localeCompare(b.name); });
+}
 function mergeStatus(j) {
   if (!j) return null;
-  if (!j.lite || !S) { S = j; initSections(); return S; }
+  if (!j.lite) {
+    W.fullLoading = false;
+    S = j;
+    ensureLocalSections(S);
+    initSections();
+    return S;
+  }
+  if (!S) {
+    S = j;
+    S.proposals = S.proposals || [];
+    ensureLocalSections(S);
+    initSections();
+    return S;
+  }
   var prevById = {};
   (S.agents || []).forEach(function (a) { prevById[a.id] = a; });
   S.version = j.version;
@@ -346,19 +375,10 @@ function mergeStatus(j) {
   S.rulesText = j.rulesText;
   if (j.extraBlockPatterns) S.extraBlockPatterns = j.extraBlockPatterns;
   if (j.extraBlockLiterals) S.extraBlockLiterals = j.extraBlockLiterals;
-  var secByName = {};
-  (S.sections || []).forEach(function (s) { secByName[s.name] = s; });
-  function ensureSec(name) {
-    if (!name || secByName[name]) return;
-    var kind = name === "inbox" ? "inbox" : name.indexOf("agent-") === 0 ? "agent" : "normal";
-    var entry = { name: name, kind: kind, ownerAgent: kind === "agent" ? name.slice(6) : null, exists: false, header: "", entryCount: 0, recent: [] };
-    secByName[name] = entry;
-    S.sections.push(entry);
-  }
-  ensureSec("shared"); ensureSec("inbox");
-  (S.knownSections || []).forEach(ensureSec);
-  S.agents.forEach(function (a) { ensureSec("agent-" + a.id); });
-  S.sections.sort(function (a, b) { return a.name.localeCompare(b.name); });
+  if (j.builtinBlockLabels) S.builtinBlockLabels = j.builtinBlockLabels;
+  if (j.defaultRules) S.defaultRules = j.defaultRules;
+  if (j.mandatoryRules) S.mandatoryRules = j.mandatoryRules;
+  ensureLocalSections(S);
   initSections();
   return S;
 }
@@ -410,7 +430,26 @@ function renderBoot() {
     });
   });
   ta.appendChild(b);
-  if (S.onboardingCompleted) { showAdmin(); } else { showWizard(1); }
+  if (S.onboardingCompleted) {
+    showAdmin();
+    if (S.lite) refreshAdminDetails();
+  } else {
+    showWizard(1);
+  }
+}
+function refreshAdminDetails() {
+  W.fullLoading = true;
+  renderAdminPreview();
+  renderAdminProposals();
+  loadStatus(false).then(function () {
+    if (!S || $("admin").hidden) return;
+    renderAdminAutonomy();
+    renderAdminProposals();
+    renderAdminPreview();
+    renderAdminHeader();
+  }).catch(function () {
+    W.fullLoading = false;
+  });
 }
 
 /* ---------- wizard ---------- */
@@ -455,15 +494,17 @@ function stopPoll() { if (W.poll) { clearInterval(W.poll); W.poll = null; } }
 function renderStep1() {
   var list = $("preset-list"); list.textContent = "";
   PRESETS.forEach(function (p) {
-    var exists = !!agentById(p.id);
+    var existing = agentById(p.id);
+    var locked = isLockedAgent(existing);
     var lab = el("label", "checkcard");
     var cb = document.createElement("input"); cb.type = "checkbox"; cb.value = p.id;
-    cb.checked = exists || W.selected[p.id] !== false;
-    cb.addEventListener("change", function () { W.selected[p.id] = cb.checked; updatePreview(); });
+    cb.checked = locked || (existing ? W.selected[p.id] !== false : W.selected[p.id] !== false);
+    if (locked) cb.disabled = true;
+    cb.addEventListener("change", function () { W.selected[p.id] = cb.checked; });
     var span = el("span");
     span.appendChild(el("span", "t", p.label));
     span.appendChild(el("span", "tag", authKindLabel(p.kind)));
-    if (exists) span.appendChild(el("span", "tag", "登録済み"));
+    if (existing) span.appendChild(el("span", "tag", existing.connected ? "接続済み" : locked ? "設定済み" : "選択済み"));
     lab.appendChild(cb); lab.appendChild(span); list.appendChild(lab);
   });
   S.agents.forEach(function (a) {
@@ -474,28 +515,19 @@ function renderStep1() {
     var span = el("span");
     span.appendChild(el("span", "t", agentLabel(a)));
     span.appendChild(el("span", "tag", authKindLabel(a.authKind)));
-    span.appendChild(el("span", "tag", "登録済み"));
+    span.appendChild(el("span", "tag", a.connected ? "接続済み" : "追加済み"));
     lab.appendChild(cb); lab.appendChild(span); list.appendChild(lab);
   });
-  updatePreview();
 }
 function selectedAgents() {
   var out = [];
   PRESETS.forEach(function (p) {
     var a = agentById(p.id);
-    if (a && W.selected[p.id] !== false) out.push(a);
+    if (a && (isLockedAgent(a) || W.selected[p.id] !== false)) out.push(a);
     else if (!a && W.selected[p.id] !== false) out.push({ id: p.id, label: p.label, authKind: p.kind, read: ["shared"], write: ["shared", "inbox"] });
   });
   S.agents.forEach(function (a) { if (!PRESETS.some(function (p) { return p.id === a.id; })) out.push(a); });
   return out;
-}
-function updatePreview() {
-  var names = selectedAgents().map(function (a) { return agentLabel(a); });
-  var t = $("preview-text");
-  if (names.length === 0) t.textContent = "つなぐAIを1つ以上選んでください。";
-  else if (names.length === 1) t.textContent = names[0] + " に伝えた前提を、新しいチャットでもそのまま引き継げます。";
-  else if (names.length === 2) t.textContent = names[0] + " で話した前提を、" + names[1] + " でもそのまま引き継げます。";
-  else t.textContent = names[0] + " で話した前提を、" + names[1] + " や他の" + (names.length - 2) + "つのAIでもそのまま引き継げます。";
 }
 $("custom-add").addEventListener("click", function () {
   var id = $("custom-id").value.trim(); var kind = $("custom-kind").value;
@@ -510,13 +542,20 @@ $("custom-add").addEventListener("click", function () {
 $("to-step2").addEventListener("click", function () {
   var chosen = selectedAgents();
   if (chosen.length === 0) { showMsg("つなぐAIを1つ以上選んでください。", true); return; }
+  var chosenIds = {}; chosen.forEach(function (a) { chosenIds[a.id] = true; });
   var targets = chosen.filter(function (a) { return !agentById(a.id); });
+  var removals = [];
+  PRESETS.forEach(function (p) {
+    var ex = agentById(p.id);
+    if (ex && !isLockedAgent(ex) && !chosenIds[p.id]) removals.push(p.id);
+  });
   hideMsg();
-  if (targets.length === 0) { gotoStep(2); return; }
-  // Optimistic transition: update local state and move to Step 2 immediately,
-  // while saving all newly selected agents in one batched request.
+  if (targets.length === 0 && removals.length === 0) { gotoStep(2); return; }
   var prevAgents = S.agents.slice();
   var prevKnown = (S.knownSections || []).slice();
+  if (removals.length > 0) {
+    S.agents = S.agents.filter(function (a) { return removals.indexOf(a.id) < 0; });
+  }
   targets.forEach(function (a) {
     S.agents.push({
       id: a.id,
@@ -533,13 +572,16 @@ $("to-step2").addEventListener("click", function () {
     });
   });
   ["shared", "inbox"].forEach(function (s) { if (S.knownSections.indexOf(s) < 0) S.knownSections.push(s); });
+  ensureLocalSections(S);
   initSections();
   gotoStep(2);
   queueSave(function () {
-    var payload = targets.map(function (a) { return { id: a.id, label: a.label, authKind: a.authKind }; });
-    return api("/setup/agents?lite=1", { add: payload }).then(function (r) {
+    var reqBody = {};
+    if (removals.length > 0) reqBody.remove = removals;
+    if (targets.length > 0) reqBody.add = targets.map(function (a) { return { id: a.id, label: a.label, authKind: a.authKind }; });
+    return api("/setup/agents?lite=1", reqBody).then(function (r) {
       if (r.status !== 200 || !r.json) {
-        showMsg((r.json && r.json.error) || "AIの登録を保存できませんでした。もう一度お試しください。", true);
+        showMsg((r.json && r.json.error) || "AIの選択を保存できませんでした。もう一度お試しください。", true);
         return false;
       }
       mergeStatus(r.json);
@@ -549,6 +591,7 @@ $("to-step2").addEventListener("click", function () {
   }, function () {
     S.agents = prevAgents;
     S.knownSections = prevKnown;
+    ensureLocalSections(S);
     initSections();
     gotoStep(1);
   });
@@ -559,9 +602,11 @@ function renderConnect() {
   var wrap = $("connect-list"); wrap.textContent = "";
   var list = selectedAgents();
   if (list.length === 0) list = S.agents;
+  var openedOne = false;
   list.forEach(function (item, idx) {
     var a = agentById(item.id) || item;
-    var d = el("details", "agent"); if (idx === 0) d.open = true;
+    var d = el("details", "agent");
+    if (!openedOne && (!a.connected || idx === list.length - 1)) { d.open = true; openedOne = true; }
     var sum = el("summary");
     sum.appendChild(document.createTextNode(agentLabel(a)));
     sum.appendChild(el("span", "tag", authKindLabel(a.authKind)));
@@ -581,27 +626,27 @@ function updateBadges() {
 }
 function buildOAuthBlock(inner, a) {
   var url = ORIGIN + "/mcp/" + a.id;
-  inner.appendChild(el("p", "kv", "このAI専用の接続URL（他のAIには使い回さないでください）"));
+  inner.appendChild(el("p", "kv", "このAI専用のURLです。他のAIには使い回さないでください。"));
   var pre = el("pre", "code", url); inner.appendChild(pre);
   var btn = el("button", "btn-sub", "接続URLをコピー");
   btn.type = "button"; btn.addEventListener("click", function () { copyText(url, btn); });
   inner.appendChild(btn);
   var preset = null; PRESETS.forEach(function (p) { if (p.id === a.id) preset = p; });
-  var steps = preset && preset.steps ? preset.steps : ["AIアプリのMCP接続設定を開く", "上の接続URLを貼り付けて追加する", "開いた承認画面で「承認する」を押す"];
+  var steps = preset && preset.steps ? preset.steps : ["アプリのMCP接続設定を開く", "上のURLを貼り付けて追加する", "開いた画面で「承認する」を押す"];
   var ol = el("ol", "howto");
   steps.forEach(function (s) { ol.appendChild(el("li", null, s)); });
   inner.appendChild(ol);
 }
 function bearerGuideFor(a) {
-  if (a.id === "claude-code") return { lead: "ターミナルで次のコマンドを実行してください（接続キーの表示はこの1回だけです）", copy: "コマンドをコピー", gen: "接続コマンドを発行する" };
-  if (a.id === "gemini-cli") return { lead: "Gemini CLI の設定ファイル（~/.gemini/settings.json）に次を追加してください（接続キーの表示はこの1回だけです）", copy: "設定JSONをコピー", gen: "設定JSONを発行する" };
-  return { lead: "接続先に次のURLと認証ヘッダーを設定してください（接続キーの表示はこの1回だけです）", copy: "接続情報をコピー", gen: "接続キーを発行する" };
+  if (a.id === "claude-code") return { lead: "ターミナルで次のコマンドを実行してください。接続キーが表示されるのはこの1回だけです。", copy: "コマンドをコピー", gen: "接続コマンドを発行する" };
+  if (a.id === "gemini-cli") return { lead: "~/.gemini/settings.json に次を追加してください。接続キーが表示されるのはこの1回だけです。", copy: "設定JSONをコピー", gen: "設定JSONを発行する" };
+  return { lead: "接続先に次のURLとヘッダーを設定してください。接続キーが表示されるのはこの1回だけです。", copy: "接続情報をコピー", gen: "接続キーを発行する" };
 }
 function buildBearerBlock(inner, a) {
   var slot = el("div"); slot.setAttribute("data-snippet", a.id);
   var guide = bearerGuideFor(a);
   if (a.bearerConfigured) {
-    inner.appendChild(el("p", "kv", "接続キーは登録済みです。すでに設定した環境ではそのまま使えます。"));
+    inner.appendChild(el("p", "kv", "接続キーは設定済みです。登録した環境ではそのまま使えます。"));
     var re = el("button", "btn-quiet", "接続キーを再発行する"); re.type = "button";
     re.addEventListener("click", function () { issueToken(a, slot, re); });
     inner.appendChild(re);
@@ -609,7 +654,7 @@ function buildBearerBlock(inner, a) {
     var gen = el("button", "btn-primary", guide.gen); gen.type = "button";
     gen.addEventListener("click", function () { issueToken(a, slot, gen); });
     inner.appendChild(gen);
-    inner.appendChild(el("p", "muted", "接続キーはこのブラウザで作られ、サーバーにはハッシュ値だけが保存されます。キー本体の表示は発行時の1回だけです。"));
+    inner.appendChild(el("p", "muted", "サーバーにはキー本体を保存しないため、表示されるのは発行したときの1回だけです。"));
   }
   inner.appendChild(slot);
 }
@@ -629,7 +674,7 @@ function issueToken(a, slot, triggerBtn) {
       return crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)).then(function (buf) {
         var hex = Array.prototype.map.call(new Uint8Array(buf), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
         return api("/setup/token-hash?lite=1", { agentId: a.id, tokenSha256: hex }).then(function (r) {
-          if (r.status !== 200) { showMsg((r.json && r.json.error) || "接続キーの登録に失敗しました。", true); return; }
+          if (r.status !== 200) { showMsg((r.json && r.json.error) || "接続キーを登録できませんでした。", true); return; }
           if (r.json) mergeStatus(r.json);
           slot.textContent = "";
           slot.appendChild(el("p", "kv", guide.lead));
@@ -659,13 +704,14 @@ function initSections() {
 function makeMatrixHeaderCell(sec) {
   var th = document.createElement("th");
   if (sec === "shared") {
-    th.appendChild(el("span", "th-main", "共有欄"));
-    th.appendChild(el("span", "th-sub", "shared（AI同士で共有）"));
+    th.appendChild(el("span", "th-main", "共有メモ"));
+    th.appendChild(el("span", "th-sub", "AI同士で引き継ぐ"));
   } else if (sec === "inbox") {
-    th.appendChild(el("span", "th-main", "メモ箱（片道）"));
-    th.appendChild(el("span", "th-sub", "inbox（AIは読めません）"));
+    th.appendChild(el("span", "th-main", "一時預かり"));
+    th.appendChild(el("span", "th-sub", "書くだけ・AIは読めない"));
   } else {
     th.appendChild(el("span", "th-main", sec));
+    th.appendChild(el("span", "th-sub", "追加した共有メモ"));
   }
   return th;
 }
@@ -698,7 +744,7 @@ function buildMatrix(container, onSelectChange) {
     table.appendChild(tr);
   });
   container.appendChild(table);
-  container.appendChild(el("p", "muted", "この表のほか、各AIには本人だけが読み書きできる専用メモ欄が自動で用意されます（他のAIからは見えません）。"));
+  container.appendChild(el("p", "muted", "このほかに、各AIが自分だけで使える専用メモも自動で用意されます（他のAIからは見えません）。"));
   return {
     collect: function () {
       var patch = [];
@@ -757,7 +803,7 @@ document.querySelectorAll('input[name="preset"]').forEach(function (r) {
 $("add-section").addEventListener("click", function () {
   var name = $("new-section").value.trim();
   if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.indexOf("agent-") === 0) {
-    showMsg("欄の名前は英小文字・数字・ハイフンで入力してください（agent- から始まる名前は予約されています）。", true);
+    showMsg("名前は英小文字・数字・ハイフンで入力してください（agent- から始まる名前は予約されています）。", true);
     return;
   }
   if (W.sections.indexOf(name) < 0) W.sections.push(name);
@@ -771,7 +817,6 @@ $("to-step4").addEventListener("click", function () {
   if (!wizardMatrix) return;
   var body = wizardMatrix.collect();
   hideMsg();
-  // Snapshot for rollback and optimistically apply permissions for instant transition to Step 4
   var snapshot = S.agents.map(function (a) { return { id: a.id, read: a.read.slice(), write: a.write.slice() }; });
   var prevKnown = (S.knownSections || []).slice();
   body.agents.forEach(function (p) {
@@ -779,6 +824,7 @@ $("to-step4").addEventListener("click", function () {
     if (a) { a.read = p.read.slice(); a.write = p.write.slice(); }
   });
   S.knownSections = body.knownSections.slice();
+  ensureLocalSections(S);
   initSections();
   gotoStep(4);
   queueSave(function () {
@@ -796,6 +842,7 @@ $("to-step4").addEventListener("click", function () {
       if (a) { a.read = p.read; a.write = p.write; }
     });
     S.knownSections = prevKnown;
+    ensureLocalSections(S);
     initSections();
     gotoStep(3);
   });
@@ -810,8 +857,10 @@ function setChip(key) {
   updateActTexts();
 }
 function updateActTexts() {
-  var target = W.actTarget;
-  $("act1-prompt").textContent = "ctxbase に次を覚えておいてください（保存先: " + target + "）:\\n" + $("tmpl").value;
+  var prefix = W.actTarget === "inbox"
+    ? "ctxbase の一時預かり（inbox）に次を覚えておいてください:\\n"
+    : "ctxbase の共有メモ（shared）に次を覚えておいてください:\\n";
+  $("act1-prompt").textContent = prefix + $("tmpl").value;
   $("act2-prompt").textContent = TEMPLATES[W.chip].ask;
 }
 $("tmpl").addEventListener("input", updateActTexts);
@@ -837,10 +886,10 @@ function renderAct() {
     ? agentLabel(sender) + " に下の文をコピーして送ってください。"
     : "書き込めるAIがありません。「戻る」から共有の範囲を見直してください。";
   if (target === "inbox") {
-    $("act2-desc").textContent = "メモ箱（inbox）は書き込み専用の欄です。届いた記録は上の欄で確認でき、どのAIからも読み出せません。";
+    $("act2-desc").textContent = "一時預かりに届いた記録は上の枠で確認できます。どのAIからも読み出せない設定のため、他のAIには引き継がれません。";
     $("act2-prompt").hidden = true; $("act2-copy").hidden = true;
   } else if (receiver) {
-    $("act2-desc").textContent = agentLabel(receiver) + " を開いて、下の質問を送ってみてください。" + (sender ? agentLabel(sender) + " に伝えた内容をそのまま引き継いで答えます。" : "さきほど伝えた内容をそのまま引き継いで答えます。");
+    $("act2-desc").textContent = agentLabel(receiver) + " を開いて、下の質問を送ってみてください。" + (sender ? agentLabel(sender) + " に伝えた内容を引き継いで答えます。" : "さきほど伝えた内容を引き継いで答えます。");
     $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
   } else if (sender) {
     $("act2-desc").textContent = agentLabel(sender) + " で新しいチャットを開き、下の質問を送ってみてください。チャットを変えても伝えた内容を引き継いで答えます。";
@@ -859,7 +908,7 @@ function updateActPreview() {
   var e = sec.recent[0];
   wrap.textContent = "";
   wrap.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.via + "]\\n" + e.body));
-  wrap.appendChild(el("p", "muted", "日時と書いたAIの名前（via）はサーバーが自動で記録します。一度書かれた記録をAIが書き換えたり消したりすることはできません。"));
+  wrap.appendChild(el("p", "muted", "日時と記録したAI（via）はサーバーが自動で付けます。あとからAIが書き換えたり消したりすることはできません。"));
 }
 $("act1-copy").addEventListener("click", function () { copyText($("act1-prompt").textContent, $("act1-copy")); });
 $("act2-copy").addEventListener("click", function () { copyText($("act2-prompt").textContent, $("act2-copy")); });
@@ -874,6 +923,7 @@ $("finish").addEventListener("click", function () {
         hideMsg();
         showMsg("セットアップが完了しました。普段の運用でこの画面を開く必要はありません。");
         showAdmin();
+        refreshAdminDetails();
       });
     });
   });
@@ -884,10 +934,10 @@ function showAdmin() {
   stopPoll();
   $("wizard").hidden = true; $("admin").hidden = false;
   renderAdminAutonomy();
-  renderAdminProposals();
   renderAdminAgents();
   renderAdminMatrix();
   renderAdminPreview();
+  renderAdminProposals();
   renderAdminHeader();
   renderAdminBlock();
   renderAdminRules();
@@ -899,32 +949,30 @@ function renderAdminAutonomy() {
   var pending = (S.proposals || []).length;
   if (pending > 0) {
     var ab = el("div", "notice-bar action");
-    ab.textContent = "確認待ちのまとめ案が " + pending + " 件あります。すぐ下の欄で内容を確認して反映できます（承認するまで記憶は書き換わりません）。";
+    ab.textContent = "確認待ちのまとめ案が " + pending + " 件あります。すぐ下の枠で内容を確認して反映できます（反映するまで記憶は変わりません）。";
     c.appendChild(ab);
   }
   var nb = el("div", "notice-bar");
-  nb.textContent = "普段の運用でこの画面を開く必要はありません。記録の追記、古くなった記録の過去ログ保管、秘密情報の保存拒否はすべて自動で行われます。バックアップや管理操作は手元のターミナル（npm run pull / npm run admin）からも実行できます。";
+  nb.textContent = "普段の運用でこの画面を開く必要はありません。追記の保管や秘密情報の拒否は自動で回り、AIの追加やまとめ案の承認も手元のコマンド（npm run admin / npm run pull）で行えます。";
   c.appendChild(nb);
 }
 function renderAdminAgents() {
   var c = $("adm-agents"); c.textContent = "";
   c.appendChild(el("h2", null, "つないでいるAI"));
   if (S.agents.length === 0) {
-    c.appendChild(el("p", "muted", "まだ登録されているAIはありません。下の欄から追加できます。"));
+    c.appendChild(el("p", "muted", "登録されているAIはまだありません。下の「AIを追加する」から登録できます。"));
   }
   S.agents.forEach(function (a) {
     var box = el("div"); box.style.borderTop = "1px solid var(--line)"; box.style.padding = "12px 0";
-    var h = el("h3"); h.style.marginTop = "0";
+    var h = el("h3"); h.style.margin = "0 0 4px";
     h.appendChild(document.createTextNode(agentLabel(a)));
     if (agentLabel(a) !== a.id) h.appendChild(el("span", "tag", a.id));
     h.appendChild(el("span", "tag", authKindLabel(a.authKind)));
     var badge = el("span", "badge " + (a.connected ? "ok" : "ng"), a.connected ? "接続済み" : "未接続");
     badge.style.marginLeft = "8px"; h.appendChild(badge);
     box.appendChild(h);
-    box.appendChild(el("p", "kv", "最終接続: " + fmtTime(a.lastSeenAt)));
-    box.appendChild(el("p", "kv", "読める欄: " + formatPermList(a.read)));
-    box.appendChild(el("p", "kv", "書ける欄: " + formatPermList(a.write)));
-    var row = el("div", "row-flex");
+    box.appendChild(el("p", "kv muted", "最終接続: " + fmtTime(a.lastSeenAt)));
+    var row = el("div", "row-flex"); row.style.marginTop = "8px";
     var slot = el("div"); slot.setAttribute("data-snippet", a.id);
     if (a.authKind === "bearer") {
       var re = el("button", "btn-quiet", a.bearerConfigured ? "接続キーを再発行" : "接続キーを発行"); re.type = "button";
@@ -960,11 +1008,13 @@ function renderAdminAgents() {
     box.appendChild(row); box.appendChild(slot);
     c.appendChild(box);
   });
-  var add = el("div"); add.style.borderTop = "1px solid var(--line)"; add.style.paddingTop = "12px";
-  add.appendChild(el("h3", null, "AIを追加する"));
-  var row2 = el("div", "row-flex");
+  var addDet = el("details", "agent"); addDet.style.margin = "8px 0 0";
+  if (S.agents.length === 0) addDet.open = true;
+  addDet.appendChild(el("summary", null, "AIを追加する"));
+  var addIn = el("div", "in");
+  var row2 = el("div", "row-flex"); row2.style.marginTop = "8px";
   var idIn = document.createElement("input"); idIn.type = "text"; idIn.placeholder = "識別名（例: cursor）"; idIn.setAttribute("aria-label", "追加するAIの識別名"); idIn.style.maxWidth = "200px";
-  var labelIn = document.createElement("input"); labelIn.type = "text"; labelIn.placeholder = "表示名（省略可）"; labelIn.setAttribute("aria-label", "表示名（省略可）"); labelIn.style.maxWidth = "200px";
+  var labelIn = document.createElement("input"); labelIn.type = "text"; labelIn.placeholder = "表示名（省略可）"; idIn.id = "adm-add-id"; labelIn.setAttribute("aria-label", "表示名（省略可）"); labelIn.style.maxWidth = "200px";
   var kindSel = document.createElement("select"); kindSel.setAttribute("aria-label", "接続方式");
   [["oauth", "ブラウザで承認（OAuth）"], ["bearer", "接続キー（コマンド・設定用）"]].forEach(function (o) { var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; kindSel.appendChild(op); });
   var addBtn = el("button", "btn-sub", "追加する"); addBtn.type = "button";
@@ -982,7 +1032,7 @@ function renderAdminAgents() {
     });
   });
   row2.appendChild(idIn); row2.appendChild(labelIn); row2.appendChild(kindSel); row2.appendChild(addBtn);
-  add.appendChild(row2); c.appendChild(add);
+  addIn.appendChild(row2); addDet.appendChild(addIn); c.appendChild(addDet);
 }
 var adminMatrix = null;
 function renderAdminMatrix() {
@@ -991,15 +1041,15 @@ function renderAdminMatrix() {
   var wrap = el("div"); c.appendChild(wrap);
   adminMatrix = buildMatrix(wrap);
   var secDet = el("details", "agent"); secDet.style.margin = "0 0 12px";
-  secDet.appendChild(el("summary", null, "共有欄を増やす"));
+  secDet.appendChild(el("summary", null, "共有メモの場所を増やす"));
   var secIn = el("div", "in");
   var secRow = el("div", "row-flex"); secRow.style.marginTop = "8px";
-  var secInput = document.createElement("input"); secInput.type = "text"; secInput.placeholder = "例: work"; secInput.setAttribute("aria-label", "新しい欄の名前"); secInput.style.maxWidth = "220px";
-  var secBtn = el("button", "btn-sub", "欄を追加する"); secBtn.type = "button";
+  var secInput = document.createElement("input"); secInput.type = "text"; secInput.placeholder = "例: work"; secInput.setAttribute("aria-label", "新しい共有メモの名前"); secInput.style.maxWidth = "220px";
+  var secBtn = el("button", "btn-sub", "追加する"); secBtn.type = "button";
   secBtn.addEventListener("click", function () {
     var name = secInput.value.trim();
     if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || name.indexOf("agent-") === 0) {
-      showMsg("欄の名前は英小文字・数字・ハイフンで入力してください（agent- から始まる名前は予約されています）。", true);
+      showMsg("名前は英小文字・数字・ハイフンで入力してください（agent- から始まる名前は予約されています）。", true);
       return;
     }
     if (W.sections.indexOf(name) < 0) W.sections.push(name);
@@ -1020,15 +1070,30 @@ function renderAdminMatrix() {
   });
   c.appendChild(save);
 }
+var prevSelected = "shared";
 function renderAdminPreview() {
   var c = $("adm-preview"); c.textContent = "";
   c.appendChild(el("h2", null, "最近の記録"));
-  var sel = document.createElement("select"); sel.id = "prev-section"; sel.setAttribute("aria-label", "表示する欄"); sel.style.maxWidth = "340px";
-  S.sections.forEach(function (s) { var op = document.createElement("option"); op.value = s.name; op.textContent = sectionOptionText(s); sel.appendChild(op); });
+  var sel = document.createElement("select"); sel.id = "prev-section"; sel.setAttribute("aria-label", "表示する場所"); sel.style.maxWidth = "340px";
+  var hasPrev = false;
+  S.sections.forEach(function (s) {
+    var op = document.createElement("option"); op.value = s.name; op.textContent = sectionOptionText(s);
+    if (s.name === prevSelected) hasPrev = true;
+    sel.appendChild(op);
+  });
+  if (hasPrev) sel.value = prevSelected;
   c.appendChild(sel);
   var list = el("div"); list.style.marginTop = "12px"; c.appendChild(list);
   function draw() {
+    prevSelected = sel.value;
     list.textContent = "";
+    if (W.fullLoading) {
+      var bl = el("div", "busy-line");
+      var sp = el("span", "spin"); sp.setAttribute("aria-hidden", "true");
+      bl.appendChild(sp); bl.appendChild(el("span", null, "記録を読み込んでいます…"));
+      list.appendChild(bl);
+      return;
+    }
     var sec = null; S.sections.forEach(function (s) { if (s.name === sel.value) sec = s; });
     if (sec && sec.header && sec.header.trim()) {
       var hd = el("details", "agent");
@@ -1038,7 +1103,7 @@ function renderAdminPreview() {
       hd.appendChild(hdIn);
       list.appendChild(hd);
     }
-    if (!sec || sec.recent.length === 0) { list.appendChild(el("p", "muted", "まだ追記された記録はありません。")); return; }
+    if (!sec || sec.recent.length === 0) { list.appendChild(el("p", "muted", "まだ記録はありません。")); return; }
     sec.recent.forEach(function (e) { list.appendChild(el("pre", "entry", "[" + e.at + " | via: " + e.via + "]\\n" + e.body)); });
   }
   sel.addEventListener("change", draw); draw();
@@ -1054,19 +1119,22 @@ var propSelected = "shared";
 function renderAdminProposals() {
   var c = $("adm-proposals"); c.textContent = "";
   var proposals = S.proposals || [];
+  c.className = proposals.length > 0 ? "card priority" : "card";
+  c.style.order = proposals.length > 0 ? "-1" : "";
   var det = el("details", "fold");
   det.open = proposals.length > 0;
   det.appendChild(el("summary", null, "記録のまとめ案（確認待ち " + proposals.length + " 件）"));
   var body = el("div", "fold-in");
-  body.appendChild(el("p", "muted", "日々の追記が溜まったとき、よく使う前提をファイル冒頭のまとめへ整理できます。下書きを作っただけでは記憶は書き換わりません。"));
+  body.appendChild(el("p", "muted", "追記が増えたとき、よく使う前提をファイル冒頭のまとめへ整理できます。下書きを作っただけでは記憶は書き換わりません。"));
   var bySec = {};
   proposals.forEach(function (p) { bySec[p.section] = p; });
 
   var f1 = el("div", "field");
-  var lab1 = el("label", "fl", "対象の欄"); lab1.htmlFor = "prop-section"; f1.appendChild(lab1);
+  var lab1 = el("label", "fl", "対象"); lab1.htmlFor = "prop-section"; f1.appendChild(lab1);
   var sel = document.createElement("select"); sel.id = "prop-section"; sel.style.maxWidth = "360px";
   var hasSelected = false;
   S.sections.forEach(function (s) {
+    if (s.name === "inbox") return;
     var op = document.createElement("option");
     op.value = s.name;
     op.textContent = sectionOptionText(s) + (bySec[s.name] ? "・確認待ちあり" : "");
@@ -1074,7 +1142,7 @@ function renderAdminProposals() {
     sel.appendChild(op);
   });
   if (hasSelected) sel.value = propSelected;
-  else if (S.sections.length > 0) propSelected = sel.value = S.sections[0].name;
+  else if (sel.options.length > 0) propSelected = sel.value = sel.options[0].value;
   f1.appendChild(sel); body.appendChild(f1);
 
   function currentSec() {
@@ -1087,11 +1155,11 @@ function renderAdminProposals() {
   var genBtn = el("button", "btn-primary", "AIでまとめ案を下書きする"); genBtn.type = "button";
   if (llm.configured) {
     genRow.appendChild(genBtn);
-    genRow.appendChild(el("span", "tag", "自動作成: " + llm.provider));
+    genRow.appendChild(el("span", "tag", "自動下書き有効: " + llm.provider));
   } else {
     genBtn.disabled = true;
     genRow.appendChild(genBtn);
-    genRow.appendChild(el("span", "muted", "サーバーにAPIキーが未設定のため、下の「手元のAIで作る」を使ってください（Worker Secret に GEMINI_API_KEY などを設定すると1クリックで作成できます）。"));
+    genRow.appendChild(el("span", "muted", "サーバーにAPIキーが未設定のため、下の「手元のAIで作る」を使ってください（Worker Secret に GEMINI_API_KEY などを登録すると自動下書きも有効になります）。"));
   }
   body.appendChild(genRow);
 
@@ -1124,12 +1192,12 @@ function renderAdminProposals() {
 
   genBtn.addEventListener("click", function () {
     var sec = currentSec(); if (!sec) return;
-    if (bySec[sec.name] && !window.confirm(sec.name + " の既存の下書き案を作り直しますか？")) return;
+    if (bySec[sec.name] && !window.confirm(sectionTitle(sec.name) + " の既存の下書き案を作り直しますか？")) return;
     withBusy(genBtn, "下書きを作成中…", function () {
       return api("/setup/proposals/generate", { section: sec.name }).then(function (r) {
         if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "まとめ案の作成に失敗しました。", true); return; }
         mergeStatus(r.json);
-        showMsg(sec.name + " のまとめ案を下書きしました。内容を確認して「この内容でまとめを更新する」を押すまで、実際の記憶は書き換わりません。");
+        showMsg(sectionTitle(sec.name) + " のまとめ案を下書きしました。「この内容でまとめを更新する」を押すまで記憶は書き換わりません。");
         showAdmin();
       });
     }).then(syncControls, syncControls);
@@ -1153,7 +1221,7 @@ function renderAdminProposals() {
       return api("/setup/proposals", { section: sec.name, rawJson: raw }).then(function (r) {
         if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "下書きの読み込みに失敗しました。", true); return; }
         mergeStatus(r.json);
-        showMsg(sec.name + " のまとめ案を下書きしました（まだ記憶は書き換わっていません）。");
+        showMsg(sectionTitle(sec.name) + " のまとめ案を下書きしました（まだ記憶は書き換わっていません）。");
         showAdmin();
       });
     });
@@ -1183,8 +1251,8 @@ function renderAdminProposals() {
   proposals.forEach(function (p) {
     var box = el("div"); box.style.borderTop = "1px solid var(--line)"; box.style.padding = "14px 0 4px";
     var h = el("h3"); h.style.marginTop = "0";
-    h.appendChild(document.createTextNode(sectionTitle(p.section) + " (" + p.section + ")"));
-    h.appendChild(el("span", "tag", "対象の追記 " + p.sourceEntryCount + " 件"));
+    h.appendChild(document.createTextNode(sectionTitle(p.section) + "（" + p.section + "）"));
+    h.appendChild(el("span", "tag", "対象 " + p.sourceEntryCount + " 件"));
     h.appendChild(el("span", "tag", p.model));
     h.appendChild(el("span", "tag", fmtTime(p.createdAt)));
     box.appendChild(h);
@@ -1209,14 +1277,14 @@ function renderAdminProposals() {
     var row = el("div", "row-flex");
     var okBtn = el("button", "btn-primary", "この内容でまとめを更新する"); okBtn.type = "button";
     okBtn.addEventListener("click", function () {
-      if (!window.confirm(p.section + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の追記は過去ログに移り、検索からは引き続き参照できます。")) return;
+      if (!window.confirm(sectionTitle(p.section) + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の記録は過去ログに移り、検索からは引き続き参照できます。")) return;
       withBusy(okBtn, "更新中…", function () {
         return api("/setup/proposals/approve", { section: p.section, proposalId: p.id, header: ta.value }).then(function (r) {
           if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "まとめの更新に失敗しました。", true); return; }
           mergeStatus(r.json);
           var arch = r.json.archivedCount || 0;
           var kept = r.json.keptCount || 0;
-          var note = p.section + " のまとめを更新しました（" + arch + " 件の追記を過去ログに移しました";
+          var note = sectionTitle(p.section) + " のまとめを更新しました（" + arch + " 件を過去ログに移しました";
           if (kept > 0) note += "。下書き作成後に届いた新しい " + kept + " 件はそのまま残しています";
           note += "）。";
           showMsg(note);
@@ -1226,12 +1294,12 @@ function renderAdminProposals() {
     });
     var ngBtn = el("button", "btn-danger", "この案を破棄する"); ngBtn.type = "button";
     ngBtn.addEventListener("click", function () {
-      if (!window.confirm(p.section + " のまとめ案を破棄しますか？（現在の記憶は一切変わりません）")) return;
+      if (!window.confirm(sectionTitle(p.section) + " のまとめ案を破棄しますか？（現在の記憶は変わりません）")) return;
       withBusy(ngBtn, "破棄中…", function () {
         return api("/setup/proposals/reject", { section: p.section, proposalId: p.id }).then(function (r) {
           if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "破棄に失敗しました。", true); return; }
           mergeStatus(r.json);
-          showMsg(p.section + " のまとめ案を破棄しました（記憶は変更されていません）。");
+          showMsg(sectionTitle(p.section) + " のまとめ案を破棄しました（記憶は変更されていません）。");
           showAdmin();
         });
       });
@@ -1250,7 +1318,7 @@ function renderAdminHeader() {
   det.appendChild(el("summary", null, "冒頭のまとめを直接編集する"));
   var body = el("div", "fold-in");
   var f1 = el("div", "field");
-  var lab1 = el("label", "fl", "対象の欄"); lab1.htmlFor = "hdr-section"; f1.appendChild(lab1);
+  var lab1 = el("label", "fl", "対象"); lab1.htmlFor = "hdr-section"; f1.appendChild(lab1);
   var sel = document.createElement("select"); sel.id = "hdr-section"; sel.style.maxWidth = "340px";
   var hasSelected = false;
   S.sections.forEach(function (s) {
@@ -1265,7 +1333,7 @@ function renderAdminHeader() {
   f1.appendChild(sel); body.appendChild(f1);
 
   var f2 = el("div", "field");
-  var lab2 = el("label", "fl", "冒頭のまとめ（常時AIに渡される文章）"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
+  var lab2 = el("label", "fl", "冒頭のまとめ（毎回AIに渡される文章）"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
   var ta = document.createElement("textarea"); ta.id = "hdr-body"; ta.rows = 12;
   f2.appendChild(ta); body.appendChild(f2);
 
@@ -1288,13 +1356,13 @@ function renderAdminHeader() {
   save.addEventListener("click", function () {
     var sec = currentSec();
     if (!sec) return;
-    if (sec.entryCount > 0 && !window.confirm(sec.name + " の冒頭のまとめを更新しますか？現在ある " + sec.entryCount + " 件の追記は過去ログに移り、検索からは引き続き参照できます。")) return;
+    if (sec.entryCount > 0 && !window.confirm(sectionTitle(sec.name) + " の冒頭のまとめを更新しますか？現在ある " + sec.entryCount + " 件の記録は過去ログに移り、検索からは引き続き参照できます。")) return;
     withBusy(save, "保存中…", function () {
       return api("/setup/header", { section: sec.name, header: ta.value }).then(function (r) {
         if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "保存できませんでした。", true); return; }
         mergeStatus(r.json);
         var n = r.json.archivedCount || 0;
-        showMsg(n > 0 ? sec.name + " のまとめを保存しました（" + n + " 件の追記を過去ログに移しました）。" : sec.name + " のまとめを保存しました。");
+        showMsg(n > 0 ? sectionTitle(sec.name) + " のまとめを保存しました（" + n + " 件を過去ログに移しました）。" : sectionTitle(sec.name) + " のまとめを保存しました。");
         showAdmin();
       });
     });
@@ -1318,7 +1386,7 @@ function renderAdminBlock() {
   det.appendChild(el("summary", null, "保存を拒否する語句（追加登録 " + customCount + " 件）"));
   var body = el("div", "fold-in");
   body.appendChild(el("p", "kv", "最初から自動で拒否される項目: " + (S.builtinBlockLabels || []).join("、")));
-  body.appendChild(el("p", "muted", "社名や案件名など、記憶に絶対残したくない固有名詞があるときだけ追加してください。"));
+  body.appendChild(el("p", "muted", "社名や案件名など、記憶に残したくない固有名詞があるときだけ追加してください。"));
   function wordRow(item, isRegex) {
     var display = isRegex && typeof item === "object" && item !== null ? item.pattern : String(item);
     var row = el("div", "row-flex"); row.style.marginBottom = "6px";
@@ -1432,7 +1500,7 @@ function renderAdminMisc() {
 if (!INITIAL_AUTHED) {
   renderBoot();
 } else {
-  loadStatus(false).then(function () {
+  loadStatus(true).then(function () {
     renderBoot();
   }).catch(function () {
     $("boot-loading").hidden = true;

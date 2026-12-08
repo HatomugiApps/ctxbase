@@ -151,10 +151,14 @@ export async function buildLiteStatus(
   };
 }
 
-export async function buildStatus(ctx: SetupContext): Promise<Record<string, unknown>> {
+export async function buildStatus(
+  ctx: SetupContext,
+  preloadedSystem?: SystemConfig,
+  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+): Promise<Record<string, unknown>> {
   const [system, status, existing, proposals] = await Promise.all([
-    ctx.provider.getSystem(),
-    ctx.provider.status.loadStatus(),
+    preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
+    preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     ctx.service.existingSections(),
     ctx.proposals.list(),
   ]);
@@ -220,8 +224,21 @@ export async function buildStatus(ctx: SetupContext): Promise<Record<string, unk
 
 export async function handleSetupStatus(request: Request, ctx: SetupContext): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const lite = new URL(request.url).searchParams.get("lite") === "1";
-  return Response.json(lite ? await buildLiteStatus(ctx) : await buildStatus(ctx));
+  const params = new URL(request.url).searchParams;
+  if (params.get("lite") === "1") {
+    return Response.json(await buildLiteStatus(ctx));
+  }
+  if (params.get("boot") === "1") {
+    const [system, status] = await Promise.all([
+      ctx.provider.getSystem(),
+      ctx.provider.status.loadStatus(),
+    ]);
+    if (!system.onboardingCompleted) {
+      return Response.json(await buildLiteStatus(ctx, system, status));
+    }
+    return Response.json(await buildStatus(ctx, system, status));
+  }
+  return Response.json(await buildStatus(ctx));
 }
 
 // --- Session ---------------------------------------------------------------
@@ -323,7 +340,11 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
       const before = system.agents.length;
       system.agents = system.agents.filter((a) => a.id !== body.remove);
       if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
-      return null;
+      if (body.add === undefined) return null;
+    } else if (Array.isArray(body.remove)) {
+      const removeSet = new Set(body.remove.filter((x): x is string => typeof x === "string"));
+      system.agents = system.agents.filter((a) => !removeSet.has(a.id));
+      if (body.add === undefined) return null;
     }
     if (Array.isArray(body.add)) {
       for (const item of body.add) {
@@ -343,7 +364,7 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
     const agent = system.agents.find((a) => a.id === body.agentId);
     if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
     if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
-      return "トークンのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
+      return "接続キーのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
     }
     agent.tokenSha256 = body.tokenSha256;
     return null;
@@ -390,7 +411,7 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
         if (!agent) return `指定されたAI（${String(patch.id)}）は登録されていません。`;
         const read = validSectionList(patch.read);
         const write = validSectionList(patch.write);
-        if (read === null || write === null) return "欄の名前は英小文字・数字・ハイフンで入力してください。";
+        if (read === null || write === null) return "メモ欄の名前は英小文字・数字・ハイフンで入力してください。";
         // Structural rules are normalized here too, so the stored config
         // never claims a permission the ACL would silently ignore:
         // inbox is never readable by agents, and agent-<id> sections belong
@@ -401,7 +422,7 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
     }
     if (body.knownSections !== undefined) {
       const sections = validSectionList(body.knownSections);
-      if (sections === null) return "欄の名前は英小文字・数字・ハイフンで入力してください。";
+      if (sections === null) return "メモ欄の名前は英小文字・数字・ハイフンで入力してください。";
       system.knownSections = sections;
     }
     if (typeof body.onboardingCompleted === "boolean") {
@@ -489,7 +510,7 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json({ error: "欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
+    return Response.json({ error: "メモ欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
   }
   if (byteLength(body.header) > MAX_HEADER_BYTES) {
     return Response.json({ error: `冒頭のまとめが長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。` }, { status: 400 });
@@ -508,7 +529,7 @@ function parseSectionField(body: Record<string, unknown> | null): string | Respo
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json({ error: "欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
+    return Response.json({ error: "メモ欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
   }
   return body.section;
 }
@@ -522,7 +543,7 @@ export async function handleSetupProposalPrompt(
   if (section instanceof Response) return section;
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   return Response.json({
     section,
@@ -549,7 +570,7 @@ export async function handleSetupProposalGenerate(
   }
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   let draft;
   try {
@@ -586,7 +607,7 @@ export async function handleSetupProposalSave(
   if (section instanceof Response) return section;
   const { header, entries } = await ctx.service.sectionFile(section);
   if (entries.length === 0) {
-    return Response.json({ error: "この欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
   }
   const model =
     typeof body?.model === "string" && body.model.trim()
@@ -602,7 +623,7 @@ export async function handleSetupProposalSave(
         : validateProposalDraftObject(body ?? {}, model);
   } catch (err) {
     return Response.json(
-      { error: err instanceof ValidationError ? err.message : "整理案の形式が不正です。" },
+      { error: err instanceof ValidationError ? err.message : "まとめ案の形式が不正です。" },
       { status: 400 },
     );
   }
@@ -635,11 +656,11 @@ export async function handleSetupProposalApprove(
   }
   const proposal = await ctx.proposals.get(section);
   if (!proposal) {
-    return Response.json({ error: "承認対象の整理案が見つかりません。" }, { status: 404 });
+    return Response.json({ error: "確認待ちのまとめ案が見つかりません。" }, { status: 404 });
   }
   if (proposal.id !== proposalId) {
     return Response.json(
-      { error: "整理案が更新されています。画面を更新して最新の案を確認してください。" },
+      { error: "まとめ案が更新されています。画面を更新して最新の案を確認してください。" },
       { status: 409 },
     );
   }
@@ -688,11 +709,11 @@ export async function handleSetupProposalReject(
   if (section instanceof Response) return section;
   const proposal = await ctx.proposals.get(section);
   if (!proposal) {
-    return Response.json({ error: "却下対象の整理案が見つかりません。" }, { status: 404 });
+    return Response.json({ error: "破棄するまとめ案が見つかりません。" }, { status: 404 });
   }
   if (typeof body?.proposalId === "string" && body.proposalId.trim() && proposal.id !== body.proposalId.trim()) {
     return Response.json(
-      { error: "整理案が更新されています。画面を更新して最新の案を確認してください。" },
+      { error: "まとめ案が更新されています。画面を更新して最新の案を確認してください。" },
       { status: 409 },
     );
   }

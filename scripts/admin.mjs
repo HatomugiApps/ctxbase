@@ -18,7 +18,8 @@
 // Security invariant: Bearer tokens are generated locally in this process;
 // only their SHA-256 hash is sent to the server, matching the browser flow.
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
 
@@ -28,6 +29,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 
 コマンド:
   npm run admin -- status
+  npm run admin -- recent [<欄名>]
   npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
   npm run admin -- agent issue-token <id>
   npm run admin -- agent revoke <id>
@@ -47,6 +49,8 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- rules show
   npm run admin -- rules set <テキストファイルパス>
   npm run admin -- rules reset
+  npm run admin -- limits [--threshold-bytes <N>] [--max-entries <N>] [--keep-entries <N>] [--max-entry-chars <N>]
+  npm run admin -- export [<出力先JSONパス>]
 `;
 
 const argv = process.argv.slice(2);
@@ -412,6 +416,51 @@ if (cmd === "status") {
     console.error(`不明な rules サブコマンドです: ${sub ?? ""}`);
     process.exit(1);
   }
+} else if (cmd === "recent") {
+  const section = args.shift() ?? "shared";
+  const st = await callSetup("/setup/status");
+  const sec = (st.sections || []).find((s) => s.name === section);
+  if (!sec) {
+    console.error(`指定された欄（${section}）は見つかりません。`);
+    process.exit(1);
+  }
+  console.log(`=== ${sec.name}（記録 ${sec.entryCount} 件${sec.header ? `、まとめ ${sec.header.length} 文字` : ""}）===`);
+  if (!sec.recent || sec.recent.length === 0) {
+    console.log("（まだ記録はありません）");
+  } else {
+    for (const e of sec.recent) {
+      console.log(`\n[${e.at} | via: ${e.via}]\n${e.body}`);
+    }
+  }
+} else if (cmd === "limits") {
+  const thOpt = takeOption(args, "--threshold-bytes");
+  const mxOpt = takeOption(args, "--max-entries");
+  const kpOpt = takeOption(args, "--keep-entries");
+  const mcOpt = takeOption(args, "--max-entry-chars");
+  const st = await callSetup("/setup/status?lite=1");
+  if (thOpt === undefined && mxOpt === undefined && kpOpt === undefined && mcOpt === undefined) {
+    console.log(
+      `thresholdBytes=${st.archive.thresholdBytes} maxEntries=${st.archive.maxEntries} keepEntries=${st.archive.keepEntries} maxEntryChars=${st.maxEntryChars}`,
+    );
+  } else {
+    const archive = {
+      thresholdBytes: thOpt !== undefined ? Number(thOpt) : st.archive.thresholdBytes,
+      maxEntries: mxOpt !== undefined ? Number(mxOpt) : st.archive.maxEntries,
+      keepEntries: kpOpt !== undefined ? Number(kpOpt) : st.archive.keepEntries,
+    };
+    const maxEntryChars = mcOpt !== undefined ? Number(mcOpt) : st.maxEntryChars;
+    const updated = await callSetup("/setup/config?lite=1", "POST", { archive, maxEntryChars });
+    console.log(
+      `上限を更新しました: thresholdBytes=${updated.archive.thresholdBytes} maxEntries=${updated.archive.maxEntries} keepEntries=${updated.archive.keepEntries} maxEntryChars=${updated.maxEntryChars}`,
+    );
+  }
+} else if (cmd === "export") {
+  const outPath = resolve(process.cwd(), args.shift() ?? "backup/ctxbase-export.json");
+  const payload = await callSetup("/setup/export");
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, JSON.stringify(payload, null, 2), "utf8");
+  const count = Object.keys(payload.files || {}).length;
+  console.log(`エクスポート完了 (${count} ファイル): ${outPath}`);
 } else {
   console.error(`不明なコマンドです: ${cmd}（--help で使い方表示）`);
   process.exit(1);

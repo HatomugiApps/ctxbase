@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -922,7 +925,27 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.equal(ops.length, 2, `expected 2 R2 ops for lite status poll, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")));
 
-  // 4. Full GET /setup/status never reads spaces/shared.md twice.
+  // 4. Combined remove + add in a single lite batch request (Step 1 back-and-uncheck consistency).
+  ops.splice(0);
+  const syncRes = await newWorker().fetch(
+    new Request(`${ORIGIN}/setup/agents?lite=1`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({
+        remove: ["chatgpt", "gemini-cli"],
+        add: [{ id: "cursor", label: "Cursor", authKind: "bearer" }],
+      }),
+    }),
+  );
+  assert.equal(syncRes.status, 200);
+  const syncJson = (await syncRes.json()) as any;
+  assert.deepEqual(
+    syncJson.agents.map((a: any) => a.id),
+    ["claude-web", "claude-code", "cursor"],
+  );
+  assert.equal(ops.length, 3, `expected 3 R2 ops for combined remove+add, got ${ops.length}`);
+
+  // 5. Full GET /setup/status never reads spaces/shared.md twice.
   ops.splice(0);
   const fullRes = await newWorker().fetch(new Request(`${ORIGIN}/setup/status`, { headers: { cookie } }));
   assert.equal(fullRes.status, 200);
@@ -945,6 +968,9 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     "刻印します",
     "推論で見た平文",
     "構造では防げません",
+    "メモ箱（片道）",
+    "片道の欄",
+    "初回構築",
   ];
   for (const phrase of bannedPhrases) {
     assert.ok(!html.includes(phrase), `/setup must not contain banned slop/jargon phrase: ${phrase}`);
@@ -953,6 +979,7 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
   const bannedNames = [
     /\bfuka\b/i,
     /\breina\b/i,
+    /\brena\b/i,
     /\bmuse\b/i,
     /\bkasumi\b/i,
     /\bhinata\b/i,
@@ -970,10 +997,106 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
   assert.ok(html.includes('id="boot-loading"'));
   assert.ok(html.includes('id="save-state"'));
   assert.ok(html.includes("withBusy"));
-  assert.ok(html.includes("共有欄"));
-  assert.ok(html.includes("メモ箱（片道）"));
+  assert.ok(html.includes("共有メモ"));
+  assert.ok(html.includes("一時預かり"));
+  assert.ok(html.includes("すべてのAIで読み書きする"));
+  assert.ok(html.includes("ブラウザのAIには共有メモを書かせない"));
   assert.ok(html.includes("agentLabel(receiver)"));
   assert.ok(html.includes("agentLabel(sender)"));
+});
+
+test("zero-touch maintenance: remember auto-drafts a summary proposal in background without mutating spaces/*", async () => {
+  const storage = new InMemoryStorage();
+  await storage.put("spaces/shared.md", "# shared\n\n初期ヘッダー\n");
+  const cfg = await baseConfig();
+  cfg.archive = { thresholdBytes: 32768, maxEntries: 20, keepEntries: 5 }; // auto-draft threshold = max(10, 20*0.5) = 10
+  let genCalls = 0;
+  const bgTasks: Promise<unknown>[] = [];
+  const worker = createWorker({
+    storage,
+    config: cfg,
+    oauthSecret: OAUTH_SECRET,
+    scheduleBackground: (p) => {
+      bgTasks.push(p);
+    },
+    proposalGenerator: {
+      provider: "auto-mock",
+      async generate({ section, entries }) {
+        genCalls++;
+        return {
+          model: "auto-mock:v1",
+          summary: `${section} の ${entries.length} 件を自動下書き`,
+          proposedHeader: `# ${section}\n\n- 自動下書きされたまとめ（${entries.length} 件反映）`,
+          promoted: [{ text: "自動下書きされたまとめ", reason: "via: alice" }],
+          merged: [],
+          dropped: [],
+        };
+      },
+    },
+  });
+
+  // First 9 writes (below threshold 10): no LLM call, no proposal
+  for (let i = 1; i <= 9; i++) {
+    const rem = await rpc(
+      worker,
+      "/mcp",
+      i,
+      "tools/call",
+      { name: "remember", arguments: { section: "shared", text: `前提メモ${i}` } },
+      "alice-token",
+    );
+    assert.equal(rem.json.result.isError, false);
+  }
+  await Promise.all(bgTasks.splice(0));
+  assert.equal(genCalls, 0);
+
+  // inbox writes never trigger auto-drafting even at >=10 entries
+  for (let i = 1; i <= 10; i++) {
+    await rpc(
+      worker,
+      "/mcp",
+      100 + i,
+      "tools/call",
+      { name: "remember", arguments: { section: "inbox", text: `一時メモ${i}` } },
+      "alice-token",
+    );
+  }
+  await Promise.all(bgTasks.splice(0));
+  assert.equal(genCalls, 0);
+
+  // 10th write to shared crosses threshold -> background draft is saved, spaces/shared.md stays untouched!
+  await rpc(
+    worker,
+    "/mcp",
+    10,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "前提メモ10" } },
+    "alice-token",
+  );
+  await Promise.all(bgTasks.splice(0));
+  assert.equal(genCalls, 1);
+
+  const currentMd = parseFile((await storage.get("spaces/shared.md")) as string);
+  assert.equal(currentMd.header, "# shared\n\n初期ヘッダー");
+  assert.equal(currentMd.entries.length, 10);
+
+  const stRes = await worker.fetch(new Request(`${ORIGIN}/setup/status`, { headers: ownerHeaders() }));
+  const stJson = (await stRes.json()) as any;
+  assert.equal(stJson.proposals.length, 1);
+  assert.equal(stJson.proposals[0].section, "shared");
+  assert.equal(stJson.proposals[0].sourceEntryCount, 10);
+
+  // 11th write while pending proposal exists does NOT call LLM again
+  await rpc(
+    worker,
+    "/mcp",
+    11,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "前提メモ11" } },
+    "alice-token",
+  );
+  await Promise.all(bgTasks.splice(0));
+  assert.equal(genCalls, 1);
 });
 
 test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and proposals without browser", async () => {
@@ -1050,12 +1173,28 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     const bt = await runCli("block", "test", "これは極秘コード999を含む");
     assert.ok(bt.includes("保存を拒否します"));
 
+    const recentOut = await runCli("recent", "shared");
+    assert.ok(recentOut.includes("CLI経由で追加したAIからの記録"));
+
     // Proposal generate + approve via CLI
     const genOut = await runCli("proposal", "generate", "shared");
     assert.ok(genOut.includes("まとめ案を下書きしました"));
     const appOut = await runCli("proposal", "approve", "shared");
     assert.ok(appOut.includes("まとめを更新しました"));
     assert.ok(((await storage.get("spaces/shared.md")) ?? "").includes("CLI承認済みのまとめ"));
+
+    // Limits + JSON export via CLI
+    const limOut = await runCli("limits", "--max-entries", "120");
+    assert.ok(limOut.includes("maxEntries=120"));
+    const tmpExportDir = mkdtempSync(join(tmpdir(), "ctxbase-cli-export-"));
+    try {
+      const exportPath = join(tmpExportDir, "out.json");
+      const expOut = await runCli("export", exportPath);
+      assert.ok(expOut.includes("エクスポート完了"));
+      assert.ok(readFileSync(exportPath, "utf8").includes("CLI承認済みのまとめ"));
+    } finally {
+      rmSync(tmpExportDir, { recursive: true, force: true });
+    }
 
     // ACL update + revoke via CLI
     await runCli("acl", "cursor", "--read", "shared", "--write", "inbox");

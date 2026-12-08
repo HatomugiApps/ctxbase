@@ -26,12 +26,16 @@ import {
   ProposalStore,
   StorageAppendExecutor,
   VERSION,
+  sha256Hex,
+  validateProposedHeader,
+  validateSectionName,
   type AppendExecutor,
   type ArchiveOptions,
   type CtxbaseConfig,
   type Entry,
   type HeaderUpdateOptions,
   type HeaderUpdateSummary,
+  type PromotionProposal,
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
@@ -156,6 +160,8 @@ export function createWorker(deps: {
   oauthSecret: string;
   appends?: AppendExecutor;
   proposalGenerator?: ProposalGenerator | null;
+  /** Optional background runner (Cloudflare ExecutionContext.waitUntil in production). */
+  scheduleBackground?: (task: Promise<unknown>) => void;
 }): WorkerHandle {
   const provider: ConfigProvider =
     deps.configProvider ?? new StaticConfigProvider(deps.config as CtxbaseConfig, deps.storage);
@@ -247,9 +253,24 @@ export function createWorker(deps: {
     // Connection detection for the setup GUI: a successful initialize or
     // tools/list marks the agent as seen — no test write is ever required.
     let method: string | null = null;
+    let toolName: string | null = null;
+    let toolSection: string | null = null;
     try {
-      const probe = (await request.clone().json()) as { method?: unknown };
+      const probe = (await request.clone().json()) as {
+        method?: unknown;
+        params?: { name?: unknown; arguments?: { section?: unknown } };
+      };
       if (typeof probe.method === "string") method = probe.method;
+      if (method === "tools/call" && probe.params && typeof probe.params === "object") {
+        if (typeof probe.params.name === "string") toolName = probe.params.name;
+        if (
+          probe.params.arguments &&
+          typeof probe.params.arguments === "object" &&
+          typeof probe.params.arguments.section === "string"
+        ) {
+          toolSection = probe.params.arguments.section;
+        }
+      }
     } catch {
       // unparseable bodies are handleMcp's problem, not the heartbeat's
     }
@@ -260,6 +281,49 @@ export function createWorker(deps: {
       (method === "initialize" || method === "tools/list")
     ) {
       await provider.status.recordSeen(identity.id);
+    }
+    // Zero-touch background maintenance: when entries accumulate past half of
+    // archive.maxEntries and an LLM generator is configured, pre-draft a
+    // summary proposal in `_system/proposals/<section>.json` off the response
+    // path. Never mutates `spaces/*` — owner approval remains mandatory.
+    if (
+      res.status === 200 &&
+      method === "tools/call" &&
+      toolName === "remember" &&
+      toolSection &&
+      toolSection !== "inbox" &&
+      deps.proposalGenerator &&
+      deps.scheduleBackground
+    ) {
+      const section = toolSection;
+      const generator = deps.proposalGenerator;
+      deps.scheduleBackground(
+        (async () => {
+          try {
+            validateSectionName(section);
+            const threshold = Math.max(10, Math.floor(ctx.config.archive.maxEntries * 0.5));
+            const { header, entries } = await ctx.service.sectionFile(section);
+            if (entries.length < threshold) return;
+            if (await proposals.get(section)) return;
+            const draft = await generator.generate({ section, header, entries });
+            validateProposedHeader(draft.proposedHeader);
+            if (await proposals.get(section)) return;
+            const proposal: PromotionProposal = {
+              id: crypto.randomUUID(),
+              section,
+              createdAt: new Date().toISOString(),
+              ...draft,
+              baseHeader: header,
+              baseHeaderSha256: await sha256Hex(header),
+              sourceEntryCount: entries.length,
+              sourceEntries: entries.map((e) => ({ at: e.at, via: e.via })),
+            };
+            await proposals.save(proposal);
+          } catch {
+            // best-effort background draft; never impacts MCP callers
+          }
+        })(),
+      );
     }
     return res;
   }
@@ -414,7 +478,7 @@ export function createWorker(deps: {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, execCtx?: ExecutionContext): Promise<Response> {
     const storage = new R2Storage(env.CTXBASE_R2);
     const provider = new StorageConfigProvider(storage, {
       legacyConfigJson: env.CTXBASE_CONFIG ?? null,
@@ -429,6 +493,7 @@ export default {
       oauthSecret: env.CTXBASE_OAUTH_SECRET,
       appends,
       proposalGenerator: resolveProposalGenerator(env),
+      scheduleBackground: execCtx ? (task) => execCtx.waitUntil(task) : undefined,
     });
     return worker.fetch(request);
   },
