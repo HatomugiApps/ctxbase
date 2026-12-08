@@ -158,12 +158,14 @@ export async function buildStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+  preloadedExisting?: string[],
+  preloadedProposals?: PromotionProposal[],
 ): Promise<Record<string, unknown>> {
   const [system, status, existing, proposals] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
-    ctx.service.existingSections(),
-    ctx.proposals.list(),
+    preloadedExisting ? Promise.resolve(preloadedExisting) : ctx.service.existingSections(),
+    preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.list(),
   ]);
 
   const existingSet = new Set(existing);
@@ -250,7 +252,11 @@ export async function buildPreviewResponse(storage: StoragePort, preview: string
   });
 }
 
-export async function handleSetupStatus(request: Request, ctx: SetupContext): Promise<Response> {
+export async function handleSetupStatus(
+  request: Request,
+  ctx: SetupContext,
+  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const params = new URL(request.url).searchParams;
   const preview = params.get("preview");
@@ -277,19 +283,19 @@ export async function handleSetupStatus(request: Request, ctx: SetupContext): Pr
     });
   }
   if (params.get("lite") === "1") {
-    return Response.json(await buildLiteStatus(ctx));
+    return Response.json(await buildLiteStatus(ctx, undefined, preloadedStatus));
   }
   if (params.get("boot") === "1") {
     const [system, status] = await Promise.all([
       ctx.provider.getSystem(),
-      ctx.provider.status.loadStatus(),
+      preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     ]);
     if (!system.onboardingCompleted) {
       return Response.json(await buildLiteStatus(ctx, system, status));
     }
     return Response.json(await buildStatus(ctx, system, status));
   }
-  return Response.json(await buildStatus(ctx));
+  return Response.json(await buildStatus(ctx, undefined, preloadedStatus));
 }
 
 // --- Session ---------------------------------------------------------------
@@ -368,7 +374,7 @@ async function mutate(
     return Response.json(await buildLiteStatus(ctx, normalized, status));
   }
   await ctx.provider.saveSystem(normalized);
-  return Response.json(await buildStatus(ctx));
+  return Response.json(await buildStatus(ctx, normalized));
 }
 
 function addOneAgent(system: SystemConfig, raw: unknown): string | null {

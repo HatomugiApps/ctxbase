@@ -52,7 +52,7 @@ export interface ConfigProvider {
   /** The combined config view handlers consume. `force` bypasses the cache. */
   get(force?: boolean): Promise<CtxbaseConfig>;
   /** The runtime SystemConfig (GUI edits apply on top of this). */
-  getSystem(): Promise<SystemConfig>;
+  getSystem(force?: boolean): Promise<SystemConfig>;
   /** Persist a new SystemConfig (takes effect without a redeploy). */
   saveSystem(system: SystemConfig): Promise<void>;
   /** Heartbeat store used for lastSeenAt connection detection. */
@@ -88,24 +88,36 @@ export class StaticConfigProvider implements ConfigProvider {
 
 const CACHE_TTL_MS = 3000;
 
+export interface ConfigCacheEntry {
+  at: number;
+  ownerHash: string;
+  system: SystemConfig;
+  combined: CtxbaseConfig;
+  version: string | null | undefined;
+}
+
+export interface ConfigCacheBox {
+  entry: ConfigCacheEntry | null;
+}
+
 /** R2-backed provider with legacy-secret fallback and a short-lived cache. */
 export class StorageConfigProvider implements ConfigProvider {
-  private cache: {
-    at: number;
-    system: SystemConfig;
-    combined: CtxbaseConfig;
-    version: string | null | undefined;
-  } | null = null;
+  private readonly cacheBox: ConfigCacheBox;
   private legacyParsed: CtxbaseConfig | null | undefined = undefined;
   readonly status: SystemStore;
   private readonly store: SystemStore;
 
   constructor(
     storage: StoragePort,
-    private readonly opts: { legacyConfigJson?: string | null; ownerTokenHash?: string | null } = {},
+    private readonly opts: {
+      legacyConfigJson?: string | null;
+      ownerTokenHash?: string | null;
+      sharedCache?: ConfigCacheBox;
+    } = {},
   ) {
     this.store = new SystemStore(storage);
     this.status = this.store;
+    this.cacheBox = opts.sharedCache ?? { entry: null };
   }
 
   private legacy(): CtxbaseConfig | null {
@@ -146,27 +158,37 @@ export class StorageConfigProvider implements ConfigProvider {
   }
 
   async get(force = false): Promise<CtxbaseConfig> {
-    if (!force && this.cache && Date.now() - this.cache.at < CACHE_TTL_MS) {
-      return this.cache.combined;
+    const expectedOwner = this.ownerHash();
+    const cached = this.cacheBox.entry;
+    if (
+      !force &&
+      cached &&
+      cached.ownerHash === expectedOwner &&
+      Date.now() - cached.at < CACHE_TTL_MS
+    ) {
+      return cached.combined;
     }
     const loaded = await this.load();
-    this.cache = { ...loaded, at: Date.now() };
+    this.cacheBox.entry = { ...loaded, ownerHash: expectedOwner, at: Date.now() };
     return loaded.combined;
   }
 
-  async getSystem(): Promise<SystemConfig> {
-    await this.get();
-    return (this.cache as { system: SystemConfig }).system;
+  async getSystem(force = false): Promise<SystemConfig> {
+    await this.get(force);
+    return (this.cacheBox.entry as ConfigCacheEntry).system;
   }
 
   async saveSystem(system: SystemConfig): Promise<void> {
     const normalized = normalizeSystemConfig(system);
-    const knownVersion = this.cache ? this.cache.version : undefined;
+    const expectedOwner = this.ownerHash();
+    const cached = this.cacheBox.entry;
+    const knownVersion = cached && cached.ownerHash === expectedOwner ? cached.version : undefined;
     const saved = await this.store.saveSystemConfig(normalized, knownVersion);
     if (!saved.ok) throw new Error("設定の保存が競合しました。もう一度お試しください。");
-    this.cache = {
+    this.cacheBox.entry = {
+      ownerHash: expectedOwner,
       system: normalized,
-      combined: combineConfig(this.ownerHash(), normalized),
+      combined: combineConfig(expectedOwner, normalized),
       version: saved.version,
       at: Date.now(),
     };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,6 +24,7 @@ import { SectionAppender } from "../src/worker/append-do.js";
 import {
   StaticConfigProvider,
   StorageConfigProvider,
+  type ConfigCacheBox,
   type ConfigProvider,
 } from "../src/worker/config.js";
 import { createWorker, type WorkerHandle } from "../src/worker/index.js";
@@ -878,7 +879,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
       oauthSecret: OAUTH_SECRET,
     });
 
-  // 1. Unauthenticated and session-cookie GET /setup must perform 0 R2 calls.
+  // 1. Unauthenticated GET /setup and GET /setup/status, and session-cookie GET /setup must perform 0 R2 calls.
   ops.splice(0);
   const unauthPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`));
   assert.equal(unauthPage.status, 401);
@@ -886,6 +887,10 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const unauthHtml = await unauthPage.text();
   assert.ok(unauthHtml.includes("var INITIAL_AUTHED = false;"));
   assert.ok(unauthHtml.includes('<section id="unlock" class="card">'));
+
+  const unauthStatus = await newWorker().fetch(new Request(`${ORIGIN}/setup/status`));
+  assert.equal(unauthStatus.status, 401);
+  assert.deepEqual(ops, []);
 
   const cookie = await loginCookie(newWorker());
   ops.splice(0);
@@ -981,6 +986,23 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.equal(fullRes.status, 200);
   const sharedGets = ops.filter((o: string) => o === "GET spaces/shared.md");
   assert.equal(sharedGets.length, 1, `spaces/shared.md should be read once, got ${sharedGets.length}`);
+
+  // 8. Isolate-level sharedCache avoids redundant R2 config reads on consecutive read requests while mutations force fresh CAS reads.
+  const sharedCache: ConfigCacheBox = { entry: null };
+  const newCachedWorker = () =>
+    createWorker({
+      storage: counted,
+      configProvider: new StorageConfigProvider(counted, { ownerTokenHash: ownerHash, sharedCache }),
+      oauthSecret: OAUTH_SECRET,
+    });
+  ops.splice(0);
+  const r1 = await newCachedWorker().fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/mcp/claude-web`));
+  assert.equal(r1.status, 200);
+  assert.deepEqual(ops, ["GET_V _system/config.json"]);
+  ops.splice(0);
+  const r2 = await newCachedWorker().fetch(new Request(`${ORIGIN}/.well-known/oauth-protected-resource/mcp/claude-web`));
+  assert.equal(r2.status, 200);
+  assert.deepEqual(ops, []);
 });
 
 test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded character names in /setup", async () => {
@@ -1008,6 +1030,11 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     "前提を1つ覚えさせる",
     "詳細設定",
     "Claude や ChatGPT は",
+    "削除・アーカイブ候補",
+    "統合・更新候補",
+    "却下して破棄",
+    "承認して反映・アーカイブ",
+    "整理案",
   ];
   for (const phrase of bannedPhrases) {
     assert.ok(!html.includes(phrase), `/setup must not contain banned slop/jargon phrase: ${phrase}`);
@@ -1030,12 +1057,20 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     assert.ok(!re.test(html), `/setup must not hardcode personal/character proper noun matching ${re}`);
   }
 
-  // Required DADS tokens, layout & loading elements
+  // Required DADS tokens, concentric radii, layout & loading elements
+  assert.ok(html.includes("--ink:#333333"));
+  assert.ok(html.includes("--gray:#666666"));
   assert.ok(html.includes("--border:#949494"));
+  assert.ok(html.includes("border-radius:16px"));
+  assert.ok(html.includes("border-radius:12px"));
+  assert.ok(html.includes("border-radius:8px"));
   assert.ok(html.includes("min-height:44px"));
   assert.ok(html.includes("outline:4px solid #000"));
   assert.ok(html.includes('id="boot-loading"'));
   assert.ok(html.includes('id="save-state"'));
+  assert.ok(html.includes('id="custom-label"'));
+  assert.ok(html.includes("data-orig-label"));
+  assert.ok(html.includes("設定と管理へ戻る"));
   assert.ok(html.includes("withBusy"));
   assert.ok(html.includes("共有メモ"));
   assert.ok(html.includes("一時預かり"));
@@ -1220,9 +1255,16 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     const inboxOut = await runCli("inbox");
     assert.ok(inboxOut.includes("一時預かり宛てのメモ全文テスト"));
 
-    // Section add via CLI
+    // Section add + remove via CLI, and preset ACL switch
     const secOut = await runCli("section", "add", "work");
     assert.ok(secOut.includes("work を追加しました"));
+    const secRmOut = await runCli("section", "remove", "work");
+    assert.ok(secRmOut.includes("work を設定一覧から外しました"));
+    await runCli("agent", "add", "claude-web", "--oauth", "--label", "Claude");
+    const carefulOut = await runCli("acl", "--preset", "careful");
+    assert.ok(carefulOut.includes("ブラウザ承認のAIは共有メモを読むだけ"));
+    const stdOut = await runCli("acl", "--preset", "standard");
+    assert.ok(stdOut.includes("すべてのAIで共有メモを読み書き可能"));
 
     // Blocklist add + test
     await runCli("block", "add", "極秘コード999");
@@ -1232,7 +1274,28 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     const recentOut = await runCli("recent", "shared");
     assert.ok(recentOut.includes("CLI経由で追加したAIからの記録"));
 
-    // Proposal generate + approve via CLI
+    // Proposal prompt + save (external/local AI flow without Worker LLM key) + generate + approve via CLI
+    const promptOut = await runCli("proposal", "prompt", "shared");
+    assert.ok(promptOut.includes("CLI経由で追加したAIからの記録"));
+    const tmpDraftDir = mkdtempSync(join(tmpdir(), "ctxbase-cli-draft-"));
+    try {
+      const draftPath = join(tmpDraftDir, "draft.json");
+      writeFileSync(
+        draftPath,
+        JSON.stringify({
+          summary: "手元AIからの下書きテスト",
+          proposedHeader: "# shared\n\n- 手元AI下書き",
+          promoted: [{ text: "手元AI下書き", reason: "via: cursor" }],
+          merged: [],
+          dropped: [],
+        }),
+        "utf8",
+      );
+      const savedOut = await runCli("proposal", "save", "shared", draftPath);
+      assert.ok(savedOut.includes("まとめ案を下書きしました"));
+    } finally {
+      rmSync(tmpDraftDir, { recursive: true, force: true });
+    }
     const genOut = await runCli("proposal", "generate", "shared");
     assert.ok(genOut.includes("まとめ案を下書きしました"));
     const appOut = await runCli("proposal", "approve", "shared");

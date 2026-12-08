@@ -30,6 +30,8 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- agent revoke <id>
   npm run admin -- agent remove <id>
   npm run admin -- section add <欄名> [--no-grant]
+  npm run admin -- section remove <欄名>
+  npm run admin -- acl --preset <standard|careful>
   npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]
   npm run admin -- block list
   npm run admin -- block add <語句> [--regex]
@@ -37,6 +39,8 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- block test <判定したい文字列>
   npm run admin -- proposal list
   npm run admin -- proposal show <欄名>
+  npm run admin -- proposal prompt <欄名>
+  npm run admin -- proposal save <欄名> <JSONファイルパス>
   npm run admin -- proposal generate <欄名>
   npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>]
   npm run admin -- proposal reject <欄名>
@@ -271,38 +275,81 @@ if (cmd === "status") {
     }
     await callSetup("/setup/config?lite=1", "POST", patch);
     console.log(`共有メモ欄 ${name} を追加しました${noGrant ? "" : "（登録済みAIに読み書きを許可）"}。`);
+  } else if (sub === "remove") {
+    const name = args.shift();
+    if (!name || name === "shared" || name === "inbox" || name.startsWith("agent-")) {
+      console.error("使い方: npm run admin -- section remove <欄名>（shared / inbox / agent-* は削除できません）");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const known = (st.knownSections || []).filter((s) => s !== name);
+    const patchAgents = (st.agents || []).map((a) => ({
+      id: a.id,
+      read: (a.read || []).filter((s) => s !== name),
+      write: (a.write || []).filter((s) => s !== name),
+    }));
+    await callSetup("/setup/config?lite=1", "POST", {
+      knownSections: known,
+      agents: patchAgents,
+    });
+    console.log(`共有メモ欄 ${name} を設定一覧から外しました（保存済みの記録ファイルは消えません）。`);
   } else {
     console.error(`不明な section サブコマンドです: ${sub ?? ""}`);
     process.exit(1);
   }
 } else if (cmd === "acl") {
-  const readOpt = takeOption(args, "--read");
-  const writeOpt = takeOption(args, "--write");
-  const id = args.shift();
-  if (!id || (readOpt === undefined && writeOpt === undefined)) {
-    console.error("使い方: npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]");
-    process.exit(1);
+  const presetOpt = takeOption(args, "--preset");
+  if (presetOpt !== undefined) {
+    if (presetOpt !== "standard" && presetOpt !== "careful") {
+      console.error("使い方: npm run admin -- acl --preset <standard|careful>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const patchAgents = (st.agents || []).map((a) => {
+      const othersRead = (a.read || []).filter((s) => s !== "shared" && s !== "inbox");
+      const othersWrite = (a.write || []).filter((s) => s !== "shared" && s !== "inbox");
+      const sharedWrite = presetOpt === "careful" && a.authKind === "oauth" ? [] : ["shared"];
+      return {
+        id: a.id,
+        read: [...new Set(["shared", ...othersRead])],
+        write: [...new Set([...sharedWrite, "inbox", ...othersWrite])],
+      };
+    });
+    await callSetup("/setup/config?lite=1", "POST", { agents: patchAgents });
+    console.log(
+      presetOpt === "careful"
+        ? "共有範囲を更新しました: ブラウザ承認のAIは共有メモを読むだけ＋一時預かり送信のみ、接続キーのAIは読み書き"
+        : "共有範囲を更新しました: すべてのAIで共有メモを読み書き可能",
+    );
+  } else {
+    const readOpt = takeOption(args, "--read");
+    const writeOpt = takeOption(args, "--write");
+    const id = args.shift();
+    if (!id || (readOpt === undefined && writeOpt === undefined)) {
+      console.error("使い方: npm run admin -- acl <id> [--read shared,work] [--write shared,inbox] または acl --preset <standard|careful>");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const target = (st.agents || []).find((a) => a.id === id);
+    if (!target) {
+      console.error(`指定されたAI（${id}）は登録されていません。`);
+      process.exit(1);
+    }
+    const nextRead = readOpt !== undefined ? parseCsv(readOpt) : target.read;
+    const nextWrite = writeOpt !== undefined ? parseCsv(writeOpt) : target.write;
+    const known = new Set(["shared", "inbox", ...(st.knownSections || [])]);
+    for (const s of [...nextRead, ...nextWrite]) {
+      if (!s.startsWith("agent-")) known.add(s);
+    }
+    const patchAgents = st.agents.map((a) =>
+      a.id === id ? { id: a.id, read: nextRead, write: nextWrite } : { id: a.id, read: a.read, write: a.write },
+    );
+    await callSetup("/setup/config?lite=1", "POST", {
+      agents: patchAgents,
+      knownSections: [...known],
+    });
+    console.log(`${id} の共有範囲を更新しました: read=[${nextRead.join(",")}] write=[${nextWrite.join(",")}]`);
   }
-  const st = await callSetup("/setup/status?lite=1");
-  const target = (st.agents || []).find((a) => a.id === id);
-  if (!target) {
-    console.error(`指定されたAI（${id}）は登録されていません。`);
-    process.exit(1);
-  }
-  const nextRead = readOpt !== undefined ? parseCsv(readOpt) : target.read;
-  const nextWrite = writeOpt !== undefined ? parseCsv(writeOpt) : target.write;
-  const known = new Set(["shared", "inbox", ...(st.knownSections || [])]);
-  for (const s of [...nextRead, ...nextWrite]) {
-    if (!s.startsWith("agent-")) known.add(s);
-  }
-  const patchAgents = st.agents.map((a) =>
-    a.id === id ? { id: a.id, read: nextRead, write: nextWrite } : { id: a.id, read: a.read, write: a.write },
-  );
-  await callSetup("/setup/config?lite=1", "POST", {
-    agents: patchAgents,
-    knownSections: [...known],
-  });
-  console.log(`${id} の共有範囲を更新しました: read=[${nextRead.join(",")}] write=[${nextWrite.join(",")}]`);
 } else if (cmd === "block") {
   const sub = args.shift();
   if (sub === "list") {
@@ -379,6 +426,25 @@ if (cmd === "status") {
     console.log(`概要: ${p.summary}\n`);
     console.log("--- 更新後のまとめ ---");
     console.log(p.proposedHeader);
+  } else if (sub === "prompt") {
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal prompt <欄名>");
+      process.exit(1);
+    }
+    const res = await callSetup("/setup/proposals/prompt", "POST", { section });
+    console.log(res.prompt);
+  } else if (sub === "save") {
+    const section = args.shift();
+    const jsonPath = args.shift();
+    if (!section || !jsonPath) {
+      console.error("使い方: npm run admin -- proposal save <欄名> <JSONファイルパス>");
+      process.exit(1);
+    }
+    const rawJson = readFileSync(jsonPath, "utf8");
+    const res = await callSetup("/setup/proposals", "POST", { section, rawJson });
+    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, 対象 ${res.proposal.sourceEntryCount} 件)`);
+    console.log(`概要: ${res.proposal.summary}`);
   } else if (sub === "generate") {
     const section = args.shift();
     if (!section) {

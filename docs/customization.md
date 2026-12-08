@@ -13,9 +13,9 @@
 | AI の削除 | `npm run admin -- agent remove <id>` | 「つないでいるAI」→ 一覧から削除（記録は残ります） | 即時 |
 | AI の接続無効化（失効） | `npm run admin -- agent revoke <id>` | 「つないでいるAI」→ 接続を無効にする | 即時 |
 | 接続キー（Bearer）の再発行 | `npm run admin -- agent issue-token <id>` | 「つないでいるAI」→ 接続キーを再発行 | 即時 |
-| 共有メモ欄の追加 | `npm run admin -- section add <欄名>` | 「共有の範囲」→ 共有メモを増やす | 即時 |
-| AI ごとの共有範囲の変更 | `npm run admin -- acl <id> --read ... --write ...` | 「共有の範囲」表 | 即時 |
-| まとめ案の確認・作成・反映・破棄 | `npm run admin -- proposal list\|show\|generate\|approve\|reject` | 「確認待ちのまとめ案」／「記録のまとめ案を作る」 | 即時 |
+| 共有メモ欄の追加・解除 | `npm run admin -- section add\|remove <欄名>` | 「共有の範囲」→ 共有メモを増やす | 即時 |
+| AI ごとの共有範囲の変更 | `npm run admin -- acl <id> --read ... --write ...`（一括: `acl --preset standard\|careful`） | 「共有の範囲」表 | 即時 |
+| まとめ案の確認・作成・反映・破棄 | `npm run admin -- proposal list\|show\|prompt\|save\|generate\|approve\|reject` | 「確認待ちのまとめ案」／「記録のまとめ案を作る」 | 即時 |
 | 冒頭のまとめの直接更新 | `npm run admin -- header show\|set <欄名> <file>` | 「冒頭のまとめを直接編集する」 | 即時 |
 | 保存を拒否する語句の追加・判定 | `npm run admin -- block list\|add\|remove\|test` | 「保存を拒否する語句」 | 即時 |
 | AI に配る共通ルールの変更 | `npm run admin -- rules show\|set <file>\|reset` | 「AIに配る共通ルール」 | 即時 |

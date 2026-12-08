@@ -43,6 +43,7 @@ import {
   StaticConfigProvider,
   StorageConfigProvider,
   resolveIdentity,
+  type ConfigCacheBox,
   type ConfigProvider,
   type WorkerDeps,
 } from "./config.js";
@@ -64,6 +65,7 @@ import {
 import { hasOwnerSession } from "./session.js";
 import {
   buildPreviewResponse,
+  buildStatus,
   handleSetupAgents,
   handleSetupBlocktest,
   handleSetupConfig,
@@ -344,19 +346,56 @@ export function createWorker(deps: {
       if (
         url.pathname === "/setup/status" &&
         request.method === "GET" &&
-        url.searchParams.has("preview") &&
         !request.headers.get("authorization")
       ) {
         if (!(await hasOwnerSession(request, deps.oauthSecret))) {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
-        return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "");
+        if (url.searchParams.has("preview")) {
+          return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "");
+        }
+        // Load config and heartbeat status (plus listings on full status) concurrently in Wave 1.
+        const isLiteOrBoot =
+          url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
+        if (isLiteOrBoot) {
+          const [ctxFast, preloadedStatus] = await Promise.all([
+            buildContext(),
+            provider.status.loadStatus(),
+          ]);
+          return await handleSetupStatus(request, ctxFast.setup, preloadedStatus);
+        }
+        const [ctxFast, preloadedStatus, rawSpaceKeys, preloadedProposals] = await Promise.all([
+          buildContext(),
+          provider.status.loadStatus(),
+          deps.storage.list("spaces/"),
+          proposals.list(),
+        ]);
+        const existing: string[] = [];
+        for (const k of rawSpaceKeys) {
+          const m = /^spaces\/([a-z0-9][a-z0-9-]*)\.md$/.exec(k);
+          if (m) existing.push(m[1] as string);
+        }
+        existing.sort();
+        return Response.json(
+          await buildStatus(
+            ctxFast.setup,
+            await provider.getSystem(),
+            preloadedStatus,
+            existing,
+            preloadedProposals,
+          ),
+        );
       }
       if (url.pathname === "/setup/logout" && request.method === "POST") {
         return await handleSetupLogout(request, {} as SetupContext);
       }
 
-      const ctx = await buildContext();
+      const isSetupMutation =
+        url.pathname.startsWith("/setup/") &&
+        request.method === "POST" &&
+        url.pathname !== "/setup/login" &&
+        url.pathname !== "/setup/blocktest";
+      const ctx = await buildContext(isSetupMutation);
       const agentExists = (c: RequestContext, id: string) => c.config.agents.some((a) => a.id === id);
 
       const mcpAgent = MCP_AGENT_PATH_RE.exec(url.pathname);
@@ -489,12 +528,15 @@ export function createWorker(deps: {
   return { fetch };
 }
 
+const isolateConfigCache: ConfigCacheBox = { entry: null };
+
 export default {
   async fetch(request: Request, env: Env, execCtx?: ExecutionContext): Promise<Response> {
     const storage = new R2Storage(env.CTXBASE_R2);
     const provider = new StorageConfigProvider(storage, {
       legacyConfigJson: env.CTXBASE_CONFIG ?? null,
       ownerTokenHash: env.CTXBASE_OWNER_TOKEN_HASH ?? null,
+      sharedCache: isolateConfigCache,
     });
     const appends = env.SECTION_APPENDER
       ? new DoAppendExecutor(env.SECTION_APPENDER, async () => (await provider.get()).archive)

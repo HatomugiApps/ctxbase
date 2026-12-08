@@ -312,9 +312,11 @@ export class MemoryService {
   /** Owner-only full export: every stored file (current + archives), raw. */
   async exportAll(): Promise<Record<string, string>> {
     const keys = await this.storage.list("spaces/");
+    const entries = await Promise.all(
+      keys.map(async (k) => [k, await this.storage.get(k)] as const),
+    );
     const out: Record<string, string> = {};
-    for (const k of keys) {
-      const v = await this.storage.get(k);
+    for (const [k, v] of entries) {
       if (v !== null) out[k] = v;
     }
     return out;
