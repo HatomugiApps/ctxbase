@@ -5,35 +5,31 @@
 //   CTXBASE_OWNER_TOKEN=ctxo_... \
 //   npm run admin -- <command> [args]
 //
-// Commands:
-//   status
-//   agent add <id> [--bearer|--oauth] [--label <name>]
-//   agent issue-token <id>
-//   agent revoke <id>
-//   agent remove <id>
-//   acl <id> [--read sec1,sec2] [--write sec1,sec2]
-//   block list | add <word> [--regex] | remove <word> | test <text>
-//   proposal list | show <section> | generate <section> | approve <section> | reject <section>
+// Or store CTXBASE_URL / CTXBASE_OWNER_TOKEN once in ~/.config/ctxbase/owner.env
+// (or ./.env) and run `npm run admin -- status` directly.
 //
 // Security invariant: Bearer tokens are generated locally in this process;
 // only their SHA-256 hash is sent to the server, matching the browser flow.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
 
-環境変数:
+環境変数（または ~/.config/ctxbase/owner.env / ./.env）:
   CTXBASE_URL          例: https://ctxbase.example.workers.dev
   CTXBASE_OWNER_TOKEN  オーナートークン（ctxo_...）
 
 コマンド:
   npm run admin -- status
+  npm run admin -- inbox
   npm run admin -- recent [<欄名>]
   npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
   npm run admin -- agent issue-token <id>
   npm run admin -- agent revoke <id>
   npm run admin -- agent remove <id>
+  npm run admin -- section add <欄名> [--no-grant]
   npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]
   npm run admin -- block list
   npm run admin -- block add <語句> [--regex]
@@ -42,7 +38,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- proposal list
   npm run admin -- proposal show <欄名>
   npm run admin -- proposal generate <欄名>
-  npm run admin -- proposal approve <欄名>
+  npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>]
   npm run admin -- proposal reject <欄名>
   npm run admin -- header show <欄名>
   npm run admin -- header set <欄名> <Markdownファイルパス>
@@ -57,6 +53,36 @@ const argv = process.argv.slice(2);
 if (argv.length === 0 || argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
   console.log(HELP.trimEnd());
   process.exit(0);
+}
+
+function loadDotEnvFiles() {
+  const out = {};
+  const candidates = [
+    join(process.cwd(), ".env"),
+    join(homedir(), ".config", "ctxbase", "env"),
+    join(homedir(), ".config", "ctxbase", "owner.env"),
+  ];
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const lines = readFileSync(file, "utf8").split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim();
+        let val = line.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (val) out[key] = val;
+      }
+    } catch {
+      // ignore unreadable env file
+    }
+  }
+  return out;
 }
 
 function takeOption(args, flag) {
@@ -74,13 +100,14 @@ function takeBool(args, flag) {
   return true;
 }
 
+const fileEnv = loadDotEnvFiles();
 const args = [...argv];
-const baseRaw = takeOption(args, "--url") ?? process.env.CTXBASE_URL ?? "";
-const ownerToken = takeOption(args, "--token") ?? process.env.CTXBASE_OWNER_TOKEN ?? "";
+const baseRaw = takeOption(args, "--url") ?? process.env.CTXBASE_URL ?? fileEnv.CTXBASE_URL ?? "";
+const ownerToken = takeOption(args, "--token") ?? process.env.CTXBASE_OWNER_TOKEN ?? fileEnv.CTXBASE_OWNER_TOKEN ?? "";
 const base = baseRaw.replace(/\/$/, "");
 
 if (!base || !ownerToken) {
-  console.error("エラー: 環境変数 CTXBASE_URL と CTXBASE_OWNER_TOKEN を設定してください（--help で使い方表示）。");
+  console.error("エラー: CTXBASE_URL と CTXBASE_OWNER_TOKEN を環境変数または ~/.config/ctxbase/owner.env に設定してください（--help で使い方表示）。");
   process.exit(1);
 }
 
@@ -152,7 +179,7 @@ if (cmd === "status") {
       console.log(`    read=${(a.read || []).join(",") || "なし"} / write=${(a.write || []).join(",") || "なし"}`);
     }
   }
-  console.log("\n[記憶の欄]");
+  console.log("\n[メモ欄]");
   for (const s of st.sections || []) {
     const hdr = s.header ? `まとめ ${s.header.length}文字` : "まとめなし";
     console.log(`  - ${s.name}: 追記 ${s.entryCount} 件（${hdr}）`);
@@ -161,6 +188,15 @@ if (cmd === "status") {
   console.log(`\n[確認待ちのまとめ案] ${props.length} 件`);
   for (const p of props) {
     console.log(`  - ${p.section}: 対象 ${p.sourceEntryCount} 件 (${p.model}) — ${p.summary}`);
+  }
+} else if (cmd === "inbox") {
+  const exp = await callSetup("/export");
+  const raw = exp?.files?.["spaces/inbox.md"] ?? "";
+  if (!raw.trim()) {
+    console.log("一時預かり（inbox）に届いている記録はありません。");
+  } else {
+    console.log("=== 一時預かり（spaces/inbox.md 全文）===\n");
+    console.log(raw.trimEnd());
   }
 } else if (cmd === "agent") {
   const sub = args.shift();
@@ -182,7 +218,7 @@ if (cmd === "status") {
       console.log(`専用接続URL: ${base}/mcp/${id}`);
     } else {
       const token = await issueLocalBearerToken(id);
-      console.log("接続設定（キー本体の表示はこの1回だけです）:\n");
+      console.log("接続設定（キーの再表示はできません）:\n");
       console.log(snippetFor(id, token));
     }
   } else if (sub === "issue-token") {
@@ -192,7 +228,7 @@ if (cmd === "status") {
       process.exit(1);
     }
     const token = await issueLocalBearerToken(id);
-    console.log(`${id} の接続キーを発行しました（表示はこの1回だけです）:\n`);
+    console.log(`${id} の接続キーを発行しました（キーの再表示はできません）:\n`);
     console.log(snippetFor(id, token));
   } else if (sub === "revoke") {
     const id = args.shift();
@@ -212,6 +248,31 @@ if (cmd === "status") {
     console.log(`${id} を一覧から削除しました（過去の記録は残っています）。`);
   } else {
     console.error(`不明な agent サブコマンドです: ${sub ?? ""}`);
+    process.exit(1);
+  }
+} else if (cmd === "section") {
+  const sub = args.shift();
+  if (sub === "add") {
+    const noGrant = takeBool(args, "--no-grant");
+    const name = args.shift();
+    if (!name || name.startsWith("agent-")) {
+      console.error("使い方: npm run admin -- section add <欄名> [--no-grant]（agent- で始まる名前は予約済み）");
+      process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const known = [...new Set(["shared", "inbox", ...(st.knownSections || []), name])];
+    const patch = { knownSections: known };
+    if (!noGrant) {
+      patch.agents = (st.agents || []).map((a) => ({
+        id: a.id,
+        read: [...new Set([...(a.read || []), name])],
+        write: [...new Set([...(a.write || []), name])],
+      }));
+    }
+    await callSetup("/setup/config?lite=1", "POST", patch);
+    console.log(`共有メモ欄 ${name} を追加しました${noGrant ? "" : "（登録済みAIに読み書きを許可）"}。`);
+  } else {
+    console.error(`不明な section サブコマンドです: ${sub ?? ""}`);
     process.exit(1);
   }
 } else if (cmd === "acl") {
@@ -246,7 +307,7 @@ if (cmd === "status") {
   const sub = args.shift();
   if (sub === "list") {
     const st = await callSetup("/setup/status?lite=1");
-    console.log("組み込み:", (st.builtinBlockLabels || []).join("、"));
+    console.log("最初から拒否:", (st.builtinBlockLabels || []).join("、"));
     console.log("追加語句:", (st.extraBlockLiterals || []).join(", ") || "（なし）");
     console.log(
       "追加正規表現:",
@@ -328,9 +389,10 @@ if (cmd === "status") {
     console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, 対象 ${res.proposal.sourceEntryCount} 件)`);
     console.log(`概要: ${res.proposal.summary}`);
   } else if (sub === "approve") {
+    const fileOpt = takeOption(args, "--file");
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal approve <欄名>");
+      console.error("使い方: npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>]");
       process.exit(1);
     }
     const st = await callSetup("/setup/status");
@@ -339,10 +401,9 @@ if (cmd === "status") {
       console.error(`${section} に確認待ちのまとめ案はありません。`);
       process.exit(1);
     }
-    const res = await callSetup("/setup/proposals/approve", "POST", {
-      section,
-      proposalId: p.id,
-    });
+    const reqBody = { section, proposalId: p.id };
+    if (fileOpt) reqBody.header = readFileSync(fileOpt, "utf8");
+    const res = await callSetup("/setup/proposals/approve", "POST", reqBody);
     console.log(
       `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount} 件、維持: ${res.keptCount} 件）。`,
     );
@@ -429,7 +490,7 @@ if (cmd === "status") {
     console.log("（まだ記録はありません）");
   } else {
     for (const e of sec.recent) {
-      console.log(`\n[${e.at} | via: ${e.via}]\n${e.body}`);
+      console.log(`\n[${e.at} | 記録元: ${e.via}]\n${e.body}`);
     }
   }
 } else if (cmd === "limits") {

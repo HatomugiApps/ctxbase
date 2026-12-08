@@ -42,13 +42,16 @@ import {
   isValidAgentId,
   literalPattern,
   normalizeSystemConfig,
+  parseFile,
   parseProposalOutput,
+  sectionKey,
   sha256Hex,
   validateProposedHeader,
   validateProposalDraftObject,
   validateSectionName,
   type MemoryService,
   type PromotionProposal,
+  type StoragePort,
   type SystemConfig,
 } from "../core/index.js";
 import { isOwnerToken, type ConfigProvider, type WorkerDeps } from "./config.js";
@@ -222,9 +225,57 @@ export async function buildStatus(
   };
 }
 
+export async function buildPreviewResponse(storage: StoragePort, preview: string): Promise<Response> {
+  try {
+    validateSectionName(preview);
+  } catch {
+    return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
+  }
+  const raw = await storage.get(sectionKey(preview));
+  const { header, entries } = raw === null ? { header: "", entries: [] } : parseFile(raw);
+  const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
+  return Response.json({
+    preview: {
+      name: preview,
+      kind,
+      ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
+      exists: raw !== null,
+      header,
+      entryCount: entries.length,
+      recent: entries
+        .slice(-10)
+        .reverse()
+        .map((e) => ({ at: e.at, via: e.via, body: e.body.slice(0, BODY_PREVIEW_CHARS) })),
+    },
+  });
+}
+
 export async function handleSetupStatus(request: Request, ctx: SetupContext): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const params = new URL(request.url).searchParams;
+  const preview = params.get("preview");
+  if (preview) {
+    const { header, entries } = await ctx.service.sectionFile(preview).catch(() => ({
+      header: null as string | null,
+      entries: [],
+    }));
+    if (header === null) return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
+    const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
+    return Response.json({
+      preview: {
+        name: preview,
+        kind,
+        ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
+        exists: header.length > 0 || entries.length > 0,
+        header,
+        entryCount: entries.length,
+        recent: entries
+          .slice(-10)
+          .reverse()
+          .map((e) => ({ at: e.at, via: e.via, body: e.body.slice(0, BODY_PREVIEW_CHARS) })),
+      },
+    });
+  }
   if (params.get("lite") === "1") {
     return Response.json(await buildLiteStatus(ctx));
   }
@@ -273,6 +324,16 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       status: 302,
       headers: { location: "/setup", "set-cookie": cookie },
     });
+  }
+  if (new URL(request.url).searchParams.get("boot") === "1") {
+    const [system, status] = await Promise.all([
+      ctx.provider.getSystem(),
+      ctx.provider.status.loadStatus(),
+    ]);
+    const payload = !system.onboardingCompleted
+      ? await buildLiteStatus(ctx, system, status)
+      : await buildStatus(ctx, system, status);
+    return Response.json({ ok: true, status: payload }, { headers: { "set-cookie": cookie } });
   }
   return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
 }

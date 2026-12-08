@@ -436,11 +436,14 @@ test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP non
         !script.body.includes("e.agent"),
         `${label}: inline script #${idx} must use e.via (not e.agent) for recent entries`,
       );
-      const viaMatches = script.body.match(/via: " \+ e\.via/g) ?? [];
-      assert.equal(
-        viaMatches.length,
-        2,
-        `${label}: inline script #${idx} expected both recent previews to format e.via`,
+      assert.ok(
+        script.body.includes("senderNameFor(e.via)"),
+        `${label}: inline script #${idx} must resolve entry provenance from e.via`,
+      );
+      const cardCalls = script.body.match(/renderEntryCard\(/g) ?? [];
+      assert.ok(
+        cardCalls.length >= 3,
+        `${label}: inline script #${idx} expected renderEntryCard definition + calls in wizard and admin`,
       );
     });
   }
@@ -945,7 +948,34 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   );
   assert.equal(ops.length, 3, `expected 3 R2 ops for combined remove+add, got ${ops.length}`);
 
-  // 5. Full GET /setup/status never reads spaces/shared.md twice.
+  // 5. Step 4 single-section preview poll GET /setup/status?preview=shared does 1 R2 GET only.
+  ops.splice(0);
+  const previewRes = await newWorker().fetch(
+    new Request(`${ORIGIN}/setup/status?preview=shared`, { headers: { cookie } }),
+  );
+  assert.equal(previewRes.status, 200);
+  const previewJson = (await previewRes.json()) as any;
+  assert.equal(previewJson.preview.name, "shared");
+  assert.equal(previewJson.preview.entryCount, 1);
+  assert.deepEqual(ops, ["GET spaces/shared.md"]);
+
+  // 6. POST /setup/login?boot=1 returns session cookie + boot status in a single round trip.
+  ops.splice(0);
+  const fastLogin = await newWorker().fetch(
+    new Request(`${ORIGIN}/setup/login?boot=1`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: "owner-token" }),
+    }),
+  );
+  assert.equal(fastLogin.status, 200);
+  assert.ok((fastLogin.headers.get("set-cookie") ?? "").includes("ctxbase_owner_session="));
+  const fastLoginJson = (await fastLogin.json()) as any;
+  assert.equal(fastLoginJson.ok, true);
+  assert.equal(fastLoginJson.status.lite, true);
+  assert.ok(!ops.some((o: string) => o.includes("spaces/")));
+
+  // 7. Full GET /setup/status never reads spaces/shared.md twice.
   ops.splice(0);
   const fullRes = await newWorker().fetch(new Request(`${ORIGIN}/setup/status`, { headers: { cookie } }));
   assert.equal(fullRes.status, 200);
@@ -963,6 +993,7 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     "旧エントリを退避",
     "昇格候補",
     "慎重スタート",
+    "標準構成",
     "選ぶと起きること",
     "agent-<id>",
     "刻印します",
@@ -970,7 +1001,10 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     "構造では防げません",
     "メモ箱（片道）",
     "片道の欄",
+    "オーナー受信箱",
     "初回構築",
+    "ヘッダー整理案",
+    "ヘッダー編集",
   ];
   for (const phrase of bannedPhrases) {
     assert.ok(!html.includes(phrase), `/setup must not contain banned slop/jargon phrase: ${phrase}`);
@@ -993,12 +1027,16 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
     assert.ok(!re.test(html), `/setup must not hardcode personal/character proper noun matching ${re}`);
   }
 
-  // Required DADS layout & loading elements
+  // Required DADS tokens, layout & loading elements
+  assert.ok(html.includes("--border:#949494"));
+  assert.ok(html.includes("min-height:44px"));
+  assert.ok(html.includes("outline:4px solid #000"));
   assert.ok(html.includes('id="boot-loading"'));
   assert.ok(html.includes('id="save-state"'));
   assert.ok(html.includes("withBusy"));
   assert.ok(html.includes("共有メモ"));
   assert.ok(html.includes("一時預かり"));
+  assert.ok(html.includes("AI別の専用メモ"));
   assert.ok(html.includes("すべてのAIで読み書きする"));
   assert.ok(html.includes("ブラウザのAIには共有メモを書かせない"));
   assert.ok(html.includes("agentLabel(receiver)"));
@@ -1157,7 +1195,7 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     assert.ok(tokMatch, `expected bearer token in CLI output: ${added}`);
     const cursorToken = tokMatch[0];
 
-    // Connect and write an entry using the CLI-issued token
+    // Connect and write entries to shared and inbox using the CLI-issued token
     const rem = await rpc(
       worker,
       "/mcp/cursor",
@@ -1167,6 +1205,21 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
       cursorToken,
     );
     assert.equal(rem.json.result.isError, false);
+    const remInbox = await rpc(
+      worker,
+      "/mcp/cursor",
+      10,
+      "tools/call",
+      { name: "remember", arguments: { section: "inbox", text: "一時預かり宛てのメモ全文テスト" } },
+      cursorToken,
+    );
+    assert.equal(remInbox.json.result.isError, false);
+    const inboxOut = await runCli("inbox");
+    assert.ok(inboxOut.includes("一時預かり宛てのメモ全文テスト"));
+
+    // Section add via CLI
+    const secOut = await runCli("section", "add", "work");
+    assert.ok(secOut.includes("work を追加しました"));
 
     // Blocklist add + test
     await runCli("block", "add", "極秘コード999");

@@ -89,7 +89,7 @@ export class StorageAppendExecutor implements AppendExecutor {
         const currentHash = await sha256Hex(parsed.header);
         if (currentHash !== opts.expectedHeaderSha256) {
           throw new ConflictError(
-            "提案作成後にヘッダーが変更されています。最新の状態で提案を作り直してください。",
+            "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
           );
         }
       }

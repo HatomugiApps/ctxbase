@@ -54,14 +54,14 @@ const MAX_ITEM_CHARS = 1000;
  */
 export function validateProposedHeader(header: string): void {
   if (typeof header !== "string" || header.trim().length === 0) {
-    throw new ValidationError("提案ヘッダー（proposedHeader）が空です。");
+    throw new ValidationError("まとめ案の本文（proposedHeader）が空です。");
   }
   if (byteLength(header) > MAX_HEADER_BYTES) {
-    throw new ValidationError(`提案ヘッダーが長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。`);
+    throw new ValidationError(`まとめ案の本文が長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。`);
   }
   if (parseFile(header).entries.length > 0) {
     throw new ValidationError(
-      "提案ヘッダーにエントリ区切り形式（--- の直後に [日時 | via: ...]）を含めることはできません。",
+      "まとめ案の本文にエントリ区切り形式（--- の直後に [日時 | via: ...]）を含めることはできません。",
     );
   }
 }
@@ -124,7 +124,7 @@ export function validateProposalDraftObject(
   const proposedHeader = typeof obj.proposedHeader === "string" ? obj.proposedHeader.trimEnd() : "";
   validateProposedHeader(proposedHeader);
   const summaryRaw = typeof obj.summary === "string" ? obj.summary.trim() : "";
-  const summary = (summaryRaw || "追記エントリを整理し、固定ヘッダーの更新案を作成しました。").slice(
+  const summary = (summaryRaw || "追記された記録を整理し、冒頭のまとめ案を作成しました。").slice(
     0,
     MAX_SUMMARY_CHARS,
   );

@@ -63,6 +63,7 @@ import {
 } from "./promotion-llm.js";
 import { hasOwnerSession } from "./session.js";
 import {
+  buildPreviewResponse,
   handleSetupAgents,
   handleSetupBlocktest,
   handleSetupConfig,
@@ -142,7 +143,7 @@ class DoAppendExecutor implements AppendExecutor {
     });
     if (res.status === 409) {
       const data = (await res.json().catch(() => null)) as { message?: string } | null;
-      throw new ConflictError(data?.message ?? "提案作成後にヘッダーが変更されています。");
+      throw new ConflictError(data?.message ?? "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。");
     }
     if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
     return (await res.json()) as HeaderUpdateSummary;
@@ -339,6 +340,17 @@ export function createWorker(deps: {
       if (url.pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
         const authed = await hasOwnerSession(request, deps.oauthSecret);
         return renderSetupPageResponse(authed);
+      }
+      if (
+        url.pathname === "/setup/status" &&
+        request.method === "GET" &&
+        url.searchParams.has("preview") &&
+        !request.headers.get("authorization")
+      ) {
+        if (!(await hasOwnerSession(request, deps.oauthSecret))) {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "");
       }
       if (url.pathname === "/setup/logout" && request.method === "POST") {
         return await handleSetupLogout(request, {} as SetupContext);
