@@ -69,6 +69,19 @@ export type ConfigState = "absent" | "legacy" | "v1" | "v2" | "invalid";
 
 export type OnboardingStatus = "not_started" | "in_progress" | "completed" | "skipped";
 
+export type AgentConnectionState = "not_connected" | "connected_unverified" | "verified";
+
+export interface AgentStatusRecord {
+  schemaVersion: 1;
+  agentId: string;
+  lastSeenAt?: string;
+  lastInitializeAt?: string;
+  lastReadAt?: string;
+  lastWriteAt?: string;
+  verifiedAt?: string;
+  verifiedChallengeId?: string;
+}
+
 export interface OnboardingConfigV2 {
   status: OnboardingStatus;
   completedAt?: string;
@@ -158,6 +171,7 @@ export const MAX_PROPOSAL_INPUT_BYTES = 128 * 1024;
 export const MAX_PROPOSAL_RESPONSE_BYTES = 1024 * 1024;
 export const PROPOSAL_LLM_TIMEOUT_MS = 30_000;
 export const PROPOSAL_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+export const ONBOARDING_CHALLENGE_TTL_MS = 30 * 60 * 1000;
 
 export class CtxbaseError extends Error {
   readonly code: string;

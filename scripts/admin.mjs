@@ -8,34 +8,47 @@
 // Or store CTXBASE_URL / CTXBASE_OWNER_TOKEN once in ~/.config/ctxbase/owner.env
 // (or ./.env) and run `npm run admin -- status` directly.
 //
-// Security invariant: Bearer tokens are generated locally in this process;
-// only their SHA-256 hash is sent to the server, matching the browser flow.
+// Security invariants (spec §3.G):
+// - `--token` CLI arguments are forbidden (env var or owner env file only).
+// - Only HTTPS URLs are accepted, except HTTP on `localhost` and `127.0.0.1`.
+// - Bearer tokens are generated locally in this process; only their SHA-256 hash
+//   is sent to the server. Re-issuing an existing key requires confirmation and
+//   `replaceExisting: true`. Re-adding an existing agent never issues a new key.
+// - Destructive operations require interactive confirmation or `--yes`.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+
+import {
+  OwnerCliError,
+  assertNoTokenArg,
+  confirmDestructive,
+  createOwnerClient,
+  resolveOwnerConfig,
+  takeBool,
+  takeOption,
+} from "./lib/owner-client.mjs";
 
 const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
 
 環境変数（または ~/.config/ctxbase/owner.env / ./.env）:
-  CTXBASE_URL          例: https://ctxbase.example.workers.dev
-  CTXBASE_OWNER_TOKEN  オーナートークン（ctxo_...）
+  CTXBASE_URL          例: https://ctxbase.example.workers.dev（HTTP は localhost / 127.0.0.1 のみ許可）
+  CTXBASE_OWNER_TOKEN  オーナートークン（ctxo_...。--token 引数は使用不可）
 
 コマンド:
   npm run admin -- status
   npm run admin -- diagnostics
-  npm run admin -- session revoke-all
+  npm run admin -- session revoke-all [--yes]
   npm run admin -- recovery transactions [<欄名>]
   npm run admin -- inbox
   npm run admin -- recent [<欄名>]
-  npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
-  npm run admin -- agent issue-token <id>
-  npm run admin -- agent revoke <id>
-  npm run admin -- agent remove <id>
-  npm run admin -- section add <欄名> [--no-grant]
-  npm run admin -- section remove <欄名>
-  npm run admin -- acl --preset <standard|careful>
+  npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>] [--preset <none|standard|careful>]
+  npm run admin -- agent issue-token <id> [--yes]
+  npm run admin -- agent revoke <id> [--yes]
+  npm run admin -- agent remove <id> [--yes]
+  npm run admin -- section add <欄名>
+  npm run admin -- section remove <欄名> [--yes]
+  npm run admin -- acl --preset <standard|careful|none>
   npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]
   npm run admin -- block list
   npm run admin -- block add <語句>
@@ -47,119 +60,60 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- proposal prompt <欄名> [--snapshot <snapshotId>]
   npm run admin -- proposal save <欄名> <JSONファイルパス> --snapshot <snapshotId>
   npm run admin -- proposal generate <欄名> [--yes]
-  npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override]
-  npm run admin -- proposal reject <欄名>
-  npm run admin -- proposal recover <欄名> <--quarantine|--delete>
+  npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override] [--yes]
+  npm run admin -- proposal reject <欄名> [--yes]
+  npm run admin -- proposal recover <欄名> <--quarantine|--delete> [--yes]
   npm run admin -- header show <欄名>
-  npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override]
+  npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override] [--yes]
   npm run admin -- rules show
   npm run admin -- rules set <テキストファイルパス>
-  npm run admin -- rules reset
+  npm run admin -- rules reset [--yes]
   npm run admin -- limits [--threshold-bytes <N>] [--max-entries <N>] [--keep-entries <N>] [--max-entry-chars <N>]
   npm run admin -- export [<出力先JSONパス>]
 `;
 
 const argv = process.argv.slice(2);
+try {
+  assertNoTokenArg(argv);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
+
 if (argv.length === 0 || argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
   console.log(HELP.trimEnd());
   process.exit(0);
 }
 
-function loadDotEnvFiles() {
-  const out = {};
-  const candidates = [
-    join(process.cwd(), ".env"),
-    join(homedir(), ".config", "ctxbase", "env"),
-    join(homedir(), ".config", "ctxbase", "owner.env"),
-  ];
-  for (const file of candidates) {
-    if (!existsSync(file)) continue;
-    try {
-      const lines = readFileSync(file, "utf8").split(/\r?\n/);
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line || line.startsWith("#")) continue;
-        const eq = line.indexOf("=");
-        if (eq <= 0) continue;
-        const key = line.slice(0, eq).trim();
-        let val = line.slice(eq + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
-        }
-        if (val) out[key] = val;
-      }
-    } catch {
-      // ignore unreadable env file
-    }
-  }
-  return out;
-}
-
-function takeOption(args, flag) {
-  const idx = args.indexOf(flag);
-  if (idx < 0) return undefined;
-  const val = args[idx + 1];
-  args.splice(idx, 2);
-  return val;
-}
-
-function takeBool(args, flag) {
-  const idx = args.indexOf(flag);
-  if (idx < 0) return false;
-  args.splice(idx, 1);
-  return true;
-}
-
-const fileEnv = loadDotEnvFiles();
-const args = [...argv];
-const baseRaw = takeOption(args, "--url") ?? process.env.CTXBASE_URL ?? fileEnv.CTXBASE_URL ?? "";
-const ownerToken = takeOption(args, "--token") ?? process.env.CTXBASE_OWNER_TOKEN ?? fileEnv.CTXBASE_OWNER_TOKEN ?? "";
-const base = baseRaw.replace(/\/$/, "");
-
-if (!base || !ownerToken) {
-  console.error("エラー: CTXBASE_URL と CTXBASE_OWNER_TOKEN を環境変数または ~/.config/ctxbase/owner.env に設定してください（--help で使い方表示）。");
+let resolved;
+try {
+  resolved = resolveOwnerConfig(argv);
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
+const { base, ownerToken, args } = resolved;
+const { callSetup } = createOwnerClient({ base, ownerToken });
 
 const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
 
-async function callSetup(path, method = "GET", body = undefined) {
-  const headers = { authorization: `Bearer ${ownerToken}` };
-  if (body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(`${base}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const json = await res.json().catch(() => null);
-  if (!res.ok) {
-    const reqId = (json && json.requestId) || res.headers.get("x-request-id") || "";
-    const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
-    const sentNote =
-      json && typeof json.sent === "boolean"
-        ? json.sent
-          ? " [外部AIへ送信後に失敗・自動再試行なし]"
-          : " [外部AIへ送信していません]"
-        : "";
-    console.error(`失敗 (${path}, HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ""})${sentNote}: ${msg}`);
-    if (res.status === 409 && json?.error === "config_conflict") {
-      console.error("再実行する前に `npm run admin -- status` で最新の設定を確認してください。");
-    } else if (res.status === 503 && json?.error === "config_invalid") {
-      console.error("`npm run admin -- diagnostics` で壊れた設定の詳細と復旧手順を確認してください。");
-    } else if (res.status === 400 && json?.error === "blocked_content" && json?.canOverride) {
-      console.error(`一致した禁止パターン: ${json.label ?? "不明"}`);
-      console.error("秘密情報ではなく誤検知であることを確認した場合は、--allow-blocked-override を付けて再実行してください。");
-    } else if (res.status === 429) {
-      const retryAfter = res.headers.get("retry-after") || "60";
-      console.error(`レート制限に達しました。${retryAfter} 秒ほど待ってから再実行してください。`);
-    }
-    process.exit(1);
-  }
-  return json;
-}
-
 function versionOf(st) {
   return st && Object.prototype.hasOwnProperty.call(st, "configVersion") ? st.configVersion : null;
+}
+
+function connectionStateLabel(a) {
+  const s = a.connectionState || (a.verifiedAt ? "verified" : a.connected || a.lastSeenAt ? "connected_unverified" : "not_connected");
+  if (s === "verified") return "確認済み";
+  if (s === "connected_unverified") return "接続済み・未確認";
+  return "未接続";
+}
+
+function onboardingStateLabel(ob) {
+  if (!ob || !ob.status) return "未開始";
+  if (ob.status === "completed") return ob.legacy ? "移行済み（旧設定・未確認）" : "確認済み";
+  if (ob.status === "skipped") return "スキップ済み（未確認）";
+  if (ob.status === "in_progress") return "設定中";
+  return "未開始";
 }
 
 function snippetFor(agentId, token) {
@@ -177,14 +131,16 @@ function snippetFor(agentId, token) {
   return `接続URL: ${url}\nAuthorization: Bearer ${token}`;
 }
 
-async function issueLocalBearerToken(agentId, expectedConfigVersion) {
+async function issueLocalBearerToken(agentId, expectedConfigVersion, replaceExisting = false) {
   const b64 = randomBytes(32).toString("base64url");
   const token = `ctxb_${agentId}_${b64}`;
-  await callSetup("/setup/token-hash?lite=1", "POST", {
+  const body = {
     expectedConfigVersion,
     agentId,
     tokenSha256: sha256Hex(token),
-  });
+  };
+  if (replaceExisting) body.replaceExisting = true;
+  await callSetup("/setup/token-hash?lite=1", "POST", body);
   return token;
 }
 
@@ -196,6 +152,19 @@ function parseCsv(val) {
     .filter(Boolean);
 }
 
+async function requireConfirmOrExit(prompt, yes) {
+  try {
+    const ok = await confirmDestructive({ prompt, yes });
+    if (!ok) process.exit(0);
+  } catch (err) {
+    if (err instanceof OwnerCliError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    throw err;
+  }
+}
+
 const cmd = args.shift();
 
 if (cmd === "status") {
@@ -204,14 +173,23 @@ if (cmd === "status") {
   console.log(
     `設定状態: ${st.configState ?? "unknown"} / configVersion=${st.configVersion ?? "null"}${st.migrationRequired ? "（移行が必要）" : ""}`,
   );
+  console.log(`初回確認: ${onboardingStateLabel(st.onboarding)}`);
   console.log("\n[つないでいるAI]");
   if (!st.agents || st.agents.length === 0) {
     console.log("  （なし）");
   } else {
     for (const a of st.agents) {
       const name = a.label && a.label !== a.id ? `${a.label} (${a.id})` : a.id;
-      const state = a.connected ? `接続済み (${a.lastSeenAt})` : "未接続";
-      console.log(`  - ${name} [${a.authKind}] ${state}`);
+      const stateText = connectionStateLabel(a);
+      const timestamps = [
+        a.lastSeenAt ? `最終通信=${a.lastSeenAt}` : null,
+        a.lastInitializeAt ? `初期化=${a.lastInitializeAt}` : null,
+        a.lastReadAt ? `読取=${a.lastReadAt}` : null,
+        a.lastWriteAt ? `書込=${a.lastWriteAt}` : null,
+      ]
+        .filter(Boolean)
+        .join(" / ");
+      console.log(`  - ${name} [${a.authKind}] ${stateText}${timestamps ? ` (${timestamps})` : ""}`);
       console.log(`    read=${(a.read || []).join(",") || "なし"} / write=${(a.write || []).join(",") || "なし"}`);
     }
   }
@@ -293,6 +271,8 @@ if (cmd === "status") {
 } else if (cmd === "session") {
   const sub = args.shift();
   if (sub === "revoke-all") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+    await requireConfirmOrExit("すべてのサインイン済みブラウザのオーナーセッションを無効にしますか？", yes);
     const st = await callSetup("/setup/status?lite=1");
     const res = await callSetup("/setup/session/revoke-all", "POST", {
       expectedConfigVersion: versionOf(st),
@@ -301,7 +281,7 @@ if (cmd === "status") {
       `すべてのオーナーセッションを無効にしました（ownerSessionEpoch=${res.ownerSessionEpoch}）。サインイン済みのブラウザは再ログインが必要です。`,
     );
   } else {
-    console.error("使い方: npm run admin -- session revoke-all");
+    console.error("使い方: npm run admin -- session revoke-all [--yes]");
     process.exit(1);
   }
 } else if (cmd === "recovery") {
@@ -344,43 +324,90 @@ if (cmd === "status") {
     const isOAuth = takeBool(args, "--oauth");
     takeBool(args, "--bearer");
     const label = takeOption(args, "--label");
+    const presetRaw = takeOption(args, "--preset");
+    const preset = presetRaw ?? "none";
+    if (preset !== "none" && preset !== "standard" && preset !== "careful") {
+      console.error("エラー: --preset は none | standard | careful のいずれかを指定してください（既定: none）。");
+      process.exit(1);
+    }
     const id = args.shift();
     if (!id) {
-      console.error("使い方: npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]");
+      console.error("使い方: npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>] [--preset <none|standard|careful>]");
       process.exit(1);
+    }
+    const st = await callSetup("/setup/status?lite=1");
+    const existing = (st.agents || []).find((a) => a.id === id);
+    if (existing) {
+      // Spec §3.G: re-adding an existing agent MUST NEVER issue a new Bearer token.
+      console.log(`指定されたAI（${id}）はすでに登録されています。新しい接続キーは発行していません。`);
+      console.log("接続キーを再発行する場合は `npm run admin -- agent issue-token " + id + " --yes` を実行してください。");
+      process.exit(0);
     }
     const authKind = isOAuth ? "oauth" : "bearer";
     const addPayload = { id, authKind };
     if (label) addPayload.label = label;
-    const st = await callSetup("/setup/status?lite=1");
-    const addedRes = await callSetup("/setup/agents?lite=1", "POST", {
+    let latest = await callSetup("/setup/agents?lite=1", "POST", {
       expectedConfigVersion: versionOf(st),
       add: addPayload,
     });
-    console.log(`追加しました: ${label ? `${label} (${id})` : id} [${authKind}]`);
+    if (preset === "standard" || preset === "careful") {
+      const read = ["shared"];
+      const write = preset === "standard" ? ["shared", "inbox"] : ["inbox"];
+      const known = [...new Set(["shared", "inbox", ...(latest.knownSections || [])])];
+      latest = await callSetup("/setup/config?lite=1", "POST", {
+        expectedConfigVersion: versionOf(latest),
+        knownSections: known,
+        agents: [{ id, read, write }],
+      });
+    }
+    const presetDesc =
+      preset === "standard"
+        ? "（標準設定: shared 読み書き, inbox 書き込み）"
+        : preset === "careful"
+          ? "（慎重な設定: shared 読み取り, inbox 書き込み）"
+          : "（権限なし。必要に応じて `npm run admin -- acl` で設定してください）";
+    console.log(`追加しました: ${label ? `${label} (${id})` : id} [${authKind}]${presetDesc}`);
     if (authKind === "oauth") {
       console.log(`専用接続URL: ${base}/mcp/${id}`);
     } else {
-      const token = await issueLocalBearerToken(id, versionOf(addedRes));
+      const token = await issueLocalBearerToken(id, versionOf(latest), false);
       console.log("接続設定（キーの再表示はできません）:\n");
       console.log(snippetFor(id, token));
     }
   } else if (sub === "issue-token") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const id = args.shift();
     if (!id) {
-      console.error("使い方: npm run admin -- agent issue-token <id>");
+      console.error("使い方: npm run admin -- agent issue-token <id> [--yes]");
       process.exit(1);
     }
     const st = await callSetup("/setup/status?lite=1");
-    const token = await issueLocalBearerToken(id, versionOf(st));
-    console.log(`${id} の接続キーを発行しました（キーの再表示はできません）:\n`);
-    console.log(snippetFor(id, token));
-  } else if (sub === "revoke") {
-    const id = args.shift();
-    if (!id) {
-      console.error("使い方: npm run admin -- agent revoke <id>");
+    const target = (st.agents || []).find((a) => a.id === id);
+    if (!target) {
+      console.error(`指定されたAI（${id}）は登録されていません。`);
       process.exit(1);
     }
+    const replaceExisting = Boolean(target.bearerConfigured);
+    if (replaceExisting) {
+      await requireConfirmOrExit(
+        `${id} の接続キーを再発行しますか？現在設定されている接続はすぐ停止します。`,
+        yes,
+      );
+    }
+    const token = await issueLocalBearerToken(id, versionOf(st), replaceExisting);
+    console.log(`${id} の接続キーを${replaceExisting ? "再発行" : "発行"}しました（キーの再表示はできません）:\n`);
+    console.log(snippetFor(id, token));
+  } else if (sub === "revoke") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+    const id = args.shift();
+    if (!id) {
+      console.error("使い方: npm run admin -- agent revoke <id> [--yes]");
+      process.exit(1);
+    }
+    await requireConfirmOrExit(
+      `${id} の接続資格情報（Bearer / OAuth）を無効にしますか？現在接続中のアプリはすぐ使えなくなります。`,
+      yes,
+    );
     const st = await callSetup("/setup/status?lite=1");
     await callSetup("/setup/revoke?lite=1", "POST", {
       expectedConfigVersion: versionOf(st),
@@ -388,11 +415,16 @@ if (cmd === "status") {
     });
     console.log(`${id} の接続を無効にしました。`);
   } else if (sub === "remove") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const id = args.shift();
     if (!id) {
-      console.error("使い方: npm run admin -- agent remove <id>");
+      console.error("使い方: npm run admin -- agent remove <id> [--yes]");
       process.exit(1);
     }
+    await requireConfirmOrExit(
+      `${id} を一覧から削除しますか？このAIからの接続は停止します（過去の記録は残ります）。`,
+      yes,
+    );
     const st = await callSetup("/setup/status?lite=1");
     await callSetup("/setup/agents?lite=1", "POST", {
       expectedConfigVersion: versionOf(st),
@@ -406,30 +438,31 @@ if (cmd === "status") {
 } else if (cmd === "section") {
   const sub = args.shift();
   if (sub === "add") {
-    const noGrant = takeBool(args, "--no-grant");
+    // Kept as a no-op flag for compatibility; spec §3.G requires new sections to start with no AI permissions.
+    takeBool(args, "--no-grant");
     const name = args.shift();
     if (!name || name.startsWith("agent-")) {
-      console.error("使い方: npm run admin -- section add <欄名> [--no-grant]（agent- で始まる名前は予約済み）");
+      console.error("使い方: npm run admin -- section add <欄名>（agent- で始まる名前は予約済み）");
       process.exit(1);
     }
     const st = await callSetup("/setup/status?lite=1");
     const known = [...new Set(["shared", "inbox", ...(st.knownSections || []), name])];
-    const patch = { expectedConfigVersion: versionOf(st), knownSections: known };
-    if (!noGrant) {
-      patch.agents = (st.agents || []).map((a) => ({
-        id: a.id,
-        read: [...new Set([...(a.read || []), name])],
-        write: [...new Set([...(a.write || []), name])],
-      }));
-    }
-    await callSetup("/setup/config?lite=1", "POST", patch);
-    console.log(`共有メモ欄 ${name} を追加しました${noGrant ? "" : "（登録済みAIに読み書きを許可）"}。`);
+    await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      knownSections: known,
+    });
+    console.log(`共有メモ欄 ${name} を追加しました（どのAIにも権限がない状態です。必要に応じて \`npm run admin -- acl\` で設定してください）。`);
   } else if (sub === "remove") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const name = args.shift();
     if (!name || name === "shared" || name === "inbox" || name.startsWith("agent-")) {
-      console.error("使い方: npm run admin -- section remove <欄名>（shared / inbox / agent-* は削除できません）");
+      console.error("使い方: npm run admin -- section remove <欄名> [--yes]（shared / inbox / agent-* は削除できません）");
       process.exit(1);
     }
+    await requireConfirmOrExit(
+      `共有メモ欄 ${name} を設定一覧から外し、全AIのこの欄への権限を外しますか？（保存済みの記録ファイルは消えません）`,
+      yes,
+    );
     const st = await callSetup("/setup/status?lite=1");
     const known = (st.knownSections || []).filter((s) => s !== name);
     const patchAgents = (st.agents || []).map((a) => ({
@@ -450,36 +483,43 @@ if (cmd === "status") {
 } else if (cmd === "acl") {
   const presetOpt = takeOption(args, "--preset");
   if (presetOpt !== undefined) {
-    if (presetOpt !== "standard" && presetOpt !== "careful") {
-      console.error("使い方: npm run admin -- acl --preset <standard|careful>");
+    if (presetOpt !== "standard" && presetOpt !== "careful" && presetOpt !== "none") {
+      console.error("使い方: npm run admin -- acl --preset <standard|careful|none>");
       process.exit(1);
     }
     const st = await callSetup("/setup/status?lite=1");
     const patchAgents = (st.agents || []).map((a) => {
       const othersRead = (a.read || []).filter((s) => s !== "shared" && s !== "inbox");
       const othersWrite = (a.write || []).filter((s) => s !== "shared" && s !== "inbox");
-      const sharedWrite = presetOpt === "careful" && a.authKind === "oauth" ? [] : ["shared"];
+      if (presetOpt === "none") {
+        return { id: a.id, read: othersRead, write: othersWrite };
+      }
+      const sharedWrite = presetOpt === "standard" ? ["shared"] : [];
       return {
         id: a.id,
         read: [...new Set(["shared", ...othersRead])],
         write: [...new Set([...sharedWrite, "inbox", ...othersWrite])],
       };
     });
+    const known = [...new Set(["shared", "inbox", ...(st.knownSections || [])])];
     await callSetup("/setup/config?lite=1", "POST", {
       expectedConfigVersion: versionOf(st),
+      knownSections: known,
       agents: patchAgents,
     });
     console.log(
       presetOpt === "careful"
-        ? "共有範囲を更新しました: ブラウザ承認のAIは共有メモを読むだけ＋一時預かり送信のみ、接続キーのAIは読み書き"
-        : "共有範囲を更新しました: すべてのAIで共有メモを読み書き可能",
+        ? "共有範囲を更新しました: 慎重な設定（全AIに共有メモの読み取りと一時預かりへの書き込み）"
+        : presetOpt === "standard"
+          ? "共有範囲を更新しました: 標準設定（全AIに共有メモの読み書きと一時預かりへの書き込み）"
+          : "共有範囲を更新しました: 共有メモと一時預かりの権限をすべて外しました（none）",
     );
   } else {
     const readOpt = takeOption(args, "--read");
     const writeOpt = takeOption(args, "--write");
     const id = args.shift();
     if (!id || (readOpt === undefined && writeOpt === undefined)) {
-      console.error("使い方: npm run admin -- acl <id> [--read shared,work] [--write shared,inbox] または acl --preset <standard|careful>");
+      console.error("使い方: npm run admin -- acl <id> [--read shared,work] [--write shared,inbox] または acl --preset <standard|careful|none>");
       process.exit(1);
     }
     const st = await callSetup("/setup/status?lite=1");
@@ -671,23 +711,10 @@ if (cmd === "status") {
       console.error("エラー: 入力サイズが上限（128KiB）を超えているため外部AIへ送信しませんでした。対象を絞るか依頼文コピーをご利用ください。");
       process.exit(1);
     }
-    if (!yes) {
-      if (!process.stdin.isTTY) {
-        console.error("確認なしでは外部AIへ送信しません。対話端末で確認するか --yes を指定してください。");
-        process.exit(1);
-      }
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
-      let answer = "";
-      try {
-        answer = (await rl.question("上記の送信先へ平文を送り、登録済みAPIキーで1回だけ生成しますか？ [y/N]: ")).trim().toLowerCase();
-      } finally {
-        rl.close();
-      }
-      if (answer !== "y" && answer !== "yes") {
-        console.log("中止しました（外部AIへは送信していません）。");
-        process.exit(0);
-      }
-    }
+    await requireConfirmOrExit(
+      "上記の送信先へ平文を送り、登録済みAPIキーで1回だけ生成しますか？",
+      yes,
+    );
     const res = await callSetup("/setup/proposals/generate", "POST", {
       section,
       snapshotId: pv.snapshotId,
@@ -698,9 +725,10 @@ if (cmd === "status") {
   } else if (sub === "approve") {
     const fileOpt = takeOption(args, "--file");
     const allowBlockedOverride = takeBool(args, "--allow-blocked-override");
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override]");
+      console.error("使い方: npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override] [--yes]");
       process.exit(1);
     }
     const st = await callSetup("/setup/status");
@@ -709,6 +737,10 @@ if (cmd === "status") {
       console.error(`${section} に確認待ちのまとめ案はありません。`);
       process.exit(1);
     }
+    await requireConfirmOrExit(
+      `${section} のまとめ案（対象 ${p.sourceEntryCount} 件）を承認して冒頭のまとめを更新し、対象エントリを過去ログへ移動しますか？`,
+      yes,
+    );
     const reqBody = { section, proposalId: p.id };
     if (fileOpt) reqBody.header = readFileSync(fileOpt, "utf8");
     if (allowBlockedOverride) reqBody.allowBlockedOverride = true;
@@ -717,11 +749,13 @@ if (cmd === "status") {
       `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount} 件、維持: ${res.keptCount} 件）。`,
     );
   } else if (sub === "reject") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal reject <欄名>");
+      console.error("使い方: npm run admin -- proposal reject <欄名> [--yes]");
       process.exit(1);
     }
+    await requireConfirmOrExit(`${section} の確認待ちまとめ案を破棄しますか？`, yes);
     const st = await callSetup("/setup/status");
     const p = (st.proposals || []).find((x) => x.section === section);
     if (!p) {
@@ -733,12 +767,17 @@ if (cmd === "status") {
   } else if (sub === "recover") {
     const doQuarantine = takeBool(args, "--quarantine");
     const doDelete = takeBool(args, "--delete");
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const section = args.shift();
     if (!section || doQuarantine === doDelete) {
-      console.error("使い方: npm run admin -- proposal recover <欄名> <--quarantine|--delete>");
+      console.error("使い方: npm run admin -- proposal recover <欄名> <--quarantine|--delete> [--yes]");
       process.exit(1);
     }
     const action = doQuarantine ? "quarantine" : "delete";
+    await requireConfirmOrExit(
+      `${section} の破損したまとめ案を${action === "quarantine" ? "退避" : "削除"}しますか？`,
+      yes,
+    );
     const res = await callSetup("/setup/proposals/recover", "POST", { section, action });
     if (action === "quarantine") {
       console.log(`${section} の破損したまとめ案を退避しました（${res.quarantineKey}）。`);
@@ -766,12 +805,17 @@ if (cmd === "status") {
     console.log(sec.header || "");
   } else if (sub === "set") {
     const allowBlockedOverride = takeBool(args, "--allow-blocked-override");
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const section = args.shift();
     const filePath = args.shift();
     if (!section || !filePath) {
-      console.error("使い方: npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override]");
+      console.error("使い方: npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override] [--yes]");
       process.exit(1);
     }
+    await requireConfirmOrExit(
+      `${section} の冒頭のまとめを更新し、既存の追記を過去ログへ移動しますか？`,
+      yes,
+    );
     const header = readFileSync(filePath, "utf8");
     const st = await callSetup("/setup/status");
     const sec = (st.sections || []).find((s) => s.name === section);
@@ -813,6 +857,8 @@ if (cmd === "status") {
     });
     console.log(rulesText === null ? "空欄のため標準ルールに戻しました。" : "共通ルールを更新しました。");
   } else if (sub === "reset") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+    await requireConfirmOrExit("カスタムルールを破棄して標準ルールに戻しますか？", yes);
     const st = await callSetup("/setup/status?lite=1");
     await callSetup("/setup/config?lite=1", "POST", {
       expectedConfigVersion: versionOf(st),

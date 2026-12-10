@@ -451,6 +451,7 @@ test("reserved agent names, duplicate Bearer hashes (write + legacy auth fail-cl
         expectedConfigVersion: st0.configVersion,
         agentId: "bob",
         tokenSha256: await sha256Hex("alice-token"),
+        replaceExisting: true,
       }),
     }),
   );
@@ -467,6 +468,7 @@ test("reserved agent names, duplicate Bearer hashes (write + legacy auth fail-cl
         expectedConfigVersion: st0.configVersion,
         agentId: "bob",
         tokenSha256: await sha256Hex("owner-token"),
+        replaceExisting: true,
       }),
     }),
   );

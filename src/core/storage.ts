@@ -40,7 +40,10 @@ export interface StoragePort {
 export const SYSTEM_CONFIG_KEY = "_system/config.json";
 export const SYSTEM_CONFIG_HISTORY_PREFIX = "_system/config-history/";
 export const SYSTEM_CONFIG_QUARANTINE_PREFIX = "_system/config-quarantine/";
+/** Legacy single-file status key (read-only migration fallback; never written in P0). */
 export const SYSTEM_STATUS_KEY = "_system/status.json";
+export const SYSTEM_AGENT_STATUS_PREFIX = "_system/agent-status/";
+export const SYSTEM_ONBOARDING_KEY = "_system/onboarding.json";
 export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
 export const SYSTEM_PROPOSAL_SNAPSHOTS_PREFIX = "_system/proposal-snapshots/";
 export const SYSTEM_PROPOSAL_QUARANTINE_PREFIX = "_system/proposal-quarantine/";
@@ -159,6 +162,18 @@ export function parseOAuthCodeKey(key: string): string | null {
   const hash = key.slice(SYSTEM_OAUTH_CODES_PREFIX.length, -".json".length);
   if (!SHA256_HEX_RE.test(hash)) return null;
   return hash;
+}
+
+export function agentStatusKey(agentId: string): string {
+  validateSectionName(agentId);
+  return `${SYSTEM_AGENT_STATUS_PREFIX}${agentId}.json`;
+}
+
+export function parseAgentStatusKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_AGENT_STATUS_PREFIX) || !key.endsWith(".json")) return null;
+  const agentId = key.slice(SYSTEM_AGENT_STATUS_PREFIX.length, -".json".length);
+  if (agentId.includes("/") || !isValidSectionName(agentId)) return null;
+  return agentId;
 }
 
 /** In-memory implementation for tests and local development. */

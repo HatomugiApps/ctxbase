@@ -447,7 +447,7 @@ test("CLI scripts/admin.mjs supports --allow-blocked-override on header set and 
     // Without --allow-blocked-override -> exits non-zero, prints label & guidance, never echoes matched string
     let failedErr: any = null;
     try {
-      await execFileAsync(process.execPath, ["scripts/admin.mjs", "header", "set", "shared", hdrFile], { env });
+      await execFileAsync(process.execPath, ["scripts/admin.mjs", "header", "set", "shared", hdrFile, "--yes"], { env });
     } catch (err) {
       failedErr = err;
     }
@@ -460,7 +460,7 @@ test("CLI scripts/admin.mjs supports --allow-blocked-override on header set and 
     // With --allow-blocked-override -> succeeds
     const okRes = await execFileAsync(
       process.execPath,
-      ["scripts/admin.mjs", "header", "set", "shared", hdrFile, "--allow-blocked-override"],
+      ["scripts/admin.mjs", "header", "set", "shared", hdrFile, "--allow-blocked-override", "--yes"],
       { env },
     );
     assert.ok(okRes.stdout.includes("shared のまとめを更新しました"));
@@ -506,7 +506,7 @@ test("CLI scripts/admin.mjs supports --allow-blocked-override on header set and 
     try {
       await execFileAsync(
         process.execPath,
-        ["scripts/admin.mjs", "proposal", "approve", "shared", "--file", hdrFile],
+        ["scripts/admin.mjs", "proposal", "approve", "shared", "--file", hdrFile, "--yes"],
         { env },
       );
     } catch (err) {
@@ -517,7 +517,7 @@ test("CLI scripts/admin.mjs supports --allow-blocked-override on header set and 
 
     const propOk = await execFileAsync(
       process.execPath,
-      ["scripts/admin.mjs", "proposal", "approve", "shared", "--file", hdrFile, "--allow-blocked-override"],
+      ["scripts/admin.mjs", "proposal", "approve", "shared", "--file", hdrFile, "--allow-blocked-override", "--yes"],
       { env },
     );
     assert.ok(propOk.stdout.includes("shared のまとめを更新しました"));

@@ -134,7 +134,24 @@ export function emptySystemConfigV2(): SystemConfigV2 {
   };
 }
 
+/**
+ * True only when onboarding was actually completed (a verified round-trip, or a
+ * legacy v1 `onboardingCompleted: true` migration). A skipped wizard is NOT
+ * reported as completed (spec §3.G).
+ */
 export function isOnboardingCompleted(system: SystemConfigV2 | SystemConfig): boolean {
+  if ("schemaVersion" in system && system.schemaVersion === 2) {
+    return system.onboarding.status === "completed";
+  }
+  return Boolean((system as SystemConfig).onboardingCompleted);
+}
+
+/**
+ * True when the owner has either completed or explicitly skipped/exited the
+ * first-run wizard, so `/setup` opens directly on the admin console instead of
+ * forcing the wizard again (while still displaying an unverified notice if skipped).
+ */
+export function isOnboardingDismissed(system: SystemConfigV2 | SystemConfig): boolean {
   if ("schemaVersion" in system && system.schemaVersion === 2) {
     return system.onboarding.status === "completed" || system.onboarding.status === "skipped";
   }

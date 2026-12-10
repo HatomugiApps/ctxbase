@@ -112,6 +112,19 @@ async function seedAgentAndEntry(
     }),
   });
   assert.equal(hashRes.status, 200);
+  const hashJson = (await hashRes.json()) as { configVersion: string | null };
+
+  // Server adds agents with no permissions by default (spec §3.G); grant shared/inbox explicitly.
+  const aclRes = await worker.fetch("/setup/config", {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      expectedConfigVersion: hashJson.configVersion,
+      knownSections: ["shared", "inbox"],
+      agents: [{ id: "alice", read: ["shared"], write: ["shared", "inbox"] }],
+    }),
+  });
+  assert.equal(aclRes.status, 200);
 
   const remRes = await worker.fetch("/mcp/alice", {
     method: "POST",

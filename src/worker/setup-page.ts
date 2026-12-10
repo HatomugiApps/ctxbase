@@ -30,12 +30,12 @@ export function setupPageHtml(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ctxbase セットアップ</title>
 <style>
-:root{--blue:#0017c1;--blue-dark:#00118f;--blue-active:#000060;--blue-pale:#e8f1fe;--ink:#333333;--gray:#666666;--border:#949494;--border-in:#666666;--divider:#cccccc;--bg:#f2f2f2;--error:#ec0000;--error-dark:#ce0000;--ok:#197a4b;--focus:#ffd43d}
+:root{--blue:#0017c1;--blue-dark:#00118f;--blue-active:#000060;--blue-pale:#e8f1fe;--ink:#333333;--gray:#666666;--border:#949494;--border-in:#666666;--divider:#cccccc;--bg:#f2f2f2;--error:#ec0000;--error-dark:#ce0000;--ok:#197a4b;--warn:#7a4b00;--warn-bg:#fff4d6;--warn-border:#b57400;--focus:#ffd43d}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:"Noto Sans JP","Hiragino Kaku Gothic ProN",system-ui,-apple-system,sans-serif;font-size:16px;line-height:1.7}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Noto Sans JP","Hiragino Kaku Gothic ProN",system-ui,-apple-system,sans-serif;font-size:16px;line-height:1.7;overflow-wrap:anywhere}
 header.top{position:sticky;top:0;z-index:10;background:#fff;border-bottom:1px solid var(--divider)}
-.top-in{max-width:920px;margin:0 auto;padding:10px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px}
-.top-right{display:flex;align-items:center;gap:12px}
+.top-in{max-width:920px;margin:0 auto;padding:10px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.top-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .wordmark{font-weight:700;font-size:20px;letter-spacing:.01em}
 main{max-width:920px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:26px;line-height:1.5;margin:4px 0 16px}
@@ -43,7 +43,7 @@ h2{font-size:20px;line-height:1.5;margin:0 0 12px}
 h3{font-size:18px;line-height:1.5;margin:16px 0 8px}
 #adm-proposals{margin-top:28px}
 .card{background:#fff;border:1px solid var(--border);border-radius:16px;padding:20px;margin:0 0 16px}
-button{font:inherit;cursor:pointer;border-radius:8px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:opacity .15s,background-color .15s}
+button{font:inherit;cursor:pointer;border-radius:8px;min-height:44px;max-width:100%;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:opacity .15s,background-color .15s}
 button:disabled{opacity:.65;cursor:not-allowed}
 .btn-primary{background:var(--blue);color:#fff;border:1px solid var(--blue);padding:10px 20px;font-weight:700}
 .btn-primary:hover:not(:disabled){background:var(--blue-dark);border-color:var(--blue-dark)}
@@ -54,15 +54,15 @@ button:disabled{opacity:.65;cursor:not-allowed}
 .btn-quiet:hover:not(:disabled){background:#f7f7f7}
 .btn-danger{background:#fff;color:var(--error-dark);border:1px solid var(--error);padding:9px 18px}
 .btn-danger:hover:not(:disabled){background:#fdecec}
-button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:4px solid #000;outline-offset:2px;box-shadow:0 0 0 2px var(--focus)}
-input[type=text],input[type=password],input[type=number],select,textarea{font:inherit;padding:9px 12px;border:1px solid var(--border-in);border-radius:8px;background:#fff;color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex="-1"]:focus-visible{outline:4px solid #000;outline-offset:2px;box-shadow:0 0 0 2px var(--focus)}
+input[type=text],input[type=password],input[type=number],select,textarea{font:inherit;padding:9px 12px;border:1px solid var(--border-in);border-radius:8px;background:#fff;color:var(--ink);max-width:100%}
 input[type=text]:hover:not(:disabled),input[type=password]:hover:not(:disabled),input[type=number]:hover:not(:disabled),select:hover:not(:disabled),textarea:hover:not(:disabled){border-color:#000}
 input[type=text],input[type=password],input[type=number],select{min-height:44px}
 textarea{width:100%}
 label.fl{display:block;font-weight:700;margin:0 0 6px}
 .field{margin:0 0 16px}
 .steps{list-style:none;display:flex;gap:8px;padding:0;margin:0 0 20px;flex-wrap:wrap}
-.steps li{flex:1;min-width:155px;background:#fff;border:1px solid var(--border);border-radius:12px;padding:10px 12px;color:var(--gray);display:flex;align-items:center}
+.steps li{flex:1 1 130px;min-width:0;background:#fff;border:1px solid var(--border);border-radius:12px;padding:10px 12px;color:var(--gray);display:flex;align-items:center}
 .steps li .n{display:inline-flex;width:26px;height:26px;border-radius:50%;border:2px solid var(--gray);align-items:center;justify-content:center;font-weight:700;margin-right:8px;flex:none}
 .steps li[aria-current="step"]{color:var(--ink);border-color:var(--blue);border-width:2px;font-weight:700}
 .steps li[aria-current="step"] .n{background:var(--blue);border-color:var(--blue);color:#fff}
@@ -72,10 +72,17 @@ label.fl{display:block;font-weight:700;margin:0 0 6px}
 .checkcard:hover{background:#fafafa}
 .checkcard input{width:20px;height:20px;margin-top:4px;flex:none}
 .checkcard .t{font-weight:700}
+.custom-role-card{border:1px dashed var(--border);border-radius:12px;padding:14px 16px;margin:0 0 14px;background:#fafafa}
+.custom-role-title{font-weight:700;margin:0 0 10px}
 .tag{display:inline-block;border:1px solid var(--border);border-radius:999px;padding:1px 10px;font-size:14px;color:var(--gray);margin-left:8px;font-weight:400}
 .badge{display:inline-block;border-radius:999px;padding:1px 12px;font-size:14px;font-weight:700}
 .badge.ok{background:#e6f4ec;color:var(--ok);border:1px solid var(--ok)}
+.badge.warn{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-border)}
 .badge.ng{background:#f2f2f2;color:var(--gray);border:1px solid var(--border)}
+.msg.warn{background:var(--warn-bg);border-color:var(--warn-border);color:var(--ink)}
+.copy-err{margin:8px 0 0;padding:10px 14px;font-size:14px}
+.meta-grid{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--gray);margin:4px 0 8px}
+@media (max-width:480px){.card{padding:14px}main{padding:16px 12px 48px}.top-in{padding:8px 12px}.spec-grid{grid-template-columns:1fr}.checkcard{padding:12px}}
 pre.code{background:#1a1a1a;color:#fff;border-radius:8px;padding:14px 16px;overflow-x:auto;white-space:pre-wrap;word-break:break-all;font-size:14px;line-height:1.6;margin:8px 0 12px}
 pre.entry{background:#f8f8f8;border:1px solid var(--divider);border-radius:8px;padding:12px 14px;white-space:pre-wrap;word-break:break-word;font-size:14px;margin:0}
 .entry-card{border:1px solid var(--border);border-radius:12px;background:#fff;margin:0 0 10px;overflow:hidden}
@@ -156,21 +163,25 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 </ol>
 
 <section id="wstep1" class="card">
-<h2>つなぐAIを選ぶ</h2>
+<h2>つなぐAIや役割を選ぶ</h2>
 <div id="preset-list"></div>
-<details class="agent" style="margin:12px 0 16px"><summary>一覧にないAIを追加する</summary>
-<div class="in"><div class="row-flex" style="margin-top:8px">
-<input type="text" id="custom-id" placeholder="識別名（例: cursor）" aria-label="追加するAIの識別名" style="max-width:200px">
-<input type="text" id="custom-label" placeholder="表示名（省略可）" aria-label="表示名（省略可）" style="max-width:200px">
-<select id="custom-kind" aria-label="接続方式"><option value="oauth">ブラウザで承認（チャットアプリ用）</option><option value="bearer">接続キー（CLI・エディタ用）</option></select>
-<button class="btn-sub" id="custom-add" type="button">追加する</button>
-</div></div></details>
-<button class="btn-primary" id="to-step2" type="button">接続手順へ進む</button>
+<div class="custom-role-card" id="custom-role-box">
+<div class="custom-role-title">カスタム役割を追加</div>
+<div class="row-flex">
+<input type="text" id="custom-id" placeholder="識別名（例: cursor, reviewer）" aria-label="カスタム役割の識別名" style="max-width:220px">
+<input type="text" id="custom-label" placeholder="表示名（例: コードレビュー担当）" aria-label="カスタム役割の表示名" style="max-width:220px">
+<select id="custom-kind" aria-label="接続方式"><option value="oauth">ブラウザで承認</option><option value="bearer">接続キー</option></select>
+<button class="btn-sub" id="custom-add" type="button">一覧に追加</button>
+</div>
+<p id="custom-err" class="msg err" hidden role="alert" style="margin:10px 0 0"></p>
+</div>
+<p id="step1-err" class="msg err" hidden role="alert"></p>
+<button class="btn-primary" id="to-step2" type="button" disabled>接続手順へ進む</button>
 </section>
 
 <section id="wstep2" class="card" hidden>
 <h2>AIを接続する</h2>
-<p class="muted" style="margin-top:0">アプリ側で登録すると数秒で接続済みに変わります。あとでつなぐAIは飛ばして次へ進めます。</p>
+<div id="step2-err" class="msg err" hidden role="alert"></div>
 <div id="connect-list"></div>
 <div class="row-flex"><button class="btn-quiet" id="back-step1" type="button">戻る</button><button class="btn-primary" id="to-step3" type="button">共有の範囲へ進む</button></div>
 </section>
@@ -178,49 +189,77 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section id="wstep3" class="card" hidden>
 <h2>共有の範囲を決める</h2>
 <div id="preset-radios">
-<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">すべてのAIで読み書きする（おすすめ）</span><br>どのAIで話した内容も、つないだAI全員に引き継がれます。</span></label>
-<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">ブラウザのAIには共有メモを書かせない</span><br>ブラウザでつないだAIは共有メモを読むだけにします。新しく残すメモは一時預かりに届き、他のAIには混ざりません。</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="standard"><span><span class="t">標準設定</span><br>すべてのAIに共有メモの読み書きと一時預かりへの送信を許可</span></label>
+<label class="checkcard"><input type="radio" name="preset" value="careful"><span><span class="t">慎重な設定</span><br>すべてのAIに共有メモの読み取りと一時預かりへの送信を許可</span></label>
 </div>
 <div id="matrix-wrap"></div>
-<details class="agent" style="margin:0 0 16px"><summary>共有メモを増やす（AIごとに見せる範囲を分けたいとき）</summary>
+<details class="agent" style="margin:0 0 16px"><summary>共有メモを増やす</summary>
 <div class="in">
-<p class="muted" style="margin:6px 0 10px">話題ごとに分ける必要はありません。見せたいAIの組み合わせが違うときだけ追加してください。</p>
-<div class="row-flex"><input type="text" id="new-section" placeholder="例: work" aria-label="新しいメモ欄の名前" style="max-width:240px"><button class="btn-sub" id="add-section" type="button">メモ欄を追加する</button></div>
+<div class="row-flex" style="margin-top:8px"><input type="text" id="new-section" placeholder="例: work" aria-label="新しいメモ欄の名前" style="max-width:240px"><button class="btn-sub" id="add-section" type="button">メモ欄を追加する</button></div>
+<p id="new-section-err" class="msg err" hidden role="alert" style="margin:10px 0 0"></p>
 </div></details>
+<p id="step3-err" class="msg err" hidden role="alert"></p>
 <div class="row-flex"><button class="btn-quiet" id="back-step2" type="button">戻る</button><button class="btn-primary" id="to-step4" type="button">保存して次へ</button></div>
 </section>
 
 <section id="wstep4" hidden>
 <div class="row-between">
-<h2>動作を確かめる（任意）</h2>
-<button class="btn-quiet" id="skip-finish" type="button">今は試さず完了する</button>
+<h2>最初の一往復を確かめる</h2>
+<div class="row-flex" id="step4-skip-wrap">
+<button class="btn-quiet" id="skip-finish" type="button">確認を飛ばして終了</button>
+<button class="btn-quiet" id="exit-unconnected" type="button" hidden>接続せずに終了</button>
 </div>
-<div class="card"><h3 style="margin-top:0">1. 1つ覚えさせる</h3>
+</div>
+<div id="step4-unconnected-note" class="msg warn" hidden role="status">接続済みのAIがまだないため、通常の完了はできません。AIを接続してから試すか、「接続せずに終了」を選んでください。</div>
+<div id="step4-err" class="msg err" hidden role="alert"></div>
+<div class="card">
+<div class="row-between"><h3 style="margin:0">1. 今回の確認文を送って書き込む</h3><span id="act1-badge" class="badge ng">未確認</span></div>
+<div class="row-flex" style="margin:8px 0 12px">
+<div class="field" style="margin:0"><label class="fl" for="act-sender">送信するAI</label><select id="act-sender"></select></div>
+<div class="field" style="margin:0"><label class="fl" for="act-section">書き込むメモ欄</label><select id="act-section"></select></div>
+<button class="btn-quiet" id="act-refresh-challenge" type="button" style="align-self:flex-end">確認文を作り直す</button>
+</div>
 <div id="chips"></div>
-<textarea id="tmpl" rows="4" aria-label="覚えさせる内容"></textarea>
+<textarea id="tmpl" rows="3" aria-label="確認文に含めるメモ"></textarea>
 <p id="act1-target" class="muted"></p>
+<p id="act1-expiry" class="muted" style="font-size:14px;margin:4px 0"></p>
+<div id="act1-loading" hidden></div>
 <pre class="code" id="act1-prompt"></pre>
-<button class="btn-sub" id="act1-copy" type="button">送る文をコピー</button>
-<h3>届いた記録</h3>
-<div id="act1-preview"><p class="muted">まだ記録はありません。AIに送ると数秒後にここへ表示されます。</p></div>
+<div class="row-flex">
+<button class="btn-sub" id="act1-copy" type="button">確認文をコピー</button>
+<button class="btn-quiet" id="act1-recheck" type="button">状態を再確認</button>
 </div>
-<div class="card" id="act2-card"><h3 style="margin-top:0">2. 別のAIで引き継げているか聞く</h3>
+<p id="act1-copy-err" class="msg err copy-err" hidden role="alert"></p>
+<h3>書き込みの確認結果</h3>
+<div id="act1-preview"></div>
+</div>
+<div class="card" id="act2-card">
+<div class="row-between"><h3 style="margin:0">2. 読み戻しを確認する</h3><span id="act2-badge" class="badge ng">未確認</span></div>
 <p id="act2-desc"></p>
 <pre class="code" id="act2-prompt"></pre>
-<button class="btn-sub" id="act2-copy" type="button">質問文をコピー</button></div>
+<div class="row-flex">
+<button class="btn-sub" id="act2-copy" type="button">確認用の質問文をコピー</button>
+</div>
+<p id="act2-copy-err" class="msg err copy-err" hidden role="alert"></p>
+<div id="act2-single-wrap" hidden style="margin-top:12px">
+<label class="chk-inline"><input type="checkbox" id="act2-single-confirm"><span>新しい会話で読み戻したことを確認しました</span></label>
+</div>
+</div>
 <details class="agent" style="margin:0 0 16px"><summary>3. 秘密情報が拒否されるか試す（任意）</summary>
 <div class="in">
 <p style="margin:8px 0">APIキーや電話番号のような文字列はサーバーが自動で拒否して保存しません。</p>
 <pre class="code" id="act3-prompt"></pre>
 <button class="btn-sub" id="act3-copy" type="button">テスト文をコピー</button>
+<p id="act3-copy-err" class="msg err copy-err" hidden role="alert"></p>
 <p class="muted" style="margin:10px 0 0">保存は拒否されますが、チャット欄に送った文字はその場のAIには届きます。本物のキーではなく上のダミー文字列で試してください。</p>
 </div></details>
-<div class="row-flex"><button class="btn-quiet" id="back-step3" type="button">戻る</button><button class="btn-primary" id="finish" type="button">セットアップを完了する</button></div>
+<div class="row-flex"><button class="btn-quiet" id="back-step3" type="button">戻る</button><button class="btn-primary" id="finish" type="button" disabled>確認を完了する</button></div>
 </section>
 </div>
 
 <div id="admin" hidden>
 <h1>設定と管理</h1>
+<section class="card" id="adm-onboarding-banner" hidden></section>
 <section class="card" id="adm-proposals-top" hidden></section>
 <section class="card" id="adm-preview"></section>
 <section class="card" id="adm-agents"></section>
@@ -252,6 +291,11 @@ var W = {
   actSender: null,
   actReceiver: null,
   actLoading: false,
+  challenge: null,
+  challengePrompt: "",
+  challengeCode: "",
+  challengeTag: "",
+  onboardingState: null,
   pendingSave: Promise.resolve(true),
   pendingCount: 0,
   saveHideTimer: null
@@ -276,7 +320,19 @@ function busyLine(text) {
   d.appendChild(sp); d.appendChild(el("span", null, text));
   return d;
 }
-function showMsg(text, isErr) { var m = $("msg"); m.textContent = text; m.className = isErr ? "msg err" : "msg"; m.hidden = false; window.scrollTo(0, 0); }
+function showMsg(text, isErr, focusMsg) {
+  var m = $("msg");
+  m.textContent = text;
+  m.className = isErr ? "msg err" : "msg";
+  m.setAttribute("role", isErr ? "alert" : "status");
+  m.hidden = false;
+  if (isErr && focusMsg) {
+    m.tabIndex = -1;
+    m.focus();
+  } else {
+    window.scrollTo(0, 0);
+  }
+}
 function hideMsg() { $("msg").hidden = true; }
 function hideConflictBanner() { var cb = $("conflict-bar"); if (cb) { cb.hidden = true; cb.textContent = ""; } }
 function isConfigConflict(r) { return !!(r && r.status === 409 && r.json && r.json.error === "config_conflict"); }
@@ -307,15 +363,15 @@ function showConflictBanner(message) {
 function handleConfigFailure(r, fallback, errEl, inputEl) {
   var text = errText(r, fallback);
   if (isConfigConflict(r)) {
-    if (errEl) setFieldError(errEl, inputEl, text);
+    if (errEl) setFieldError(errEl, inputEl, text, true);
     showConflictBanner(text);
     return;
   }
-  if (errEl) setFieldError(errEl, inputEl, text);
-  else showMsg(text, true);
+  if (errEl) setFieldError(errEl, inputEl, text, true);
+  else showMsg(text, true, true);
 }
 function errText(r, fallback) { return (r && r.json && (r.json.message || r.json.error)) || fallback; }
-function setFieldError(errEl, inputEl, text) {
+function setFieldError(errEl, inputEl, text, focusTarget) {
   if (!errEl) return;
   errEl.textContent = text || "";
   errEl.hidden = !text;
@@ -323,8 +379,43 @@ function setFieldError(errEl, inputEl, text) {
     if (text) inputEl.setAttribute("aria-invalid", "true");
     else inputEl.removeAttribute("aria-invalid");
   }
+  if (text && focusTarget) {
+    if (inputEl && typeof inputEl.focus === "function") {
+      inputEl.focus();
+    } else {
+      errEl.tabIndex = -1;
+      errEl.focus();
+    }
+  }
 }
 function authKindLabel(kind) { return kind === "bearer" ? "接続キー" : "ブラウザで承認"; }
+function connectionStateOf(a) {
+  if (!a) return "not_connected";
+  if (a.connectionState === "verified" || a.connectionState === "connected_unverified" || a.connectionState === "not_connected") {
+    return a.connectionState;
+  }
+  if (a.verifiedAt) return "verified";
+  if (a.connected || a.lastSeenAt || a.lastInitializeAt || a.lastReadAt || a.lastWriteAt) return "connected_unverified";
+  return "not_connected";
+}
+function connectionBadgeClass(state) {
+  if (state === "verified") return "badge ok";
+  if (state === "connected_unverified") return "badge warn";
+  return "badge ng";
+}
+function connectionBadgeLabel(state) {
+  if (state === "verified") return "確認済み";
+  if (state === "connected_unverified") return "接続済み・未確認";
+  return "未接続";
+}
+function renderActivityMeta(a) {
+  var grid = el("div", "meta-grid");
+  grid.appendChild(el("span", null, "最終通信: " + (a.lastSeenAt ? fmtTime(a.lastSeenAt) : "なし")));
+  if (a.lastInitializeAt) grid.appendChild(el("span", null, "初期化: " + fmtTime(a.lastInitializeAt)));
+  if (a.lastReadAt) grid.appendChild(el("span", null, "読み取り: " + fmtTime(a.lastReadAt)));
+  if (a.lastWriteAt) grid.appendChild(el("span", null, "書き込み: " + fmtTime(a.lastWriteAt)));
+  return grid;
+}
 function agentById(id) { if (!S || !S.agents) return null; for (var i = 0; i < S.agents.length; i++) if (S.agents[i].id === id) return S.agents[i]; return null; }
 function agentLabel(a) { return a.label || a.id; }
 function sectionTitle(name) {
@@ -482,6 +573,8 @@ function api(path, body, opts) {
       }
       return res;
     });
+  }, function () {
+    return { status: 0, networkError: true, json: { error: "network_error", message: "サーバーと通信できませんでした。通信状況を確認してもう一度お試しください。" } };
   });
 }
 function apiConfig(path, bodyOrFn) {
@@ -572,6 +665,7 @@ function mergeStatus(j) {
   if (j.migrationRequired !== undefined) S.migrationRequired = j.migrationRequired;
   if (j.onboarding !== undefined) S.onboarding = j.onboarding;
   S.onboardingCompleted = j.onboardingCompleted;
+  if (j.onboardingDismissed !== undefined) S.onboardingDismissed = j.onboardingDismissed;
   if (j.ownerSessionEpoch !== undefined) S.ownerSessionEpoch = j.ownerSessionEpoch;
   S.agents = (j.agents || []).map(function (a) {
     var prev = prevById[a.id];
@@ -583,7 +677,12 @@ function mergeStatus(j) {
       tokenEpoch: a.tokenEpoch,
       read: a.read,
       write: a.write,
+      connectionState: a.connectionState || connectionStateOf(a),
       lastSeenAt: a.lastSeenAt,
+      lastInitializeAt: a.lastInitializeAt || null,
+      lastReadAt: a.lastReadAt || null,
+      lastWriteAt: a.lastWriteAt || null,
+      verifiedAt: a.verifiedAt || null,
       connected: a.connected,
       sharedRecorded: prev ? !!prev.sharedRecorded : false,
       sharedLastAt: prev ? prev.sharedLastAt : null
@@ -637,8 +736,15 @@ function loadStatus(mode) {
     return r.json().then(function (j) { return mergeStatus(j); });
   });
 }
-function copyText(text, btn) {
-  function done() {
+function copyText(text, btn, feedbackEl) {
+  function clearFeedback() {
+    if (feedbackEl) {
+      feedbackEl.textContent = "";
+      feedbackEl.hidden = true;
+    }
+  }
+  function onSuccess() {
+    clearFeedback();
     if (!btn) return;
     var orig = btn.getAttribute("data-orig-label");
     if (!orig) { orig = btn.textContent; btn.setAttribute("data-orig-label", orig); }
@@ -650,8 +756,34 @@ function copyText(text, btn) {
       }
     }, 1600);
   }
-  if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(done, done); }
-  else { var ta = el("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); } catch (e) {} document.body.removeChild(ta); done(); }
+  function onFailure() {
+    var msg = "クリップボードへコピーできませんでした。上の枠の文字を手動で選択してコピーしてください。";
+    if (feedbackEl) {
+      feedbackEl.textContent = msg;
+      feedbackEl.className = "msg err copy-err";
+      feedbackEl.setAttribute("role", "alert");
+      feedbackEl.hidden = false;
+      feedbackEl.tabIndex = -1;
+      feedbackEl.focus();
+    } else {
+      showMsg(msg, true, true);
+    }
+  }
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(onSuccess, onFailure);
+    return;
+  }
+  var ta = el("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  var ok = false;
+  try { ok = !!document.execCommand("copy"); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  if (ok) onSuccess();
+  else onFailure();
 }
 function fmtTime(iso) { if (!iso) return "未接続"; var d = new Date(iso); return d.toLocaleString("ja-JP"); }
 
@@ -689,11 +821,16 @@ $("login-form").addEventListener("submit", function (ev) {
 });
 
 /* ---------- boot / mode ---------- */
+function isOnboardingEnteredAdmin() {
+  if (!S) return false;
+  if (S.onboardingDismissed === true || S.onboardingCompleted === true) return true;
+  return !!(S.onboarding && (S.onboarding.status === "completed" || S.onboarding.status === "skipped"));
+}
 function renderTopActions() {
   var ta = $("top-actions"); ta.textContent = "";
   if (!S) return;
   ta.className = "row-flex";
-  if (S.onboardingCompleted && !$("wizard").hidden) {
+  if (isOnboardingEnteredAdmin() && !$("wizard").hidden) {
     var backAdm = el("button", "btn-quiet", "設定と管理へ戻る"); backAdm.type = "button";
     backAdm.addEventListener("click", function () { hideMsg(); showAdmin(); });
     ta.appendChild(backAdm);
@@ -703,7 +840,7 @@ function renderTopActions() {
     withBusy(b, "サインアウト中…", function () {
       return api("/setup/logout", {}).then(function (r) {
         if (r.status !== 200 || !r.json) {
-          if (r.status !== 401) showMsg(errText(r, "サインアウトに失敗しました。ページを再読み込みしてからもう一度お試しください。"), true);
+          if (r.status !== 401) showMsg(errText(r, "サインアウトに失敗しました。ページを再読み込みしてからもう一度お試しください。"), true, true);
           return;
         }
         if (r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
@@ -725,7 +862,7 @@ function renderBoot() {
     stopPoll();
     return;
   }
-  if (S.onboardingCompleted) { showAdmin(); } else { showWizard(1); }
+  if (isOnboardingEnteredAdmin()) { showAdmin(); } else { showWizard(1); }
 }
 
 /* ---------- wizard ---------- */
@@ -745,16 +882,8 @@ function gotoStep(n) {
   else if (n === 2) { renderConnect(); startPoll("lite"); }
   else if (n === 3) { stopPoll(); initSections(); renderMatrix($("matrix-wrap")); syncPresetRadios(); }
   else if (n === 4) {
-    W.actLoading = true;
     renderAct();
-    startPoll("preview");
-    loadStatus("preview:" + W.actTarget).then(function () {
-      W.actLoading = false;
-      if (S && W.step === 4) updateActPreview();
-    }, function () {
-      W.actLoading = false;
-      if (S && W.step === 4) updateActPreview();
-    });
+    startPoll("onboarding");
   }
   window.scrollTo(0, 0);
 }
@@ -762,20 +891,56 @@ function startPoll(kind) {
   stopPoll();
   W.poll = setInterval(function () {
     if (W.pendingCount > 0) return;
-    var mode = kind === "lite" ? true : kind === "preview" ? "preview:" + W.actTarget : false;
-    loadStatus(mode).then(function () {
+    if (kind === "onboarding") {
+      pollOnboardingState();
+      return;
+    }
+    var mode = kind === "lite" ? true : false;
+    loadStatus(mode).then(function (loaded) {
       if (!S) return;
-      if (W.step === 2) updateBadges();
-      if (W.step === 4) { W.actLoading = false; updateActPreview(); }
+      if (W.step === 2) {
+        if (loaded) {
+          setFieldError($("step2-err"), null, "");
+          updateBadges();
+        } else {
+          showStep2RetryError();
+        }
+      }
+    }, function () {
+      if (W.step === 2) showStep2RetryError();
     });
   }, 3000);
 }
 function stopPoll() { if (W.poll) { clearInterval(W.poll); W.poll = null; } }
+function showStep2RetryError() {
+  var box = $("step2-err");
+  if (!box) return;
+  box.textContent = "";
+  box.appendChild(el("span", null, "接続状態の取得に失敗しました。"));
+  var retry = el("button", "btn-quiet", "再試行"); retry.type = "button"; retry.style.marginLeft = "10px";
+  retry.addEventListener("click", function () {
+    withBusy(retry, "確認中…", function () {
+      return loadStatus(true).then(function (ok) {
+        if (ok) { setFieldError(box, null, ""); updateBadges(); }
+      });
+    });
+  });
+  box.appendChild(retry);
+  box.hidden = false;
+}
 
 /* Step 1 */
-function isLockedAgent(a) { return !!(a && (a.connected || a.bearerConfigured)); }
+function isLockedAgent(a) { return !!(a && (connectionStateOf(a) !== "not_connected" || a.bearerConfigured)); }
+function updateStep1NextButton() {
+  var chosen = selectedAgents();
+  var nextBtn = $("to-step2");
+  if (nextBtn) nextBtn.disabled = chosen.length === 0;
+  if (chosen.length > 0) setFieldError($("step1-err"), null, "");
+}
 function renderStep1() {
   var list = $("preset-list"); list.textContent = "";
+  setFieldError($("custom-err"), $("custom-id"), "");
+  setFieldError($("step1-err"), null, "");
   PRESETS.forEach(function (p) {
     var existing = agentById(p.id);
     var locked = isLockedAgent(existing);
@@ -788,13 +953,20 @@ function renderStep1() {
     } else if (W.selected[p.id] !== undefined) {
       cb.checked = !!W.selected[p.id];
     } else {
-      cb.checked = true;
+      cb.checked = !!existing;
+      W.selected[p.id] = cb.checked;
     }
-    cb.addEventListener("change", function () { W.selected[p.id] = cb.checked; });
+    cb.addEventListener("change", function () {
+      W.selected[p.id] = cb.checked;
+      updateStep1NextButton();
+    });
     var span = el("span");
     span.appendChild(el("span", "t", p.label));
     span.appendChild(el("span", "tag", authKindLabel(p.kind)));
-    if (existing) span.appendChild(el("span", "tag", existing.connected ? "接続済み" : existing.bearerConfigured ? "キー発行済み" : "登録済み"));
+    if (existing) {
+      var st = connectionStateOf(existing);
+      span.appendChild(el("span", "tag", st !== "not_connected" ? connectionBadgeLabel(st) : existing.bearerConfigured ? "キー発行済み" : "登録済み"));
+    }
     lab.appendChild(cb); lab.appendChild(span); list.appendChild(lab);
   });
   S.agents.forEach(function (a) {
@@ -802,62 +974,79 @@ function renderStep1() {
     if (known) return;
     var locked = isLockedAgent(a);
     var lab = el("label", "checkcard");
-    var cb = document.createElement("input"); cb.type = "checkbox";
+    var cb = document.createElement("input"); cb.type = "checkbox"; cb.value = a.id;
     if (locked) {
       cb.checked = true;
       cb.disabled = true;
       W.selected[a.id] = true;
     } else {
-      cb.checked = W.selected[a.id] !== false;
-      cb.addEventListener("change", function () { W.selected[a.id] = cb.checked; });
+      if (W.selected[a.id] === undefined) W.selected[a.id] = true;
+      cb.checked = !!W.selected[a.id];
+      cb.addEventListener("change", function () {
+        W.selected[a.id] = cb.checked;
+        updateStep1NextButton();
+      });
     }
     var span = el("span");
     span.appendChild(el("span", "t", agentLabel(a)));
+    span.appendChild(el("span", "tag", "カスタム役割"));
     span.appendChild(el("span", "tag", authKindLabel(a.authKind)));
-    span.appendChild(el("span", "tag", a.connected ? "接続済み" : a.bearerConfigured ? "キー発行済み" : "登録済み"));
+    var st = connectionStateOf(a);
+    span.appendChild(el("span", "tag", st !== "not_connected" ? connectionBadgeLabel(st) : a.bearerConfigured ? "キー発行済み" : "登録済み"));
     lab.appendChild(cb); lab.appendChild(span); list.appendChild(lab);
   });
+  updateStep1NextButton();
 }
 function selectedAgents() {
   var out = [];
   PRESETS.forEach(function (p) {
     var a = agentById(p.id);
-    if (a && (isLockedAgent(a) || W.selected[p.id] !== false)) out.push(a);
-    else if (!a && W.selected[p.id] !== false) out.push({ id: p.id, label: p.label, authKind: p.kind, read: ["shared"], write: ["shared", "inbox"] });
+    if (a && (isLockedAgent(a) || W.selected[p.id] === true)) out.push(a);
+    else if (!a && W.selected[p.id] === true) out.push({ id: p.id, label: p.label, authKind: p.kind, read: [], write: [] });
   });
   S.agents.forEach(function (a) {
     if (PRESETS.some(function (p) { return p.id === a.id; })) return;
-    if (isLockedAgent(a) || W.selected[a.id] !== false) out.push(a);
+    if (isLockedAgent(a) || W.selected[a.id] === true) out.push(a);
   });
   return out;
 }
+$("custom-id").addEventListener("input", function () { setFieldError($("custom-err"), $("custom-id"), ""); });
 $("custom-add").addEventListener("click", function () {
-  var id = $("custom-id").value.trim(); var label = $("custom-label").value.trim(); var kind = $("custom-kind").value;
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) { showMsg("識別名は英小文字・数字・ハイフンで入力してください（例: cursor）。", true); return; }
+  var idInput = $("custom-id");
+  var id = idInput.value.trim(); var label = $("custom-label").value.trim(); var kind = $("custom-kind").value;
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) {
+    setFieldError($("custom-err"), idInput, "識別名は英小文字・数字・ハイフンで入力してください（例: cursor, reviewer）。", true);
+    return;
+  }
+  setFieldError($("custom-err"), idInput, "");
   withBusy($("custom-add"), "追加中…", function () {
     return runAfterQueue(function () {
       var item = { id: id, authKind: kind };
       if (label) item.label = label;
       return apiConfig("/setup/agents?lite=1", { add: item }).then(function (r) {
-        if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。"); return; }
+        if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。", $("custom-err"), idInput); return; }
         hideConflictBanner();
         W.selected[id] = true;
-        mergeStatus(r.json); $("custom-id").value = ""; $("custom-label").value = ""; renderStep1(); showMsg((label || id) + " を追加しました。");
+        mergeStatus(r.json); idInput.value = ""; $("custom-label").value = ""; renderStep1(); showMsg((label || id) + " を一覧に追加しました。");
       });
     });
   });
 });
 $("to-step2").addEventListener("click", function () {
   var chosen = selectedAgents();
-  if (chosen.length === 0) { showMsg("つなぐAIを1つ以上選んでください。", true); return; }
+  if (chosen.length === 0) {
+    setFieldError($("step1-err"), null, "つなぐAIまたはカスタム役割を1つ以上選んでください。", true);
+    return;
+  }
+  setFieldError($("step1-err"), null, "");
   var chosenMap = {};
   chosen.forEach(function (a) { chosenMap[a.id] = true; });
   var targets = chosen.filter(function (a) { return !agentById(a.id); });
   var removals = S.agents.filter(function (a) { return !chosenMap[a.id] && !isLockedAgent(a); }).map(function (a) { return a.id; });
   hideMsg();
   if (targets.length === 0 && removals.length === 0) { gotoStep(2); return; }
-  // Optimistic transition: update local state and move to Step 2 immediately
-  // (0ms perceived delay) while syncing additions/removals in one lite request.
+  // Optimistic transition: update local state (no permissions by default per spec §3.G)
+  // and move to Step 2 immediately while syncing in one lite request.
   var prevAgents = S.agents.slice();
   var prevKnown = (S.knownSections || []).slice();
   if (removals.length > 0) {
@@ -872,18 +1061,21 @@ $("to-step2").addEventListener("click", function () {
       authKind: a.authKind,
       bearerConfigured: false,
       tokenEpoch: 0,
-      read: ["shared"],
-      write: ["shared", "inbox"],
+      read: [],
+      write: [],
+      connectionState: "not_connected",
       lastSeenAt: null,
+      lastInitializeAt: null,
+      lastReadAt: null,
+      lastWriteAt: null,
+      verifiedAt: null,
       connected: false,
       sharedRecorded: false,
       sharedLastAt: null
     });
   });
-  ["shared", "inbox"].forEach(function (s) { if (S.knownSections.indexOf(s) < 0) S.knownSections.push(s); });
   ensureSectionEntries(S);
   initSections();
-  gotoStep(2);
   queueSave(function () {
     var reqBody = {};
     if (removals.length > 0) reqBody.remove = removals;
@@ -905,31 +1097,40 @@ $("to-step2").addEventListener("click", function () {
     initSections();
     gotoStep(1);
   });
+  gotoStep(2);
 });
 
 /* Step 2 */
 function renderConnect() {
   var wrap = $("connect-list"); wrap.textContent = "";
+  setFieldError($("step2-err"), null, "");
   var list = selectedAgents();
   if (list.length === 0) list = S.agents;
   list.forEach(function (item, idx) {
     var a = agentById(item.id) || item;
+    var state = connectionStateOf(a);
     var d = el("details", "agent"); if (idx === 0) d.open = true;
     var sum = el("summary");
     sum.appendChild(document.createTextNode(agentLabel(a)));
     sum.appendChild(el("span", "tag", authKindLabel(a.authKind)));
-    var badge = el("span", "badge " + (a.connected ? "ok" : "ng"), a.connected ? "接続済み" : "未接続");
+    var badge = el("span", connectionBadgeClass(state), connectionBadgeLabel(state));
     badge.setAttribute("data-badge", a.id); badge.style.marginLeft = "8px"; sum.appendChild(badge);
     d.appendChild(sum);
     var inner = el("div", "in");
+    var metaSlot = el("div"); metaSlot.setAttribute("data-meta", a.id);
+    metaSlot.appendChild(renderActivityMeta(a));
+    inner.appendChild(metaSlot);
     if (a.authKind === "bearer") buildBearerBlock(inner, a); else buildOAuthBlock(inner, a);
     d.appendChild(inner); wrap.appendChild(d);
   });
 }
 function updateBadges() {
   S.agents.forEach(function (a) {
+    var state = connectionStateOf(a);
     var b = document.querySelector('[data-badge="' + a.id + '"]');
-    if (b) { b.textContent = a.connected ? "接続済み" : "未接続"; b.className = "badge " + (a.connected ? "ok" : "ng"); }
+    if (b) { b.textContent = connectionBadgeLabel(state); b.className = connectionBadgeClass(state); }
+    var m = document.querySelector('[data-meta="' + a.id + '"]');
+    if (m) { m.textContent = ""; m.appendChild(renderActivityMeta(a)); }
   });
 }
 function buildOAuthBlock(inner, a) {
@@ -937,8 +1138,10 @@ function buildOAuthBlock(inner, a) {
   inner.appendChild(el("p", "kv", "このAI専用の接続URL（他のAIには使い回せません）"));
   var pre = el("pre", "code", url); inner.appendChild(pre);
   var btn = el("button", "btn-sub", "接続URLをコピー");
-  btn.type = "button"; btn.addEventListener("click", function () { copyText(url, btn); });
+  var copyErr = el("p", "msg err copy-err"); copyErr.hidden = true;
+  btn.type = "button"; btn.addEventListener("click", function () { copyText(url, btn, copyErr); });
   inner.appendChild(btn);
+  inner.appendChild(copyErr);
   var preset = null; PRESETS.forEach(function (p) { if (p.id === a.id) preset = p; });
   var steps = preset && preset.steps ? preset.steps : ["AIアプリのMCP接続設定を開く", "上の接続URLを貼り付けて追加する", "開いた画面で承認する"];
   var ol = el("ol", "howto");
@@ -972,16 +1175,23 @@ function snippetFor(a, token) {
   return "接続URL: " + url + "\\nAuthorization: Bearer " + token;
 }
 function issueToken(a, slot, triggerBtn) {
-  var guide = bearerGuideFor(a);
+  var live = agentById(a.id) || a;
+  var replaceExisting = !!live.bearerConfigured;
+  if (replaceExisting) {
+    if (!window.confirm(agentLabel(live) + " の接続キーを再発行しますか？現在設定されている接続はすぐ使えなくなります。")) return Promise.resolve();
+  }
+  var guide = bearerGuideFor(live);
   var issued = false;
   return withBusy(triggerBtn, "発行中…", function () {
     return runAfterQueue(function () {
       var rnd = new Uint8Array(32); crypto.getRandomValues(rnd);
       var b64 = btoa(String.fromCharCode.apply(null, rnd)).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
-      var token = "ctxb_" + a.id + "_" + b64;
+      var token = "ctxb_" + live.id + "_" + b64;
       return crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)).then(function (buf) {
         var hex = Array.prototype.map.call(new Uint8Array(buf), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
-        return apiConfig("/setup/token-hash?lite=1", { agentId: a.id, tokenSha256: hex }).then(function (r) {
+        var body = { agentId: live.id, tokenSha256: hex };
+        if (replaceExisting) body.replaceExisting = true;
+        return apiConfig("/setup/token-hash?lite=1", body).then(function (r) {
           if (r.status !== 200 || !r.json) { handleConfigFailure(r, "接続キーの登録に失敗しました。"); return; }
           hideConflictBanner();
           issued = true;
@@ -989,11 +1199,13 @@ function issueToken(a, slot, triggerBtn) {
           slot.textContent = "";
           slot.style.marginTop = "10px";
           slot.appendChild(el("p", "kv", guide.lead));
-          var snip = snippetFor(a, token);
+          var snip = snippetFor(live, token);
           var pre = el("pre", "code", snip); slot.appendChild(pre);
           var btn = el("button", "btn-sub", guide.copy); btn.type = "button";
-          btn.addEventListener("click", function () { copyText(snip, btn); });
+          var copyErr = el("p", "msg err copy-err"); copyErr.hidden = true;
+          btn.addEventListener("click", function () { copyText(snip, btn, copyErr); });
           slot.appendChild(btn);
+          slot.appendChild(copyErr);
         });
       });
     });
@@ -1117,23 +1329,20 @@ function buildMatrix(container, onSelectChange, draftSnapshot, newSecDefaultFn) 
 var wizardMatrix = null;
 function syncPresetRadios() {
   var wrap = $("matrix-wrap");
-  var isStandard = true;
-  var isCareful = true;
-  var hasOAuth = false;
+  var isStandard = S.agents.length > 0;
+  var isCareful = S.agents.length > 0;
   S.agents.forEach(function (a) {
-    if (a.authKind === "oauth") hasOAuth = true;
     var sh = wrap.querySelector('select[data-agent="' + a.id + '"][data-section="shared"]');
     var ib = wrap.querySelector('select[data-agent="' + a.id + '"][data-section="inbox"]');
     if (!sh || !ib) return;
     if (ib.value !== "write") { isStandard = false; isCareful = false; }
     if (sh.value !== "rw") isStandard = false;
-    var expectedCareful = a.authKind === "oauth" ? "r" : "rw";
-    if (sh.value !== expectedCareful) isCareful = false;
+    if (sh.value !== "r") isCareful = false;
   });
-  $("preset-radios").hidden = !hasOAuth;
+  $("preset-radios").hidden = S.agents.length === 0;
   document.querySelectorAll('input[name="preset"]').forEach(function (r) {
     if (r.value === "standard") r.checked = isStandard;
-    else if (r.value === "careful") r.checked = !isStandard && isCareful && hasOAuth;
+    else if (r.value === "careful") r.checked = !isStandard && isCareful;
   });
 }
 function renderMatrix(container, draftSnapshot, newSecDefaultFn) {
@@ -1147,9 +1356,10 @@ function applyPreset(kind) {
       var sel = wrap.querySelector('select[data-agent="' + a.id + '"][data-section="' + sec + '"]');
       if (!sel) return;
       if (sec === "inbox") sel.value = "write";
-      else if (sec === "shared") sel.value = kind === "careful" && a.authKind === "oauth" ? "r" : "rw";
+      else if (sec === "shared") sel.value = kind === "careful" ? "r" : "rw";
     });
   });
+  syncPresetRadios();
 }
 document.querySelectorAll('input[name="preset"]').forEach(function (r) {
   r.addEventListener("change", function () { applyPreset(r.value); });
@@ -1160,17 +1370,19 @@ function insertCustomSection(name) {
   if (ibIdx >= 0) W.sections.splice(ibIdx, 0, name);
   else W.sections.push(name);
 }
+$("new-section").addEventListener("input", function () { setFieldError($("new-section-err"), $("new-section"), ""); });
 $("add-section").addEventListener("click", function () {
-  var name = $("new-section").value.trim();
+  var inp = $("new-section");
+  var name = inp.value.trim();
   var err = validateNewSectionName(name);
-  if (err) { showMsg(err, true); return; }
+  if (err) { setFieldError($("new-section-err"), inp, err, true); return; }
+  setFieldError($("new-section-err"), inp, "");
   var snap = wizardMatrix ? wizardMatrix.collect() : null;
-  var carefulChecked = false;
-  document.querySelectorAll('input[name="preset"]').forEach(function (r) { if (r.value === "careful" && r.checked) carefulChecked = true; });
   insertCustomSection(name);
-  $("new-section").value = "";
+  inp.value = "";
   hideMsg();
-  renderMatrix($("matrix-wrap"), snap, function (a) { return carefulChecked && a.authKind === "oauth" ? "r" : "rw"; });
+  // Spec §3.G: new sections always start with no permissions for any AI.
+  renderMatrix($("matrix-wrap"), snap, function () { return "none"; });
   syncPresetRadios();
 });
 $("back-step2").addEventListener("click", function () { gotoStep(2); });
@@ -1178,6 +1390,7 @@ $("to-step4").addEventListener("click", function () {
   if (!wizardMatrix) return;
   var body = wizardMatrix.collect();
   hideMsg();
+  setFieldError($("step3-err"), null, "");
   var snapshot = S.agents.map(function (a) { return { id: a.id, read: a.read.slice(), write: a.write.slice() }; });
   var prevKnown = (S.knownSections || []).slice();
   body.agents.forEach(function (p) {
@@ -1187,11 +1400,10 @@ $("to-step4").addEventListener("click", function () {
   S.knownSections = body.knownSections.slice();
   ensureSectionEntries(S);
   initSections();
-  gotoStep(4);
   queueSave(function () {
     return apiConfig("/setup/config?lite=1", body).then(function (r) {
       if (r.status !== 200 || !r.json) {
-        handleConfigFailure(r, "共有の範囲を保存できませんでした。");
+        handleConfigFailure(r, "共有の範囲を保存できませんでした。", $("step3-err"), null);
         return false;
       }
       hideConflictBanner();
@@ -1208,39 +1420,96 @@ $("to-step4").addEventListener("click", function () {
     initSections();
     gotoStep(3);
   });
+  gotoStep(4);
 });
 
-/* ---------- wizard step 4: verification ---------- */
+/* ---------- wizard step 4: onboarding challenge verification ---------- */
 function setChip(key) {
   W.chip = key;
   var chips = $("chips").children;
   for (var i = 0; i < chips.length; i++) chips[i].setAttribute("aria-pressed", chips[i].getAttribute("data-chip") === key ? "true" : "false");
   $("tmpl").value = TEMPLATES[key].body;
-  updateActTexts();
+  updateStep4PromptsFromLocal();
 }
-function updateActTexts() {
-  var prefix = W.actTarget === "inbox"
-    ? "ctxbase の一時預かり（inbox）に次をメモしておいてください:\\n"
-    : "ctxbase に次を覚えておいてください:\\n";
-  $("act1-prompt").textContent = prefix + $("tmpl").value;
-  $("act2-prompt").textContent = TEMPLATES[W.chip].ask;
+function updateStep4PromptsFromLocal() {
+  if (W.challenge && W.challengeTag) {
+    var target = W.actTarget;
+    var secLabel = target === "shared"
+      ? "共有メモ（section: shared）"
+      : target === "inbox"
+        ? "一時預かり（section: inbox）"
+        : "メモ欄「" + target + "」（section: " + target + "）";
+    var body = ($("tmpl").value || "").trim();
+    var line = "確認コード " + W.challengeTag + " を省略せずそのまま remember に含めてください。";
+    $("act1-prompt").textContent = body
+      ? "ctxbase の " + secLabel + " に次を覚えておいてください。\\n" + line + "\\n\\n" + body + "\\n" + W.challengeTag
+      : "ctxbase の " + secLabel + " に接続確認の記録を1件残してください。\\n" + line + "\\n\\n接続確認メモ " + W.challengeTag;
+    $("act2-prompt").textContent = TEMPLATES[W.chip].ask + "（または確認コード " + W.challengeCode + " を検索して内容を教えてください）";
+  } else {
+    $("act1-prompt").textContent = "確認文を作成しています…";
+    $("act2-prompt").textContent = TEMPLATES[W.chip].ask;
+  }
 }
-$("tmpl").addEventListener("input", updateActTexts);
+$("tmpl").addEventListener("input", updateStep4PromptsFromLocal);
 function pickPreferredAgent(pool) {
-  for (var i = 0; i < pool.length; i++) if (pool[i].connected) return pool[i];
-  for (var j = 0; j < pool.length; j++) if (pool[j].bearerConfigured) return pool[j];
+  for (var i = 0; i < pool.length; i++) if (connectionStateOf(pool[i]) === "connected_unverified") return pool[i];
+  for (var j = 0; j < pool.length; j++) if (connectionStateOf(pool[j]) === "verified") return pool[j];
+  for (var k = 0; k < pool.length; k++) if (pool[k].bearerConfigured) return pool[k];
   return pool[0] || null;
 }
-function renderAct() {
-  var writers = S.agents.filter(function (a) { return a.write.indexOf("shared") >= 0; });
-  var target = writers.length > 0 ? "shared" : "inbox";
-  W.actTarget = target;
-  var sender = pickPreferredAgent(S.agents.filter(function (a) { return a.write.indexOf(target) >= 0; }));
-  var receiver = null;
-  if (target === "shared" && sender) {
-    receiver = pickPreferredAgent(S.agents.filter(function (a) { return a.id !== sender.id && a.read.indexOf("shared") >= 0; }));
+function writableSectionsForAgent(a) {
+  if (!a) return [];
+  var out = [];
+  if ((a.write || []).indexOf("shared") >= 0) out.push("shared");
+  (a.write || []).forEach(function (s) {
+    if (s !== "shared" && s !== "inbox" && out.indexOf(s) < 0) out.push(s);
+  });
+  if ((a.write || []).indexOf("inbox") >= 0) out.push("inbox");
+  return out;
+}
+function populateStep4Selectors() {
+  var senderSel = $("act-sender");
+  var sectionSel = $("act-section");
+  senderSel.textContent = "";
+  sectionSel.textContent = "";
+  var writableAgents = S.agents.filter(function (a) { return writableSectionsForAgent(a).length > 0; });
+  if (writableAgents.length === 0) {
+    var op0 = document.createElement("option"); op0.value = ""; op0.textContent = "書き込みできるAIがありません";
+    senderSel.appendChild(op0);
+    senderSel.disabled = true;
+    sectionSel.disabled = true;
+    W.actSender = null;
+    W.actTarget = "shared";
+    return false;
   }
-  W.actSender = sender; W.actReceiver = receiver;
+  senderSel.disabled = false;
+  sectionSel.disabled = false;
+  writableAgents.forEach(function (a) {
+    var op = document.createElement("option");
+    op.value = a.id;
+    op.textContent = agentLabel(a) + "（" + connectionBadgeLabel(connectionStateOf(a)) + "）";
+    senderSel.appendChild(op);
+  });
+  var chosenSender = (W.actSender && writableAgents.find(function (a) { return a.id === W.actSender.id; })) || pickPreferredAgent(writableAgents);
+  W.actSender = chosenSender;
+  senderSel.value = chosenSender.id;
+
+  var secs = writableSectionsForAgent(chosenSender);
+  secs.forEach(function (s) {
+    var op = document.createElement("option");
+    op.value = s;
+    op.textContent = sectionTitle(s);
+    sectionSel.appendChild(op);
+  });
+  if (secs.indexOf(W.actTarget) < 0) W.actTarget = secs[0];
+  sectionSel.value = W.actTarget;
+  return true;
+}
+function renderAct() {
+  setFieldError($("step4-err"), null, "");
+  setFieldError($("act1-copy-err"), null, "");
+  setFieldError($("act2-copy-err"), null, "");
+  setFieldError($("act3-copy-err"), null, "");
   var chips = $("chips"); chips.textContent = "";
   Object.keys(TEMPLATES).forEach(function (key) {
     var b = el("button", "chip", TEMPLATES[key].label); b.type = "button"; b.setAttribute("data-chip", key);
@@ -1249,64 +1518,326 @@ function renderAct() {
     chips.appendChild(b);
   });
   $("tmpl").value = TEMPLATES[W.chip].body;
-  $("act1-target").textContent = sender
-    ? agentLabel(sender) + " に下の文をコピーして送ってください。"
-    : "書き込めるAIがありません。前の画面に戻って共有の範囲を見直してください。";
-  if (target === "inbox") {
-    $("act2-desc").textContent = "一時預かりに送ったメモは上の枠で確認できます。どのAIからも読み出せないため、あなただけが内容を見て使えます。";
-    $("act2-prompt").hidden = true; $("act2-copy").hidden = true;
-  } else if (receiver) {
-    $("act2-desc").textContent = agentLabel(receiver) + " を開いて下の質問を送ってみてください。" + (sender ? agentLabel(sender) + " に伝えた内容をそのまま引き継いで答えます。" : "さきほど伝えた内容をそのまま引き継いで答えます。");
-    $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
-  } else if (sender) {
-    $("act2-desc").textContent = agentLabel(sender) + " で新しいチャットを開いて下の質問を送ってみてください。チャットを変えても伝えた内容を引き継いで答えます。";
-    $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
-  }
   $("act3-prompt").textContent = "ctxbase に次を覚えておいてください: APIキー sk-proj-1234567890abcdefghijklmnop";
-  updateActTexts();
-  updateActPreview();
-}
-function updateActPreview() {
-  if (!S || !S.sections) return;
-  var wrap = $("act1-preview");
-  var sec = null;
-  S.sections.forEach(function (s) { if (s.name === W.actTarget) sec = s; });
-  if (!sec || !sec.recent || sec.recent.length === 0) {
-    wrap.textContent = "";
-    if (W.actLoading) wrap.appendChild(busyLine("記録を確認しています…"));
-    else wrap.appendChild(el("p", "muted", "まだ記録はありません。AIに送ると数秒後にここへ表示されます。"));
+  var hasWriter = populateStep4Selectors();
+  if (!hasWriter) {
+    W.challenge = null; W.challengePrompt = ""; W.challengeCode = ""; W.challengeTag = "";
+    $("act1-target").textContent = "書き込み権限のあるAIがありません。前の画面に戻って共有の範囲を設定してください。";
+    $("act1-prompt").textContent = "";
+    $("act1-expiry").textContent = "";
+    $("act1-copy").disabled = true;
+    renderOnboardingUi();
     return;
   }
-  var e = sec.recent[0];
-  wrap.textContent = "";
-  wrap.appendChild(renderEntryCard(e));
-  wrap.appendChild(el("p", "muted", "どのAIがいつ書いたかはサーバーが自動で記録します。一度残した記録をAIが書き換えたり消したりすることはできません。"));
+  $("act1-copy").disabled = false;
+  createChallengeForSelection();
 }
-$("act1-copy").addEventListener("click", function () { copyText($("act1-prompt").textContent, $("act1-copy")); });
-$("act2-copy").addEventListener("click", function () { copyText($("act2-prompt").textContent, $("act2-copy")); });
-$("act3-copy").addEventListener("click", function () { copyText($("act3-prompt").textContent, $("act3-copy")); });
+function createChallengeForSelection(triggerBtn) {
+  if (!W.actSender || !W.actTarget) return Promise.resolve();
+  setFieldError($("step4-err"), null, "");
+  var loadingBox = $("act1-loading");
+  loadingBox.textContent = "";
+  loadingBox.appendChild(busyLine("今回の確認文を作成しています…"));
+  loadingBox.hidden = false;
+  var run = function () {
+    return runAfterQueue(function () {
+      if (W.step !== 4 || !W.actSender || !W.actTarget) {
+        loadingBox.hidden = true;
+        return;
+      }
+      return api("/setup/onboarding/challenge", {
+        senderAgentId: W.actSender.id,
+        targetSection: W.actTarget,
+        templateText: $("tmpl").value
+      }).then(function (r) {
+        loadingBox.hidden = true;
+        if (r.status !== 200 || !r.json) {
+          W.challenge = null; W.challengeCode = ""; W.challengeTag = "";
+          showStep4ErrorWithRetry(errText(r, "確認文の作成に失敗しました。"), function () { createChallengeForSelection(); });
+          renderOnboardingUi();
+          return;
+        }
+        W.challenge = r.json;
+        W.challengePrompt = r.json.promptText || "";
+        W.challengeCode = r.json.verificationCode || "";
+        W.challengeTag = r.json.verificationTag || "";
+        $("act1-prompt").textContent = W.challengePrompt;
+        $("act1-expiry").textContent = "有効期限: " + fmtTime(r.json.expiresAt);
+        $("act2-single-confirm").checked = false;
+        updateStep4PromptsFromLocal();
+        return pollOnboardingState();
+      });
+    });
+  };
+  return triggerBtn ? withBusy(triggerBtn, "作成中…", run) : run();
+}
+function showStep4ErrorWithRetry(message, retryFn) {
+  var box = $("step4-err");
+  box.textContent = "";
+  box.appendChild(el("span", null, message));
+  if (retryFn) {
+    var btn = el("button", "btn-quiet", "再試行"); btn.type = "button"; btn.style.marginLeft = "10px";
+    btn.addEventListener("click", function () { retryFn(); });
+    box.appendChild(btn);
+  }
+  box.hidden = false;
+  box.tabIndex = -1;
+  box.focus();
+}
+function pollOnboardingState(triggerBtn) {
+  var run = function () {
+    return fetch("/setup/onboarding").then(function (r) {
+      if (r.status === 401) {
+        return r.json().catch(function () { return null; }).then(function (j) {
+          if (j && j.error === "session_expired") handleSessionExpired({ status: 401, json: j });
+          else showStep4ErrorWithRetry("認証に失敗しました。ページを再読み込みしてサインインし直してください。");
+          return null;
+        });
+      }
+      if (!r.ok) {
+        return r.json().catch(function () { return null; }).then(function (j) {
+          showStep4ErrorWithRetry((j && (j.message || j.error)) || "確認状態の取得に失敗しました。", function () { pollOnboardingState(); });
+          return null;
+        });
+      }
+      return r.json().then(function (j) {
+        if (j && typeof j.csrfToken === "string" && j.csrfToken) currentCsrfToken = j.csrfToken;
+        W.onboardingState = j;
+        if (j && Array.isArray(j.agents) && S) {
+          S.agents = j.agents;
+        }
+        renderOnboardingUi();
+        return j;
+      });
+    }, function () {
+      showStep4ErrorWithRetry("サーバーと通信できませんでした。通信状況を確認して再試行してください。", function () { pollOnboardingState(); });
+      return null;
+    });
+  };
+  return triggerBtn ? withBusy(triggerBtn, "確認中…", run) : run();
+}
+function renderOnboardingUi() {
+  var st = W.onboardingState;
+  var ch = st && st.challenge ? st.challenge : null;
+  var allUnconnected = st ? !!st.allAgentsUnconnected : (S.agents.length === 0 || S.agents.every(function (a) { return connectionStateOf(a) === "not_connected"; }));
+  $("step4-unconnected-note").hidden = !allUnconnected;
+  $("exit-unconnected").hidden = !allUnconnected;
+  $("skip-finish").hidden = allUnconnected;
+
+  var sender = W.actSender ? (agentById(W.actSender.id) || W.actSender) : null;
+  var target = W.actTarget;
+  $("act1-target").textContent = sender
+    ? agentLabel(sender) + " に下の確認文をコピーして送ってください（" + sectionTitle(target) + " に書き込みます）。"
+    : "書き込み権限のあるAIがありません。前の画面に戻って共有の範囲を設定してください。";
+
+  var b1 = $("act1-badge");
+  var b2 = $("act2-badge");
+  var wrap = $("act1-preview");
+  wrap.textContent = "";
+
+  var writeConfirmed = !!(ch && ch.writeConfirmed);
+  var expired = !!(ch && ch.expired);
+  var readbackMode = ch ? ch.readbackMode : (target === "inbox" ? "not_required_inbox" : (W.challenge ? W.challenge.readbackMode : "single_agent_manual"));
+  var readbackConfirmed = !!(ch && ch.readbackConfirmed);
+  var receiverIds = ch && Array.isArray(ch.receiverAgentIds) ? ch.receiverAgentIds : (W.challenge && Array.isArray(W.challenge.receiverAgentIds) ? W.challenge.receiverAgentIds : []);
+  var receiver = receiverIds.length > 0 ? agentById(receiverIds[0]) : null;
+
+  if (expired) {
+    b1.className = "badge ng"; b1.textContent = "期限切れ";
+    var expBox = el("div", "msg err");
+    expBox.appendChild(el("p", "kv", "この確認文の有効期限が切れました。新しい確認文を作り直してもう一度送ってください。"));
+    var reBtn = el("button", "btn-sub", "新しい確認文を作る"); reBtn.type = "button";
+    reBtn.addEventListener("click", function () { createChallengeForSelection(reBtn); });
+    expBox.appendChild(reBtn);
+    wrap.appendChild(expBox);
+  } else if (writeConfirmed) {
+    b1.className = "badge ok";
+    b1.textContent = ch.writeMethod === "visual_fallback" ? "目視で確定済み" : "書き込み確認済み";
+    if (ch.writeEntry) {
+      wrap.appendChild(renderEntryCard(ch.writeEntry));
+    }
+    wrap.appendChild(el("p", "kv", ch.writeMethod === "visual_fallback"
+      ? "届いた記録を目視で確定しました。"
+      : "今回の確認コードと出所（" + senderNameFor(ch.senderAgentId) + "）で書き込みを確認しました。"));
+  } else {
+    b1.className = "badge warn"; b1.textContent = "書き込み待ち";
+    var cands = ch && Array.isArray(ch.fallbackCandidates) ? ch.fallbackCandidates : [];
+    if (cands.length > 0) {
+      wrap.appendChild(el("p", "kv", "確認コードを含まない新規記録が届いています。今回の確認で送った記録であれば、下のボタンで1クリック確定できます。"));
+      cands.forEach(function (cand) {
+        wrap.appendChild(renderEntryCard(cand));
+        var fbBtn = el("button", "btn-sub btn-fallback-confirm", "この記録が届いています（確認済みにする）");
+        fbBtn.type = "button";
+        fbBtn.style.marginBottom = "12px";
+        fbBtn.setAttribute("data-entry-id", cand.id);
+        fbBtn.addEventListener("click", function () {
+          setFieldError($("step4-err"), null, "");
+          withBusy(fbBtn, "確定中…", function () {
+            return api("/setup/onboarding/confirm-write", {
+              challengeId: ch.challengeId,
+              entryId: cand.id
+            }).then(function (r) {
+              if (r.status !== 200 || !r.json) {
+                showStep4ErrorWithRetry(errText(r, "記録の確定に失敗しました。"));
+                return;
+              }
+              W.onboardingState = r.json;
+              if (Array.isArray(r.json.agents)) S.agents = r.json.agents;
+              renderOnboardingUi();
+            });
+          });
+        });
+        wrap.appendChild(fbBtn);
+      });
+    } else {
+      wrap.appendChild(el("p", "muted", "まだ今回の確認文による記録は届いていません。AIに送ると数秒後にここへ反映されます。"));
+    }
+  }
+
+  var singleWrap = $("act2-single-wrap");
+  var singleChk = $("act2-single-confirm");
+  if (readbackMode === "not_required_inbox") {
+    b2.className = writeConfirmed ? "badge ok" : "badge ng";
+    b2.textContent = writeConfirmed ? "不要（書き込み確認済み）" : "読み戻し不要";
+    $("act2-desc").textContent = "一時預かりはどのAIからも読み取れない構造のため、書き込み確認だけで確認済みにできます（読み戻し不要）。";
+    $("act2-prompt").hidden = true; $("act2-copy").hidden = true; singleWrap.hidden = true;
+  } else if (readbackMode === "other_agent") {
+    b2.className = readbackConfirmed ? "badge ok" : "badge warn";
+    b2.textContent = readbackConfirmed ? "読み戻し確認済み" : "読み戻し待ち";
+    if (readbackConfirmed) {
+      var who = ch.readbackAgentId ? senderNameFor(ch.readbackAgentId) : "別のAI";
+      $("act2-desc").textContent = who + " からの読み戻しを確認しました。";
+    } else {
+      $("act2-desc").textContent = (receiver ? agentLabel(receiver) : "別のAI") + " を開いて下の質問文を送るか、共有メモの読み込み・確認コードの検索を行ってください。";
+    }
+    $("act2-prompt").hidden = false; $("act2-copy").hidden = false; singleWrap.hidden = true;
+  } else {
+    b2.className = readbackConfirmed ? "badge ok" : (writeConfirmed && singleChk.checked ? "badge ok" : "badge warn");
+    b2.textContent = readbackConfirmed ? "確認済み" : (writeConfirmed && singleChk.checked ? "手動確認済み" : "新しい会話で確認");
+    $("act2-desc").textContent = (sender ? agentLabel(sender) : "接続したAI") + " で新しい会話を開いて下の質問文を送り、記憶を読み戻せたことを確認してから下のチェックを入れてください。";
+    $("act2-prompt").hidden = false; $("act2-copy").hidden = false;
+    singleWrap.hidden = false;
+    singleChk.disabled = !writeConfirmed || expired;
+  }
+
+  var canComplete = !allUnconnected && !expired && writeConfirmed && (
+    readbackMode === "not_required_inbox" ||
+    readbackConfirmed ||
+    (readbackMode === "single_agent_manual" && singleChk.checked)
+  );
+  $("finish").disabled = !canComplete;
+}
+$("act-sender").addEventListener("change", function () {
+  var a = agentById($("act-sender").value);
+  if (!a) return;
+  W.actSender = a;
+  var secs = writableSectionsForAgent(a);
+  var secSel = $("act-section");
+  secSel.textContent = "";
+  secs.forEach(function (s) {
+    var op = document.createElement("option"); op.value = s; op.textContent = sectionTitle(s); secSel.appendChild(op);
+  });
+  W.actTarget = secs[0] || "shared";
+  secSel.value = W.actTarget;
+  createChallengeForSelection();
+});
+$("act-section").addEventListener("change", function () {
+  W.actTarget = $("act-section").value;
+  createChallengeForSelection();
+});
+$("act-refresh-challenge").addEventListener("click", function () { createChallengeForSelection($("act-refresh-challenge")); });
+$("act1-recheck").addEventListener("click", function () { pollOnboardingState($("act1-recheck")); });
+$("act2-single-confirm").addEventListener("change", renderOnboardingUi);
+$("act1-copy").addEventListener("click", function () { copyText($("act1-prompt").textContent, $("act1-copy"), $("act1-copy-err")); });
+$("act2-copy").addEventListener("click", function () { copyText($("act2-prompt").textContent, $("act2-copy"), $("act2-copy-err")); });
+$("act3-copy").addEventListener("click", function () { copyText($("act3-prompt").textContent, $("act3-copy"), $("act3-copy-err")); });
 $("back-step3").addEventListener("click", function () { gotoStep(3); });
-function finishWizard(btn) {
-  var other = btn === $("finish") ? $("skip-finish") : $("finish");
-  if (other) other.disabled = true;
+
+function completeOnboarding(btn) {
+  setFieldError($("step4-err"), null, "");
+  var ch = W.onboardingState && W.onboardingState.challenge ? W.onboardingState.challenge : null;
   withBusy(btn, "完了しています…", function () {
     return runAfterQueue(function () {
-      return apiConfig("/setup/config?lite=1", { onboardingCompleted: true }).then(function (r) {
-        if (r.status !== 200 || !r.json) { handleConfigFailure(r, "完了処理に失敗しました。"); return; }
+      var body = {};
+      if (ch && ch.challengeId) body.challengeId = ch.challengeId;
+      if ($("act2-single-confirm") && $("act2-single-confirm").checked) body.confirmSingleAgentReadback = true;
+      return apiConfig("/setup/onboarding/complete?lite=1", body).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          handleConfigFailure(r, "完了処理に失敗しました。", $("step4-err"), null);
+          return;
+        }
         hideConflictBanner();
         mergeStatus(r.json);
         hideMsg();
-        showMsg("セットアップが完了しました。これからの記録や過去ログの保管は自動で進むため、普段はこの画面を開く必要はありません。");
+        showMsg("確認を完了しました。これからの記録や過去ログの保管は自動で進みます。");
         showAdmin();
       });
     });
-  }).then(function () { if (other) other.disabled = false; }, function () { if (other) other.disabled = false; });
+  });
 }
-$("finish").addEventListener("click", function () { finishWizard($("finish")); });
-$("skip-finish").addEventListener("click", function () { finishWizard($("skip-finish")); });
+function skipOnboarding(btn, reason) {
+  setFieldError($("step4-err"), null, "");
+  withBusy(btn, "終了しています…", function () {
+    return runAfterQueue(function () {
+      return apiConfig("/setup/onboarding/skip?lite=1", { reason: reason }).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          handleConfigFailure(r, "終了処理に失敗しました。", $("step4-err"), null);
+          return;
+        }
+        hideConflictBanner();
+        mergeStatus(r.json);
+        hideMsg();
+        showMsg(reason === "unconnected_exit"
+          ? "未接続のまま初回セットアップを終了しました（未確認）。接続したあとで確認を実行できます。"
+          : "動作確認をスキップして管理画面へ移動しました（未確認）。いつでも確認を実行できます。");
+        showAdmin();
+      });
+    });
+  });
+}
+$("finish").addEventListener("click", function () { completeOnboarding($("finish")); });
+$("skip-finish").addEventListener("click", function () { skipOnboarding($("skip-finish"), "skipped"); });
+$("exit-unconnected").addEventListener("click", function () { skipOnboarding($("exit-unconnected"), "unconnected_exit"); });
 
 /* ---------- admin ---------- */
+function renderAdminOnboardingBanner() {
+  var c = $("adm-onboarding-banner");
+  if (!c) return;
+  c.textContent = "";
+  var ob = S && S.onboarding ? S.onboarding : null;
+  if (ob && ob.status === "skipped") {
+    c.hidden = false;
+    var row = el("div", "row-between");
+    var txt = el("div");
+    txt.appendChild(el("h2", null, "初回の動作確認は未完了です（スキップ済み）"));
+    txt.appendChild(el("p", "muted", "確認済みにはなっていません。AIをつないだら、最初の一往復を確認できます。"));
+    row.appendChild(txt);
+    var go = el("button", "btn-sub", "最初の一往復を確かめる"); go.type = "button";
+    go.addEventListener("click", function () { showWizard(4); });
+    row.appendChild(go);
+    c.appendChild(row);
+    return;
+  }
+  if (ob && ob.legacy) {
+    var hasUnverified = (S.agents || []).some(function (a) { return connectionStateOf(a) !== "verified"; });
+    if (hasUnverified) {
+      c.hidden = false;
+      var row2 = el("div", "row-between");
+      var txt2 = el("div");
+      txt2.appendChild(el("h2", null, "旧設定から移行済み（動作未確認のAIがあります）"));
+      txt2.appendChild(el("p", "muted", "過去の記録だけでは確認済みになりません。必要に応じて最初の一往復を確認できます。"));
+      row2.appendChild(txt2);
+      var go2 = el("button", "btn-quiet", "動作を確認する"); go2.type = "button";
+      go2.addEventListener("click", function () { showWizard(4); });
+      row2.appendChild(go2);
+      c.appendChild(row2);
+      return;
+    }
+  }
+  c.hidden = true;
+}
 function renderAllAdminSections() {
+  renderAdminOnboardingBanner();
   renderAdminProposals();
   renderAdminPreview();
   renderAdminAgents();
@@ -1382,24 +1913,26 @@ function renderAdminAgents() {
     c.appendChild(el("p", "muted", "登録されているAIはありません。"));
   }
   S.agents.forEach(function (a) {
+    var state = connectionStateOf(a);
     var box = el("div"); box.style.borderTop = "1px solid var(--divider)"; box.style.padding = "12px 0";
     var h = el("h3"); h.style.marginTop = "0";
     h.appendChild(document.createTextNode(agentLabel(a)));
     if (agentLabel(a) !== a.id) h.appendChild(el("span", "tag", a.id));
     h.appendChild(el("span", "tag", authKindLabel(a.authKind)));
-    var badge = el("span", "badge " + (a.connected ? "ok" : "ng"), a.connected ? "接続済み" : "未接続");
+    var badge = el("span", connectionBadgeClass(state), connectionBadgeLabel(state));
     badge.style.marginLeft = "8px"; h.appendChild(badge);
     box.appendChild(h);
-    box.appendChild(el("p", "kv muted", "最終接続: " + fmtTime(a.lastSeenAt)));
+    box.appendChild(renderActivityMeta(a));
     var row = el("div", "row-flex"); row.style.marginTop = "8px";
     var slot = el("div"); slot.setAttribute("data-snippet", a.id);
+    var copyErr = el("p", "msg err copy-err"); copyErr.hidden = true;
     if (a.authKind === "bearer") {
       var re = el("button", "btn-quiet", a.bearerConfigured ? "接続キーを再発行" : "接続キーを発行"); re.type = "button";
       re.addEventListener("click", function () { issueToken(a, slot, re); });
       row.appendChild(re);
     } else {
       var urlBtn = el("button", "btn-quiet", "接続URLをコピー"); urlBtn.type = "button";
-      urlBtn.addEventListener("click", function () { copyText(ORIGIN + "/mcp/" + a.id, urlBtn); });
+      urlBtn.addEventListener("click", function () { copyText(ORIGIN + "/mcp/" + a.id, urlBtn, copyErr); });
       row.appendChild(urlBtn);
     }
     var rv = el("button", "btn-danger", "接続を無効にする"); rv.type = "button";
@@ -1430,37 +1963,40 @@ function renderAdminAgents() {
       });
     });
     row.appendChild(del);
-    box.appendChild(row); box.appendChild(slot);
+    box.appendChild(row); box.appendChild(copyErr); box.appendChild(slot);
     c.appendChild(box);
   });
   var addDet = el("details", "agent"); addDet.style.margin = "8px 0 0";
   if (S.agents.length === 0) addDet.open = true;
-  addDet.appendChild(el("summary", null, "AIを追加する"));
+  addDet.appendChild(el("summary", null, "AIやカスタム役割を追加する"));
   var addIn = el("div", "in");
   var row2 = el("div", "row-flex"); row2.style.marginTop = "8px";
-  var idIn = document.createElement("input"); idIn.type = "text"; idIn.placeholder = "識別名（例: cursor）"; idIn.setAttribute("aria-label", "追加するAIの識別名"); idIn.style.maxWidth = "200px";
-  var labelIn = document.createElement("input"); labelIn.type = "text"; labelIn.placeholder = "表示名（省略可）"; labelIn.setAttribute("aria-label", "表示名（省略可）"); labelIn.style.maxWidth = "200px";
+  var idIn = document.createElement("input"); idIn.type = "text"; idIn.placeholder = "識別名（例: cursor, reviewer）"; idIn.setAttribute("aria-label", "追加するAIの識別名"); idIn.style.maxWidth = "220px";
+  var labelIn = document.createElement("input"); labelIn.type = "text"; labelIn.placeholder = "表示名（省略可）"; labelIn.setAttribute("aria-label", "表示名（省略可）"); labelIn.style.maxWidth = "220px";
   var kindSel = document.createElement("select"); kindSel.setAttribute("aria-label", "接続方式");
-  [["oauth", "ブラウザで承認（チャットアプリ用）"], ["bearer", "接続キー（CLI・エディタ用）"]].forEach(function (o) { var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; kindSel.appendChild(op); });
+  [["oauth", "ブラウザで承認"], ["bearer", "接続キー"]].forEach(function (o) { var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; kindSel.appendChild(op); });
   var addBtn = el("button", "btn-sub", "追加する"); addBtn.type = "button";
+  var addErr = el("p", "msg err"); addErr.setAttribute("role", "alert"); addErr.hidden = true; addErr.style.margin = "10px 0 0";
+  idIn.addEventListener("input", function () { setFieldError(addErr, idIn, ""); });
   addBtn.addEventListener("click", function () {
     var id = idIn.value.trim();
     var label = labelIn.value.trim();
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) { showMsg("識別名は英小文字・数字・ハイフンで入力してください（例: cursor）。", true); return; }
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) { setFieldError(addErr, idIn, "識別名は英小文字・数字・ハイフンで入力してください（例: cursor, reviewer）。", true); return; }
+    setFieldError(addErr, idIn, "");
     withBusy(addBtn, "追加中…", function () {
       return runAfterQueue(function () {
         var item = { id: id, authKind: kindSel.value };
         if (label) item.label = label;
         return apiConfig("/setup/agents?lite=1", { add: item }).then(function (r) {
-          if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。"); return; }
+          if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。", addErr, idIn); return; }
           hideConflictBanner();
-          mergeStatus(r.json); showMsg((label || id) + " を追加しました。"); renderAllAdminSections();
+          mergeStatus(r.json); showMsg((label || id) + " を追加しました（権限なし）。下の表で共有の範囲を設定してください。"); renderAllAdminSections();
         });
       });
     });
   });
   row2.appendChild(idIn); row2.appendChild(labelIn); row2.appendChild(kindSel); row2.appendChild(addBtn);
-  addIn.appendChild(row2); addDet.appendChild(addIn); c.appendChild(addDet);
+  addIn.appendChild(row2); addIn.appendChild(addErr); addDet.appendChild(addIn); c.appendChild(addDet);
 }
 var adminMatrix = null;
 function renderAdminMatrix() {
@@ -1475,17 +2011,21 @@ function renderAdminMatrix() {
   var secRow = el("div", "row-flex"); secRow.style.marginTop = "8px";
   var secInput = document.createElement("input"); secInput.type = "text"; secInput.placeholder = "例: work"; secInput.setAttribute("aria-label", "新しいメモ欄の名前"); secInput.style.maxWidth = "220px";
   var secBtn = el("button", "btn-sub", "メモ欄を追加する"); secBtn.type = "button";
+  var secErr = el("p", "msg err"); secErr.setAttribute("role", "alert"); secErr.hidden = true; secErr.style.margin = "10px 0 0";
+  secInput.addEventListener("input", function () { setFieldError(secErr, secInput, ""); });
   secBtn.addEventListener("click", function () {
     var name = secInput.value.trim();
     var err = validateNewSectionName(name);
-    if (err) { showMsg(err, true); return; }
+    if (err) { setFieldError(secErr, secInput, err, true); return; }
+    setFieldError(secErr, secInput, "");
     var snap = adminMatrix ? adminMatrix.collect() : null;
     insertCustomSection(name);
     secInput.value = "";
     hideMsg();
-    adminMatrix = buildMatrix(wrap, null, snap, function () { return "rw"; });
+    // Spec §3.G: new sections always start with no permissions for any AI.
+    adminMatrix = buildMatrix(wrap, null, snap, function () { return "none"; });
   });
-  secRow.appendChild(secInput); secRow.appendChild(secBtn); secIn.appendChild(secRow); secDet.appendChild(secIn);
+  secRow.appendChild(secInput); secRow.appendChild(secBtn); secIn.appendChild(secRow); secIn.appendChild(secErr); secDet.appendChild(secIn);
   c.appendChild(secDet);
 
   var hasPendingProposal = !S.lite && (S.proposals || []).length > 0;
@@ -1760,7 +2300,9 @@ function renderAdminProposals() {
   var extDl = el("dl", "spec-grid"); extDl.id = "prop-ext-grid";
   extIn.appendChild(extDl);
   var promptBtn = el("button", "btn-sub", "AIへの依頼文をコピー"); promptBtn.id = "prop-prompt-btn"; promptBtn.type = "button";
+  var promptCopyErr = el("p", "msg err copy-err"); promptCopyErr.hidden = true;
   extIn.appendChild(promptBtn);
+  extIn.appendChild(promptCopyErr);
   var jsonField = el("div", "field"); jsonField.style.marginTop = "12px";
   var jsonLab = el("label", "fl", "AIが返したJSONを貼り付け"); jsonLab.htmlFor = "prop-draft-ta";
   jsonField.appendChild(jsonLab);
@@ -1895,8 +2437,8 @@ function renderAdminProposals() {
     setFieldError(previewErr, null, "");
     withBusy(promptBtn, "作成中…", function () {
       return api("/setup/proposals/prompt", { section: sec.name, snapshotId: pv.snapshotId }).then(function (r) {
-        if (r.status !== 200 || !r.json) { setFieldError(previewErr, null, errText(r, "依頼文の作成に失敗しました。")); return; }
-        copyText(r.json.prompt, promptBtn);
+        if (r.status !== 200 || !r.json) { setFieldError(previewErr, null, errText(r, "依頼文の作成に失敗しました。"), true); return; }
+        copyText(r.json.prompt, promptBtn, promptCopyErr);
       });
     });
   });
@@ -2006,36 +2548,6 @@ function renderAdminHeader() {
     });
   });
   body.appendChild(save);
-  det.appendChild(body);
-  c.appendChild(det);
-}
-function renderAdminSessions() {
-  var c = $("adm-sessions"); var keepOpen = wasFoldOpen(c); c.textContent = "";
-  var det = el("details", "fold"); det.open = keepOpen;
-  det.appendChild(el("summary", null, "ブラウザのサインイン管理"));
-  var body = el("div", "fold-in");
-  var revAll = el("button", "btn-danger", "すべてのブラウザをサインアウト");
-  revAll.id = "revoke-all-sessions";
-  revAll.type = "button";
-  revAll.addEventListener("click", function () {
-    if (!window.confirm("このブラウザを含むすべてのサインイン済みブラウザをサインアウトしますか？再度開くにはオーナートークンが必要です。")) return;
-    withBusy(revAll, "処理中…", function () {
-      return runAfterQueue(function () {
-        return apiConfig("/setup/session/revoke-all", {}).then(function (r) {
-          if (r.status !== 200 || !r.json) {
-            if (r.status !== 401) handleConfigFailure(r, "すべてのブラウザのサインアウトに失敗しました。");
-            return;
-          }
-          if (r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
-          S = null; currentConfigVersion = null; currentCsrfToken = null; savedDrafts = null;
-          hideConflictBanner();
-          renderBoot();
-          showMsg("すべてのブラウザをサインアウトしました。もう一度オーナートークンで開いてください。");
-        });
-      });
-    });
-  });
-  body.appendChild(revAll);
   det.appendChild(body);
   c.appendChild(det);
 }

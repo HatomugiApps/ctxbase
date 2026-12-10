@@ -125,16 +125,31 @@ function toolText(text: string, isError = false): Record<string, unknown> {
   return { content: [{ type: "text", text }], isError };
 }
 
+export type McpActivityEvent =
+  | { kind: "initialize"; agent: AgentIdentity }
+  | { kind: "tools_list"; agent: AgentIdentity }
+  | { kind: "read_context"; agent: AgentIdentity; sections: string[] }
+  | { kind: "remember"; agent: AgentIdentity; section: string; entryId: string; at: string; text: string }
+  | { kind: "search"; agent: AgentIdentity; query: string; hitSections: string[]; hitEntryIds: string[] };
+
 async function callTool(
   service: MemoryService,
   agent: AgentIdentity,
   name: string,
   args: Record<string, unknown>,
+  onEvent?: (event: McpActivityEvent) => Promise<void> | void,
 ): Promise<Record<string, unknown>> {
   try {
     switch (name) {
       case "read_context": {
         const res = await service.readContext(agent);
+        if (onEvent) {
+          try {
+            await onEvent({ kind: "read_context", agent, sections: res.sections });
+          } catch {
+            // internal activity hook must never fail a successful tool response
+          }
+        }
         return toolText(res.text);
       }
       case "remember": {
@@ -147,6 +162,20 @@ async function callTool(
           return toolText("[invalid_argument] text は文字列で指定してください。", true);
         }
         const res = await service.remember(agent, args.section, args.text);
+        if (onEvent) {
+          try {
+            await onEvent({
+              kind: "remember",
+              agent,
+              section: res.section,
+              entryId: res.id,
+              at: res.at,
+              text: args.text,
+            });
+          } catch {
+            // internal activity hook must never fail a successful tool response
+          }
+        }
         return toolText(
           `追記しました（section: ${res.section}, at: ${res.at}, id: ${res.id}, op: ${res.operationId}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
         );
@@ -156,6 +185,23 @@ async function callTool(
           return toolText("[invalid_argument] query は文字列で指定してください。", true);
         }
         const res = await service.search(agent, args.query);
+        if (onEvent) {
+          try {
+            const hitSections = [...new Set(res.hits.map((h) => h.section))];
+            const hitEntryIds = res.hits
+              .map((h) => h.entry.id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0);
+            await onEvent({
+              kind: "search",
+              agent,
+              query: args.query,
+              hitSections,
+              hitEntryIds,
+            });
+          } catch {
+            // internal activity hook must never fail a successful tool response
+          }
+        }
         return toolText(res.text);
       }
       default:
@@ -181,6 +227,8 @@ export interface HandleMcpOptions {
   parsedBody?: unknown;
   /** Request ID for correlation in error data. */
   requestId?: string;
+  /** Internal callback invoked only after a successful MCP method or tool call. */
+  onEvent?: (event: McpActivityEvent) => Promise<void> | void;
 }
 
 export async function handleMcp(
@@ -240,6 +288,13 @@ export async function handleMcp(
   switch (body.method) {
     case "initialize": {
       const protocolVersion = negotiateProtocolVersion(params.protocolVersion);
+      if (opts.onEvent) {
+        try {
+          await opts.onEvent({ kind: "initialize", agent });
+        } catch {
+          // best effort
+        }
+      }
       return rpcResult(id, {
         protocolVersion,
         capabilities: { tools: { listChanged: false } },
@@ -252,6 +307,13 @@ export async function handleMcp(
     case "ping":
       return rpcResult(id, {});
     case "tools/list":
+      if (opts.onEvent) {
+        try {
+          await opts.onEvent({ kind: "tools_list", agent });
+        } catch {
+          // best effort
+        }
+      }
       return rpcResult(id, { tools: TOOLS });
     case "tools/call": {
       if (typeof params.name !== "string" || params.name.length === 0) {
@@ -262,7 +324,7 @@ export async function handleMcp(
       }
       const args = (params.arguments ?? {}) as Record<string, unknown>;
       try {
-        const result = await callTool(service, agent, params.name, args);
+        const result = await callTool(service, agent, params.name, args, opts.onEvent);
         return rpcResult(id, result);
       } catch (err) {
         if (

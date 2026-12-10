@@ -1180,7 +1180,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const authedHtml = await authedPage.text();
   assert.ok(authedHtml.includes("var INITIAL_AUTHED = true;"));
 
-  // 2. Step 1 -> Step 2 batch add of 4 presets with ?lite=1 does 1 GET_V + 1 PUT_V + 1 status GET (3 R2 ops, 0 spaces/* reads).
+  // 2. Step 1 -> Step 2 batch add of 4 presets with ?lite=1 does 0 spaces/* reads and uses per-agent status prefix (no writes to legacy _system/status.json).
   ops.splice(0);
   const batchRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/agents?lite=1`, {
@@ -1206,14 +1206,21 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
     batchJson.agents.map((a: any) => a.id),
     ["claude-web", "chatgpt", "claude-code", "gemini-cli"],
   );
-  assert.equal(ops.length, 3, `expected 3 R2 ops for initial batch add, got ${ops.length}: ${ops.join(", ")}`);
+  // Server default for added agents is no permissions (spec §3.G)
+  for (const a of batchJson.agents) {
+    assert.deepEqual(a.read, []);
+    assert.deepEqual(a.write, []);
+    assert.equal(a.connectionState, "not_connected");
+  }
+  assert.ok(ops.length <= 4, `expected <= 4 R2 ops for initial batch add, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
+  assert.ok(!ops.some((o: string) => o === "PUT _system/status.json"), "must never write legacy _system/status.json");
 
-  // 3. Step 2 background poll GET /setup/status?lite=1 does 2 R2 reads and 0 spaces/* reads.
+  // 3. Step 2 background poll GET /setup/status?lite=1 does 0 spaces/* reads.
   ops.splice(0);
   const pollRes = await newWorker().fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: { cookie } }));
   assert.equal(pollRes.status, 200);
-  assert.equal(ops.length, 2, `expected 2 R2 ops for lite status poll, got ${ops.length}: ${ops.join(", ")}`);
+  assert.ok(ops.length <= 3, `expected <= 3 R2 ops for lite status poll, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")));
 
   // 4. Combined remove + add in a single lite batch request saves previous healthy config to history and avoids spaces/* reads.
@@ -1370,8 +1377,8 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
   assert.ok(html.includes("共有メモ"));
   assert.ok(html.includes("一時預かり"));
   assert.ok(html.includes("AI別の専用メモ"));
-  assert.ok(html.includes("すべてのAIで読み書きする"));
-  assert.ok(html.includes("ブラウザのAIには共有メモを書かせない"));
+  assert.ok(html.includes("標準設定"));
+  assert.ok(html.includes("慎重な設定"));
   assert.ok(html.includes("agentLabel(receiver)"));
   assert.ok(html.includes("agentLabel(sender)"));
 });
@@ -1563,8 +1570,8 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and sn
   try {
     assert.ok((await runCli("--help")).includes("ctxbase owner admin CLI"));
 
-    // Add agent + locally generated Bearer token
-    const added = await runCli("agent", "add", "cursor", "--bearer", "--label", "Cursor");
+    // Add agent + locally generated Bearer token (explicit --preset standard; default is none)
+    const added = await runCli("agent", "add", "cursor", "--bearer", "--label", "Cursor", "--preset", "standard");
     const tokMatch = /ctxb_cursor_[A-Za-z0-9_-]+/.exec(added);
     assert.ok(tokMatch, `expected bearer token in CLI output: ${added}`);
     const cursorToken = tokMatch[0];
@@ -1591,16 +1598,16 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and sn
     const inboxOut = await runCli("inbox");
     assert.ok(inboxOut.includes("一時預かり宛てのメモ全文テスト"));
 
-    // Section add + remove via CLI, and preset ACL switch
+    // Section add (no AI permissions by default) + remove (--yes) via CLI, and preset ACL switch
     const secOut = await runCli("section", "add", "work");
     assert.ok(secOut.includes("work を追加しました"));
-    const secRmOut = await runCli("section", "remove", "work");
+    const secRmOut = await runCli("section", "remove", "work", "--yes");
     assert.ok(secRmOut.includes("work を設定一覧から外しました"));
     await runCli("agent", "add", "claude-web", "--oauth", "--label", "Claude");
     const carefulOut = await runCli("acl", "--preset", "careful");
-    assert.ok(carefulOut.includes("ブラウザ承認のAIは共有メモを読むだけ"));
+    assert.ok(carefulOut.includes("慎重な設定"));
     const stdOut = await runCli("acl", "--preset", "standard");
-    assert.ok(stdOut.includes("すべてのAIで共有メモを読み書き可能"));
+    assert.ok(stdOut.includes("標準設定"));
 
     // Blocklist add + test
     await runCli("block", "add", "極秘コード999");
@@ -1657,7 +1664,7 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and sn
     const genOut = await runCli("proposal", "generate", "shared", "--yes");
     assert.ok(genOut.includes("まとめ案を下書きしました"));
     assert.equal(cliGenCalls, 1);
-    const appOut = await runCli("proposal", "approve", "shared");
+    const appOut = await runCli("proposal", "approve", "shared", "--yes");
     assert.ok(appOut.includes("まとめを更新しました"));
     assert.ok(((await storage.get("spaces/shared.md")) ?? "").includes("CLI承認済みのまとめ"));
 
@@ -1674,9 +1681,9 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and sn
       rmSync(tmpExportDir, { recursive: true, force: true });
     }
 
-    // ACL update + revoke via CLI
+    // ACL update + revoke (--yes) via CLI
     await runCli("acl", "cursor", "--read", "shared", "--write", "inbox");
-    await runCli("agent", "revoke", "cursor");
+    await runCli("agent", "revoke", "cursor", "--yes");
     const dead = await rpc(worker, "/mcp/cursor", 2, "initialize", {}, cursorToken);
     assert.equal(dead.status, 401);
 

@@ -1,6 +1,8 @@
 // Operator state in R2: `_system/config.json` (strict schema v2 with CAS and
 // 5-generation history), `_system/config-history/<operation-id>.json`,
-// `_system/config-quarantine/<operation-id>.json`, and `_system/status.json`.
+// `_system/config-quarantine/<operation-id>.json`, and per-agent connection
+// status under `_system/agent-status/<agent-id>.json` (1 agent = 1 file with
+// short CAS retries; legacy `_system/status.json` is read-only fallback).
 //
 // Invariants (spec §3.D):
 // - Never coerce broken JSON, invalid v2 schemas, out-of-range limits, or
@@ -16,21 +18,28 @@ import {
   CONFIG_HISTORY_LIMIT,
   ConfigConflictError,
   ConfigInvalidError,
+  SYSTEM_AGENT_STATUS_PREFIX,
   SYSTEM_CONFIG_HISTORY_PREFIX,
   SYSTEM_CONFIG_KEY,
   SYSTEM_STATUS_KEY,
   ValidationError,
+  agentStatusKey,
   configHistoryKey,
   configQuarantineKey,
+  isValidAgentId,
+  parseAgentStatusKey,
   parseStoredConfigJson,
   validateSystemConfigV2,
+  type AgentStatusRecord,
   type StoragePort,
   type SystemConfig,
   type SystemConfigV2,
 } from "../core/index.js";
 
+export type AgentActivityKind = "seen" | "initialize" | "read" | "write";
+
 export interface SystemStatus {
-  agents: Record<string, { lastSeenAt?: string }>;
+  agents: Record<string, AgentStatusRecord>;
 }
 
 export interface LoadedStoredConfig {
@@ -428,35 +437,223 @@ export class SystemStore {
     return { config: validated, version: nextVersion, quarantineKey, operationId };
   }
 
-  async loadStatus(): Promise<SystemStatus> {
-    const raw = await this.storage.get(SYSTEM_STATUS_KEY);
-    if (raw === null) return { agents: {} };
+  private parseAgentStatusJson(agentId: string, raw: string | null): AgentStatusRecord | null {
+    if (raw === null) return null;
     try {
-      const parsed = JSON.parse(raw) as SystemStatus;
-      if (typeof parsed !== "object" || parsed === null || typeof parsed.agents !== "object" || parsed.agents === null) {
-        return { agents: {} };
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+      const rec: AgentStatusRecord = { schemaVersion: 1, agentId };
+      if (typeof parsed.lastSeenAt === "string" && parsed.lastSeenAt) rec.lastSeenAt = parsed.lastSeenAt;
+      if (typeof parsed.lastInitializeAt === "string" && parsed.lastInitializeAt) {
+        rec.lastInitializeAt = parsed.lastInitializeAt;
       }
-      return parsed;
+      if (typeof parsed.lastReadAt === "string" && parsed.lastReadAt) rec.lastReadAt = parsed.lastReadAt;
+      if (typeof parsed.lastWriteAt === "string" && parsed.lastWriteAt) rec.lastWriteAt = parsed.lastWriteAt;
+      if (typeof parsed.verifiedAt === "string" && parsed.verifiedAt) rec.verifiedAt = parsed.verifiedAt;
+      if (typeof parsed.verifiedChallengeId === "string" && parsed.verifiedChallengeId) {
+        rec.verifiedChallengeId = parsed.verifiedChallengeId;
+      }
+      return rec;
     } catch {
-      return { agents: {} };
+      return null;
+    }
+  }
+
+  private async loadLegacyStatusMap(): Promise<Record<string, { lastSeenAt?: string }>> {
+    const raw = await this.storage.get(SYSTEM_STATUS_KEY);
+    if (raw === null) return {};
+    try {
+      const parsed = JSON.parse(raw) as { agents?: unknown };
+      if (typeof parsed !== "object" || parsed === null || typeof parsed.agents !== "object" || parsed.agents === null) {
+        return {};
+      }
+      return parsed.agents as Record<string, { lastSeenAt?: string }>;
+    } catch {
+      return {};
     }
   }
 
   /**
-   * Record a successful MCP contact for connection detection in the GUI.
-   * Throttled: at most one status write per agent per minute, so steady
-   * traffic costs ~zero extra R2 writes. Never throws — losing a heartbeat
-   * must not fail the request that triggered it.
+   * Load per-agent connection statuses from `_system/agent-status/<agent-id>.json`.
+   * Falls back read-only to legacy `_system/status.json` for agents that have not
+   * yet communicated since migration (never promoting legacy lastSeenAt to verified).
+   */
+  async loadStatus(): Promise<SystemStatus> {
+    const [keys, legacyAgents] = await Promise.all([
+      this.storage.list(SYSTEM_AGENT_STATUS_PREFIX),
+      this.loadLegacyStatusMap(),
+    ]);
+    const agents: Record<string, AgentStatusRecord> = {};
+
+    for (const [id, entry] of Object.entries(legacyAgents)) {
+      if (!isValidAgentId(id)) continue;
+      if (entry && typeof entry.lastSeenAt === "string" && entry.lastSeenAt) {
+        agents[id] = {
+          schemaVersion: 1,
+          agentId: id,
+          lastSeenAt: entry.lastSeenAt,
+        };
+      }
+    }
+
+    const loaded = await Promise.all(
+      keys.map(async (key) => {
+        const id = parseAgentStatusKey(key);
+        if (!id) return null;
+        const raw = await this.storage.get(key);
+        return this.parseAgentStatusJson(id, raw);
+      }),
+    );
+
+    for (const rec of loaded) {
+      if (!rec) continue;
+      const legacy = agents[rec.agentId];
+      if (legacy?.lastSeenAt && (!rec.lastSeenAt || legacy.lastSeenAt > rec.lastSeenAt)) {
+        rec.lastSeenAt = legacy.lastSeenAt;
+      }
+      agents[rec.agentId] = rec;
+    }
+
+    return { agents };
+  }
+
+  async loadAgentStatus(agentId: string): Promise<AgentStatusRecord | null> {
+    if (!isValidAgentId(agentId)) return null;
+    const raw = await this.storage.get(agentStatusKey(agentId));
+    const rec = this.parseAgentStatusJson(agentId, raw);
+    if (rec) return rec;
+    const legacy = await this.loadLegacyStatusMap();
+    const legacySeen = legacy[agentId]?.lastSeenAt;
+    if (typeof legacySeen === "string" && legacySeen) {
+      return { schemaVersion: 1, agentId, lastSeenAt: legacySeen };
+    }
+    return null;
+  }
+
+  private maxIso(a: string | undefined, b: string | undefined): string | undefined {
+    if (!a) return b;
+    if (!b) return a;
+    const ta = Date.parse(a);
+    const tb = Date.parse(b);
+    if (!Number.isFinite(ta)) return b;
+    if (!Number.isFinite(tb)) return a;
+    return tb >= ta ? b : a;
+  }
+
+  /**
+   * Record authenticated agent activity into `_system/agent-status/<agent-id>.json`
+   * using per-agent keys (zero cross-agent contention) and short CAS retries for
+   * concurrent requests from the same agent (spec §3.G).
+   *
+   * Never writes to legacy `_system/status.json`. Never throws on heartbeat failures.
+   */
+  async recordAgentActivity(
+    agentId: string,
+    kind: AgentActivityKind,
+    now: Date = new Date(),
+    opts: { force?: boolean; maxRetries?: number } = {},
+  ): Promise<void> {
+    if (!isValidAgentId(agentId)) return;
+    const key = agentStatusKey(agentId);
+    const nowIso = now.toISOString();
+    const nowMs = now.getTime();
+    const maxRetries = opts.maxRetries ?? 5;
+
+    try {
+      for (let attempt = 0; attempt < maxRetries; attempt++) {
+        const versioned = await this.storage.getVersioned(key);
+        const current: AgentStatusRecord =
+          this.parseAgentStatusJson(agentId, versioned?.value ?? null) ?? {
+            schemaVersion: 1,
+            agentId,
+          };
+
+        if (!opts.force) {
+          const prevRelevant =
+            kind === "initialize"
+              ? current.lastInitializeAt
+              : kind === "read"
+                ? current.lastReadAt
+                : kind === "write"
+                  ? current.lastWriteAt
+                  : current.lastSeenAt;
+          if (prevRelevant) {
+            const prevMs = Date.parse(prevRelevant);
+            if (Number.isFinite(prevMs) && nowMs - prevMs < 60_000) {
+              return;
+            }
+          }
+        }
+
+        const next: AgentStatusRecord = {
+          ...current,
+          schemaVersion: 1,
+          agentId,
+          lastSeenAt: this.maxIso(current.lastSeenAt, nowIso),
+        };
+        if (kind === "initialize") {
+          next.lastInitializeAt = this.maxIso(current.lastInitializeAt, nowIso);
+        } else if (kind === "read") {
+          next.lastReadAt = this.maxIso(current.lastReadAt, nowIso);
+        } else if (kind === "write") {
+          next.lastWriteAt = this.maxIso(current.lastWriteAt, nowIso);
+        }
+
+        const written = await this.storage.putVersioned(
+          key,
+          JSON.stringify(next),
+          versioned?.version ?? null,
+        );
+        if (written !== null) return;
+      }
+    } catch {
+      // best effort only — never fail the triggering MCP/OAuth request
+    }
+  }
+
+  /**
+   * Promote an agent's per-agent status record to `verified` via CAS retry.
+   */
+  async markAgentVerified(
+    agentId: string,
+    challengeId: string,
+    now: Date = new Date(),
+    maxRetries = 5,
+  ): Promise<AgentStatusRecord | null> {
+    if (!isValidAgentId(agentId)) return null;
+    const key = agentStatusKey(agentId);
+    const nowIso = now.toISOString();
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const versioned = await this.storage.getVersioned(key);
+      const current: AgentStatusRecord =
+        this.parseAgentStatusJson(agentId, versioned?.value ?? null) ?? {
+          schemaVersion: 1,
+          agentId,
+        };
+      const next: AgentStatusRecord = {
+        ...current,
+        schemaVersion: 1,
+        agentId,
+        lastSeenAt: this.maxIso(current.lastSeenAt, nowIso),
+        verifiedAt: nowIso,
+        verifiedChallengeId: challengeId,
+      };
+      const written = await this.storage.putVersioned(
+        key,
+        JSON.stringify(next),
+        versioned?.version ?? null,
+      );
+      if (written !== null) return next;
+    }
+    return this.loadAgentStatus(agentId);
+  }
+
+  /**
+   * Backward-compatible wrapper for recording authenticated contact (e.g. OAuth
+   * token issuance or `tools/list`). Writes only to `_system/agent-status/<id>.json`.
    */
   async recordSeen(agentId: string, now: Date = new Date()): Promise<void> {
-    try {
-      const status = await this.loadStatus();
-      const prev = status.agents[agentId]?.lastSeenAt;
-      if (prev && now.getTime() - Date.parse(prev) < 60_000) return;
-      status.agents[agentId] = { lastSeenAt: now.toISOString() };
-      await this.storage.put(SYSTEM_STATUS_KEY, JSON.stringify(status));
-    } catch {
-      // best effort only
-    }
+    await this.recordAgentActivity(agentId, "seen", now);
   }
 }

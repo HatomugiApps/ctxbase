@@ -55,6 +55,8 @@ import {
   MIN_ENTRY_CHARS,
   MigrationRequiredError,
   NotFoundError,
+  OnboardingError,
+  OnboardingStore,
   ProposalSnapshotError,
   ProposalSnapshotStore,
   ProposalStaleError,
@@ -72,14 +74,20 @@ import {
   buildPromotionPrompt,
   byteLength,
   canRead,
+  canWrite,
   classifyArchiveKeys,
+  createOnboardingChallenge,
   createProposalSnapshot,
+  deriveConnectionState,
   deriveSessionCsrfToken,
   emptySystemConfigV2,
+  evaluateWriteCandidateEntries,
   hasDisallowedControlChars,
   inspectPendingTransactions,
+  isChallengeExpired,
   isInbox,
   isOnboardingCompleted,
+  isOnboardingDismissed,
   isReservedAgentId,
   isValidAgentId,
   isValidEntryId,
@@ -89,20 +97,25 @@ import {
   parseFile,
   parseProposalOutput,
   parseTransactionKey,
+  resolveReadbackMode,
   resolveSnapshotEntries,
   sectionKey,
   sha256Hex,
   transactionKey,
+  validateFallbackEntry,
   validateHeaderText,
   validateProposedHeader,
   validateProposalDraftObject,
   validateSectionName,
   validateSystemConfigV2,
+  type AgentStatusRecord,
   type AppendExecutor,
   type Entry,
   type FormatVersion,
   type MemoryService,
+  type OnboardingChallengeState,
   type OnboardingConfigV2,
+  type OnboardingFallbackCandidate,
   type OwnerSessionPayload,
   type PromotionProposal,
   type ProposalLoadError,
@@ -172,6 +185,7 @@ export interface SetupContext {
   storage: StoragePort;
   proposals: ProposalStore;
   snapshots: ProposalSnapshotStore;
+  onboarding: OnboardingStore;
   resolvePromotionLlm: () => Promise<PromotionLlmBinding>;
   requestId?: string;
   auth?: OwnerAuthResult;
@@ -346,13 +360,19 @@ const BODY_PREVIEW_CHARS = 500;
 
 export function buildAgentsSummary(
   system: SystemConfig | SystemConfigV2,
-  status: { agents: Record<string, { lastSeenAt?: string }> },
+  status: { agents: Record<string, Partial<AgentStatusRecord>> },
   sharedEntries?: { at: string; via: string; body: string }[],
 ) {
   return system.agents.map((a) => {
     const mine = sharedEntries ? sharedEntries.filter((e) => e.via === a.id) : [];
     const last = mine[mine.length - 1];
-    const lastSeenAt = status.agents[a.id]?.lastSeenAt ?? null;
+    const rec = status.agents[a.id];
+    const lastSeenAt = rec?.lastSeenAt ?? null;
+    const lastInitializeAt = rec?.lastInitializeAt ?? null;
+    const lastReadAt = rec?.lastReadAt ?? null;
+    const lastWriteAt = rec?.lastWriteAt ?? null;
+    const verifiedAt = rec?.verifiedAt ?? null;
+    const connectionState = deriveConnectionState(rec);
     return {
       id: a.id,
       label: a.label ?? a.id,
@@ -361,8 +381,13 @@ export function buildAgentsSummary(
       tokenEpoch: a.tokenEpoch ?? 0,
       read: a.read,
       write: a.write,
+      connectionState,
       lastSeenAt,
-      connected: lastSeenAt !== null,
+      lastInitializeAt,
+      lastReadAt,
+      lastWriteAt,
+      verifiedAt,
+      connected: connectionState !== "not_connected",
       ...(sharedEntries
         ? {
             sharedRecorded: mine.length > 0,
@@ -383,7 +408,9 @@ function statusOnboarding(system: SystemConfig | SystemConfigV2): OnboardingConf
   if ("schemaVersion" in system && system.schemaVersion === 2) {
     return system.onboarding;
   }
-  return { status: (system as SystemConfig).onboardingCompleted ? "completed" : "not_started" };
+  return (system as SystemConfig).onboardingCompleted
+    ? { status: "completed", legacy: true }
+    : { status: "not_started" };
 }
 
 function statusConfigMeta(snapshot: ConfigSnapshot) {
@@ -453,7 +480,7 @@ function buildPromotionLlmStatus(resolution: PromotionDestinationResolution): Re
 export async function buildLiteStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig | SystemConfigV2,
-  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+  preloadedStatus?: { agents: Record<string, Partial<AgentStatusRecord>> },
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
@@ -469,6 +496,7 @@ export async function buildLiteStatus(
     ...statusConfigMeta(snap),
     onboarding: statusOnboarding(system),
     onboardingCompleted: isOnboardingCompleted(system),
+    onboardingDismissed: isOnboardingDismissed(system),
     ownerSessionEpoch: "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0,
     agents: buildAgentsSummary(system, status),
     knownSections: system.knownSections,
@@ -503,6 +531,9 @@ function mapSetupError(
   opts: { allowBlockedOverrideHint?: boolean; sent?: boolean } = {},
 ): Response | null {
   const sentExtra = opts.sent !== undefined ? { sent: opts.sent } : {};
+  if (err instanceof OnboardingError) {
+    return apiError(err.httpStatus, err.code, err.message, requestId, sentExtra);
+  }
   if (err instanceof PromotionLlmError) {
     return apiError(err.httpStatus, err.code, err.message, requestId, { sent: err.sent });
   }
@@ -615,7 +646,7 @@ function transactionErrorPayload(
 export async function buildStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig | SystemConfigV2,
-  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+  preloadedStatus?: { agents: Record<string, Partial<AgentStatusRecord>> },
   preloadedSpaceKeys?: string[],
   preloadedProposals?: { proposals: PromotionProposal[]; errors: ProposalLoadError[] },
   overrideSnapshot?: ConfigSnapshot,
@@ -765,6 +796,7 @@ export async function buildStatus(
     ...statusConfigMeta(snap),
     onboarding: statusOnboarding(system),
     onboardingCompleted: isOnboardingCompleted(system),
+    onboardingDismissed: isOnboardingDismissed(system),
     ownerSessionEpoch: "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0,
     agents,
     sections,
@@ -862,7 +894,7 @@ export async function buildPreviewResponse(
 export async function handleSetupStatus(
   request: Request,
   ctx: SetupContext,
-  preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+  preloadedStatus?: { agents: Record<string, Partial<AgentStatusRecord>> },
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx);
@@ -932,7 +964,7 @@ export async function handleSetupStatus(
       ctx.provider.getSystem(),
       preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     ]);
-    if (!isOnboardingCompleted(system)) {
+    if (!isOnboardingDismissed(system)) {
       return Response.json(attachCsrf(await buildLiteStatus(ctx, system, status), auth));
     }
     return Response.json(attachCsrf(await buildStatus(ctx, system, status), auth));
@@ -1019,7 +1051,7 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       ctx.provider.getSystem(),
       ctx.provider.status.loadStatus(),
     ]);
-    const payload = !isOnboardingCompleted(system)
+    const payload = !isOnboardingDismissed(system)
       ? await buildLiteStatus(ctx, system, status)
       : await buildStatus(ctx, system, status);
     return Response.json(
@@ -1156,8 +1188,17 @@ const CONFIG_MUTATION_ALLOWED_KEYS = new Set([
 ]);
 
 const AGENTS_MUTATION_ALLOWED_KEYS = new Set(["expectedConfigVersion", "add", "remove"]);
-const TOKEN_HASH_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId", "tokenSha256"]);
+const TOKEN_HASH_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId", "tokenSha256", "replaceExisting"]);
 const REVOKE_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId"]);
+const ONBOARDING_CHALLENGE_ALLOWED_KEYS = new Set(["senderAgentId", "targetSection", "templateText"]);
+const ONBOARDING_CONFIRM_WRITE_ALLOWED_KEYS = new Set(["challengeId", "entryId"]);
+const ONBOARDING_SKIP_ALLOWED_KEYS = new Set(["expectedConfigVersion", "reason"]);
+const ONBOARDING_COMPLETE_ALLOWED_KEYS = new Set([
+  "expectedConfigVersion",
+  "challengeId",
+  "confirmWriteEntryId",
+  "confirmSingleAgentReadback",
+]);
 
 const BLOCKTEST_ALLOWED_KEYS = new Set(["text"]);
 const HEADER_ALLOWED_KEYS = new Set(["section", "header", "expectedHeaderSha256", "allowBlockedOverride"]);
@@ -1387,12 +1428,9 @@ function addOneAgent(system: SystemConfigV2, raw: unknown): MutateError | null {
     ...(label !== undefined ? { label } : {}),
     authKind,
     tokenEpoch: 0,
-    read: ["shared"],
-    write: ["shared", "inbox"],
+    read: [],
+    write: [],
   });
-  for (const s of ["shared", "inbox"]) {
-    if (!system.knownSections.includes(s)) system.knownSections.push(s);
-  }
   return null;
 }
 
@@ -1444,10 +1482,21 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
     if (typeof body.agentId !== "string") {
       return "agentId は文字列で指定してください。";
     }
+    if (body.replaceExisting !== undefined && typeof body.replaceExisting !== "boolean") {
+      return "replaceExisting は真偽値で指定してください。";
+    }
     const agent = system.agents.find((a) => a.id === body.agentId);
     if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
     if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
       return "接続キーのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
+    }
+    if (agent.tokenSha256 && body.replaceExisting !== true) {
+      return {
+        code: "token_already_exists",
+        status: 409,
+        message:
+          `指定されたAI（${body.agentId}）にはすでに接続キーが登録されています。再発行すると既存の接続が停止します。上書きを確認したうえで replaceExisting: true を指定してください。`,
+      };
     }
     agent.tokenSha256 = body.tokenSha256;
     return null;
@@ -1556,14 +1605,27 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       if (typeof body.onboarding !== "object" || body.onboarding === null || Array.isArray(body.onboarding)) {
         return "onboarding はオブジェクトで指定してください。";
       }
+      const nextStatus = (body.onboarding as Record<string, unknown>).status;
+      if (nextStatus === "completed" || nextStatus === "skipped") {
+        return {
+          code: "use_onboarding_api",
+          message:
+            "セットアップの完了またはスキップは専用エンドポイント（POST /setup/onboarding/complete または POST /setup/onboarding/skip）を使用してください。",
+        };
+      }
       system.onboarding = body.onboarding as OnboardingConfigV2;
     } else if (body.onboardingCompleted !== undefined) {
       if (typeof body.onboardingCompleted !== "boolean") {
         return "onboardingCompleted は真偽値で指定してください。";
       }
-      system.onboarding = body.onboardingCompleted
-        ? { status: "completed", completedAt: new Date().toISOString() }
-        : { status: "in_progress" };
+      if (body.onboardingCompleted === true) {
+        return {
+          code: "use_onboarding_api",
+          message:
+            "セットアップの完了は確認フロー（POST /setup/onboarding/complete）またはスキップ（POST /setup/onboarding/skip）から実行してください。",
+        };
+      }
+      system.onboarding = { status: "in_progress" };
     }
     if (body.archive !== undefined) {
       if (typeof body.archive !== "object" || body.archive === null || Array.isArray(body.archive)) {
@@ -2466,6 +2528,569 @@ export async function handleSetupExport(request: Request, ctx: SetupContext): Pr
     { exportedAt: new Date().toISOString(), files },
     { headers: { "content-disposition": 'attachment; filename="ctxbase-export.json"' } },
   );
+}
+
+// --- Onboarding round-trip verification (spec §3.G) -------------------------
+
+async function buildOnboardingStatePayload(
+  ctx: SetupContext,
+  overrideSystem?: SystemConfig | SystemConfigV2,
+): Promise<Record<string, unknown>> {
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  const nowDate = new Date(nowMs);
+  const nowIso = nowDate.toISOString();
+
+  const [system, status, loadedChallenge] = await Promise.all([
+    overrideSystem ? Promise.resolve(overrideSystem) : ctx.provider.getSystem(),
+    ctx.provider.status.loadStatus(),
+    ctx.onboarding.load(),
+  ]);
+
+  let challenge: OnboardingChallengeState | null = loadedChallenge;
+  let fallbackCandidates: OnboardingFallbackCandidate[] = [];
+  let writeEntry: { id: string; at: string; via: string; body: string } | null = null;
+  let sectionFormatError: string | null = null;
+
+  if (challenge) {
+    let entries: Entry[] = [];
+    try {
+      const file = await ctx.service.sectionFile(challenge.targetSection);
+      entries = file.entries;
+    } catch (err) {
+      if (err instanceof DataFormatError) {
+        sectionFormatError = err.message;
+      }
+    }
+
+    const expiredNow = isChallengeExpired(challenge, nowMs);
+    if (!challenge.writeConfirmedAt && !expiredNow && entries.length > 0) {
+      const evaluated = await evaluateWriteCandidateEntries({ challenge, entries, nowMs });
+      if (evaluated.matchedEntry && evaluated.matchedEntry.id) {
+        const matched = evaluated.matchedEntry;
+        const inboxTarget = isInbox(challenge.targetSection);
+        const updated = await ctx.onboarding.update((cur) => {
+          if (!cur || cur.challengeId !== challenge!.challengeId) return null;
+          if (cur.writeConfirmedAt) return cur;
+          return {
+            ...cur,
+            writeConfirmedAt: nowIso,
+            writeEntryId: matched.id,
+            writeMethod: "code_match",
+            ...(inboxTarget
+              ? {
+                  readbackConfirmedAt: nowIso,
+                  readbackMethod: "not_required_inbox",
+                }
+              : {}),
+          };
+        });
+        if (updated) challenge = updated;
+        if (inboxTarget) {
+          await ctx.provider.status.markAgentVerified(challenge.senderAgentId, challenge.challengeId, nowDate);
+        }
+      } else {
+        fallbackCandidates = evaluated.fallbackCandidates;
+      }
+    }
+
+    if (challenge.writeEntryId) {
+      const found = entries.find((e) => e.id === challenge!.writeEntryId);
+      if (found && found.id) {
+        writeEntry = {
+          id: found.id,
+          at: found.at,
+          via: found.via,
+          body: found.body.slice(0, BODY_PREVIEW_CHARS),
+        };
+      }
+    }
+  }
+
+  const latestStatus = await ctx.provider.status.loadStatus();
+  const agents = buildAgentsSummary(system, latestStatus);
+  const allAgentsUnconnected =
+    agents.length === 0 || agents.every((a) => a.connectionState === "not_connected");
+
+  if (!challenge) {
+    return {
+      onboarding: statusOnboarding(system),
+      onboardingCompleted: isOnboardingCompleted(system),
+      onboardingDismissed: isOnboardingDismissed(system),
+      allAgentsUnconnected,
+      challenge: null,
+      agents,
+    };
+  }
+
+  const readbackInfo = resolveReadbackMode({
+    targetSection: challenge.targetSection,
+    senderAgentId: challenge.senderAgentId,
+    agents: system.agents,
+  });
+
+  const writeConfirmed = Boolean(challenge.writeConfirmedAt);
+  const readbackConfirmed =
+    readbackInfo.mode === "not_required_inbox"
+      ? writeConfirmed
+      : Boolean(challenge.readbackConfirmedAt);
+  const fullyVerifiedByServer =
+    writeConfirmed && (readbackInfo.mode === "not_required_inbox" || readbackConfirmed);
+  const expired = isChallengeExpired(challenge, nowMs) && !fullyVerifiedByServer;
+  const awaitingSingleAgentManualConfirm =
+    writeConfirmed && !readbackConfirmed && readbackInfo.mode === "single_agent_manual" && !expired;
+  const readyToComplete = fullyVerifiedByServer;
+
+  return {
+    onboarding: statusOnboarding(system),
+    onboardingCompleted: isOnboardingCompleted(system),
+    onboardingDismissed: isOnboardingDismissed(system),
+    allAgentsUnconnected,
+    agents,
+    challenge: {
+      challengeId: challenge.challengeId,
+      senderAgentId: challenge.senderAgentId,
+      targetSection: challenge.targetSection,
+      createdAt: challenge.createdAt,
+      expiresAt: challenge.expiresAt,
+      expired,
+      writeConfirmed,
+      writeConfirmedAt: challenge.writeConfirmedAt ?? null,
+      writeEntryId: challenge.writeEntryId ?? null,
+      writeMethod: challenge.writeMethod ?? null,
+      writeEntry,
+      fallbackCandidates: writeConfirmed || expired ? [] : fallbackCandidates,
+      readbackMode: readbackInfo.mode,
+      receiverAgentIds: readbackInfo.receiverAgentIds,
+      readbackConfirmed,
+      readbackConfirmedAt: challenge.readbackConfirmedAt ?? (readbackInfo.mode === "not_required_inbox" && writeConfirmed ? challenge.writeConfirmedAt ?? null : null),
+      readbackAgentId: challenge.readbackAgentId ?? null,
+      readbackMethod:
+        challenge.readbackMethod ??
+        (readbackInfo.mode === "not_required_inbox" && writeConfirmed ? "not_required_inbox" : null),
+      awaitingSingleAgentManualConfirm,
+      readyToComplete,
+      ...(sectionFormatError ? { sectionFormatError } : {}),
+    },
+  };
+}
+
+export async function handleSetupOnboardingGet(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const gate = await resolveOwnerForHandler(request, ctx);
+  if (!gate.ok) return gate.response;
+  const payload = await buildOnboardingStatePayload(ctx);
+  return Response.json(attachCsrf(payload, gate.auth));
+}
+
+export async function handleSetupOnboardingChallenge(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, ONBOARDING_CHALLENGE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  if (typeof body.senderAgentId !== "string" || !isValidAgentId(body.senderAgentId)) {
+    return apiError(400, "invalid_argument", "送信元のAI（senderAgentId）を選択してください。", requestId);
+  }
+  if (typeof body.targetSection !== "string") {
+    return apiError(400, "invalid_argument", "書き込み先のメモ欄（targetSection）を指定してください。", requestId);
+  }
+  try {
+    validateSectionName(body.targetSection);
+  } catch {
+    return apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId);
+  }
+  if (body.templateText !== undefined && typeof body.templateText !== "string") {
+    return apiError(400, "invalid_argument", "templateText は文字列で指定してください。", requestId);
+  }
+  if (typeof body.templateText === "string" && body.templateText.length > 2000) {
+    return apiError(400, "invalid_argument", "確認文の本文は2000文字以内で指定してください。", requestId);
+  }
+
+  const system = await ctx.provider.getSystem();
+  const sender = system.agents.find((a) => a.id === body.senderAgentId);
+  if (!sender) {
+    return apiError(404, "not_found", `指定されたAI（${body.senderAgentId}）は登録されていません。`, requestId);
+  }
+  if (!canWrite({ id: sender.id, role: "agent" }, sender, body.targetSection)) {
+    return apiError(
+      403,
+      "permission_denied",
+      `${sender.label ?? sender.id} には対象欄への書き込み権限がありません。共有の範囲を見直してください。`,
+      requestId,
+    );
+  }
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  const created = await createOnboardingChallenge({
+    senderAgentId: sender.id,
+    targetSection: body.targetSection,
+    templateText: typeof body.templateText === "string" ? body.templateText : undefined,
+    now: new Date(nowMs),
+  });
+  await ctx.onboarding.save(created.state);
+
+  const readbackInfo = resolveReadbackMode({
+    targetSection: created.state.targetSection,
+    senderAgentId: created.state.senderAgentId,
+    agents: system.agents,
+  });
+
+  return Response.json(
+    attachCsrf(
+      {
+        challengeId: created.state.challengeId,
+        senderAgentId: created.state.senderAgentId,
+        targetSection: created.state.targetSection,
+        verificationCode: created.verificationCode,
+        verificationTag: created.verificationTag,
+        promptText: created.promptText,
+        createdAt: created.state.createdAt,
+        expiresAt: created.state.expiresAt,
+        readbackMode: readbackInfo.mode,
+        receiverAgentIds: readbackInfo.receiverAgentIds,
+      },
+      gate.auth,
+    ),
+  );
+}
+
+export async function handleSetupOnboardingConfirmWrite(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, ONBOARDING_CONFIRM_WRITE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  if (typeof body.challengeId !== "string" || !body.challengeId) {
+    return apiError(400, "invalid_argument", "challengeId を指定してください。", requestId);
+  }
+  if (typeof body.entryId !== "string" || !isValidEntryId(body.entryId)) {
+    return apiError(400, "invalid_argument", "確定する記録の entryId を指定してください。", requestId);
+  }
+
+  const current = await ctx.onboarding.load();
+  if (!current || current.challengeId !== body.challengeId) {
+    return apiError(
+      409,
+      "challenge_mismatch",
+      "対象の確認セッションが見つからないか、新しい確認文に置き換わっています。",
+      requestId,
+    );
+  }
+
+  let entries: Entry[];
+  try {
+    const file = await ctx.service.sectionFile(current.targetSection);
+    entries = file.entries;
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  const nowDate = new Date(nowMs);
+  const nowIso = nowDate.toISOString();
+  let matchedEntry: Entry;
+  try {
+    matchedEntry = validateFallbackEntry({
+      challenge: current,
+      entries,
+      entryId: body.entryId,
+      nowMs,
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  const inboxTarget = isInbox(current.targetSection);
+  await ctx.onboarding.update((cur) => {
+    if (!cur || cur.challengeId !== current.challengeId) return null;
+    return {
+      ...cur,
+      writeConfirmedAt: cur.writeConfirmedAt ?? nowIso,
+      writeEntryId: matchedEntry.id,
+      writeMethod: cur.writeMethod ?? "visual_fallback",
+      ...(inboxTarget
+        ? {
+            readbackConfirmedAt: cur.readbackConfirmedAt ?? nowIso,
+            readbackMethod: "not_required_inbox",
+          }
+        : {}),
+    };
+  });
+
+  if (inboxTarget) {
+    await ctx.provider.status.markAgentVerified(current.senderAgentId, current.challengeId, nowDate);
+  }
+
+  const payload = await buildOnboardingStatePayload(ctx);
+  return Response.json(attachCsrf(payload, gate.auth));
+}
+
+export async function handleSetupOnboardingSkip(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, ONBOARDING_SKIP_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  if (
+    body.reason !== undefined &&
+    body.reason !== "skipped" &&
+    body.reason !== "unconnected_exit"
+  ) {
+    return apiError(400, "invalid_argument", 'reason は "skipped" または "unconnected_exit" を指定してください。', requestId);
+  }
+
+  const nowIso = new Date(ctx.now ? ctx.now() : Date.now()).toISOString();
+  return mutate(request, ctx, body, (system) => {
+    system.onboarding = {
+      status: "skipped",
+      completedAt: nowIso,
+    };
+    return null;
+  });
+}
+
+export async function handleSetupOnboardingComplete(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, ONBOARDING_COMPLETE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  if (body.challengeId !== undefined && typeof body.challengeId !== "string") {
+    return apiError(400, "invalid_argument", "challengeId は文字列で指定してください。", requestId);
+  }
+  if (body.confirmWriteEntryId !== undefined && (typeof body.confirmWriteEntryId !== "string" || !isValidEntryId(body.confirmWriteEntryId))) {
+    return apiError(400, "invalid_argument", "confirmWriteEntryId の形式が不正です。", requestId);
+  }
+  if (body.confirmSingleAgentReadback !== undefined && typeof body.confirmSingleAgentReadback !== "boolean") {
+    return apiError(400, "invalid_argument", "confirmSingleAgentReadback は真偽値で指定してください。", requestId);
+  }
+
+  // Validate config CAS preconditions early before mutating onboarding/agent verification state.
+  const verCheck = extractExpectedConfigVersion(body, requestId);
+  if (!verCheck.ok) return verCheck.response;
+  const snap = ctx.snapshot;
+  if (snap.state === "invalid") {
+    return apiError(503, "config_invalid", "設定に問題があるため変更できません。", requestId);
+  }
+  if (snap.state === "v1" || snap.state === "legacy") {
+    return apiError(409, "migration_required", "旧形式の設定は移行が完了するまで変更できません。", requestId);
+  }
+  if (snap.version !== verCheck.value) {
+    return apiError(
+      409,
+      "config_conflict",
+      "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+      requestId,
+      { currentConfigVersion: snap.version },
+    );
+  }
+
+  let challenge = await ctx.onboarding.load();
+  if (!challenge) {
+    return apiError(
+      409,
+      "onboarding_no_challenge",
+      "確認文がまだ作られていません。確認文を作成して書き込みと読み戻しを確かめるか、スキップしてください。",
+      requestId,
+    );
+  }
+  if (body.challengeId && challenge.challengeId !== body.challengeId) {
+    return apiError(
+      409,
+      "challenge_mismatch",
+      "確認セッションが最新ではありません。画面を更新してからもう一度お試しください。",
+      requestId,
+    );
+  }
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  const nowDate = new Date(nowMs);
+  const nowIso = nowDate.toISOString();
+  const system = snap.systemV2 ?? emptySystemConfigV2();
+
+  // Re-evaluate section entries if write is not yet confirmed.
+  if (!challenge.writeConfirmedAt) {
+    let entries: Entry[];
+    try {
+      const file = await ctx.service.sectionFile(challenge.targetSection);
+      entries = file.entries;
+    } catch (err) {
+      const mapped = mapSetupError(err, requestId);
+      if (mapped) return mapped;
+      throw err;
+    }
+
+    if (typeof body.confirmWriteEntryId === "string") {
+      try {
+        const matched = validateFallbackEntry({
+          challenge,
+          entries,
+          entryId: body.confirmWriteEntryId,
+          nowMs,
+        });
+        const updated = await ctx.onboarding.update((cur) => {
+          if (!cur || cur.challengeId !== challenge!.challengeId) return null;
+          return {
+            ...cur,
+            writeConfirmedAt: cur.writeConfirmedAt ?? nowIso,
+            writeEntryId: matched.id,
+            writeMethod: cur.writeMethod ?? "visual_fallback",
+          };
+        });
+        if (updated) challenge = updated;
+      } catch (err) {
+        const mapped = mapSetupError(err, requestId);
+        if (mapped) return mapped;
+        throw err;
+      }
+    } else {
+      if (isChallengeExpired(challenge, nowMs)) {
+        return apiError(
+          409,
+          "challenge_expired",
+          "この確認文の有効期限が切れています。新しい確認文を作り直してください。",
+          requestId,
+        );
+      }
+      const evaluated = await evaluateWriteCandidateEntries({ challenge, entries, nowMs });
+      if (evaluated.matchedEntry && evaluated.matchedEntry.id) {
+        const matched = evaluated.matchedEntry;
+        const updated = await ctx.onboarding.update((cur) => {
+          if (!cur || cur.challengeId !== challenge!.challengeId) return null;
+          return {
+            ...cur,
+            writeConfirmedAt: cur.writeConfirmedAt ?? nowIso,
+            writeEntryId: matched.id,
+            writeMethod: cur.writeMethod ?? "code_match",
+          };
+        });
+        if (updated) challenge = updated;
+      }
+    }
+  }
+
+  if (!challenge.writeConfirmedAt) {
+    return apiError(
+      409,
+      "onboarding_write_unconfirmed",
+      "今回の確認文による書き込みがまだ確認できていません。AIから確認文を送るか、届いた記録を目視確定してください。",
+      requestId,
+    );
+  }
+
+  const readbackInfo = resolveReadbackMode({
+    targetSection: challenge.targetSection,
+    senderAgentId: challenge.senderAgentId,
+    agents: system.agents,
+  });
+
+  if (readbackInfo.mode === "not_required_inbox") {
+    if (!challenge.readbackConfirmedAt) {
+      const updated = await ctx.onboarding.update((cur) => {
+        if (!cur || cur.challengeId !== challenge!.challengeId) return null;
+        return {
+          ...cur,
+          readbackConfirmedAt: cur.readbackConfirmedAt ?? nowIso,
+          readbackMethod: "not_required_inbox",
+        };
+      });
+      if (updated) challenge = updated;
+    }
+  } else if (readbackInfo.mode === "other_agent") {
+    if (!challenge.readbackConfirmedAt) {
+      if (isChallengeExpired(challenge, nowMs)) {
+        return apiError(
+          409,
+          "challenge_expired",
+          "別AIでの読み戻し確認が完了する前に有効期限が切れました。新しい確認文を作り直してください。",
+          requestId,
+        );
+      }
+      return apiError(
+        409,
+        "onboarding_readback_unconfirmed",
+        "別のAIからの読み戻し（read_context または確認コードでの search）がまだ確認できていません。",
+        requestId,
+      );
+    }
+  } else {
+    // single_agent_manual: require explicit user confirmation of reading back in a new conversation
+    if (!challenge.readbackConfirmedAt) {
+      if (body.confirmSingleAgentReadback !== true) {
+        return apiError(
+          409,
+          "onboarding_readback_unconfirmed",
+          "AIが1つだけのため、新しい会話で読み戻したことを確認してチェックを入れてから完了してください。",
+          requestId,
+        );
+      }
+      if (isChallengeExpired(challenge, nowMs)) {
+        return apiError(
+          409,
+          "challenge_expired",
+          "この確認文の有効期限が切れています。新しい確認文を作り直してください。",
+          requestId,
+        );
+      }
+      const updated = await ctx.onboarding.update((cur) => {
+        if (!cur || cur.challengeId !== challenge!.challengeId) return null;
+        return {
+          ...cur,
+          readbackConfirmedAt: cur.readbackConfirmedAt ?? nowIso,
+          readbackMethod: "single_agent_manual_confirm",
+        };
+      });
+      if (updated) challenge = updated;
+    }
+  }
+
+  // Promote participating agent(s) to verified.
+  await ctx.provider.status.markAgentVerified(challenge.senderAgentId, challenge.challengeId, nowDate);
+  if (challenge.readbackAgentId && challenge.readbackAgentId !== challenge.senderAgentId) {
+    await ctx.provider.status.markAgentVerified(challenge.readbackAgentId, challenge.challengeId, nowDate);
+  }
+
+  return mutate(request, ctx, body, (nextSystem) => {
+    nextSystem.onboarding = {
+      status: "completed",
+      completedAt: nowIso,
+    };
+    return null;
+  });
 }
 // --- Page ---
 

@@ -700,9 +700,9 @@ test("admin CLI supports diagnostics, recovery transactions, and header set with
   writeFileSync(hdrFile, "# shared\n\nCLI経由の新しいまとめ", "utf8");
 
   const runAdmin = (cmdArgs: string[]) =>
-    execFileAsync(process.execPath, ["scripts/admin.mjs", "--url", baseUrl, "--token", "owner-token", ...cmdArgs], {
+    execFileAsync(process.execPath, ["scripts/admin.mjs", "--url", baseUrl, ...cmdArgs], {
       cwd: process.cwd(),
-      env: { ...process.env, CTXBASE_URL: "", CTXBASE_OWNER_TOKEN: "" },
+      env: { ...process.env, CTXBASE_URL: "", CTXBASE_OWNER_TOKEN: "owner-token" },
     });
 
   try {
@@ -715,7 +715,7 @@ test("admin CLI supports diagnostics, recovery transactions, and header set with
     assert.ok(recOut.stdout.includes("shared: recovered"));
     assert.ok(recOut.stdout.includes("残存トランザクション: 0 件"));
 
-    const hdrOut = await runAdmin(["header", "set", "shared", hdrFile]);
+    const hdrOut = await runAdmin(["header", "set", "shared", hdrFile, "--yes"]);
     assert.ok(hdrOut.stdout.includes("shared のまとめを更新しました"));
     assert.equal(parseFile((await storage.get("spaces/shared.md")) as string).header, "# shared\n\nCLI経由の新しいまとめ");
   } finally {

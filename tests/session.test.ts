@@ -765,7 +765,7 @@ test("integration: CLI `npm run admin -- session revoke-all` and `reset-owner-to
   const root = fileURLToPath(new URL("../../", import.meta.url));
 
   try {
-    const { stdout } = await execFileAsync("node", ["scripts/admin.mjs", "session", "revoke-all"], {
+    const { stdout } = await execFileAsync("node", ["scripts/admin.mjs", "session", "revoke-all", "--yes"], {
       cwd: root,
       encoding: "utf8",
       env: { ...process.env, CTXBASE_URL: baseUrl, CTXBASE_OWNER_TOKEN: OWNER_TOKEN },

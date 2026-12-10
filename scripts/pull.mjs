@@ -6,50 +6,21 @@
 //   npm run pull
 //
 // Also reads ~/.config/ctxbase/owner.env (or ./.env) when env vars are unset.
-// The owner token is only ever sent to your own deployment.
-import { existsSync, readFileSync } from "node:fs";
+// `--token` CLI args and non-localhost HTTP URLs are refused (spec §3.G).
 import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-function loadDotEnvFiles() {
-  const out = {};
-  const candidates = [
-    join(process.cwd(), ".env"),
-    join(homedir(), ".config", "ctxbase", "env"),
-    join(homedir(), ".config", "ctxbase", "owner.env"),
-  ];
-  for (const file of candidates) {
-    if (!existsSync(file)) continue;
-    try {
-      for (const raw of readFileSync(file, "utf8").split(/\r?\n/)) {
-        const line = raw.trim();
-        if (!line || line.startsWith("#")) continue;
-        const eq = line.indexOf("=");
-        if (eq <= 0) continue;
-        const key = line.slice(0, eq).trim();
-        let val = line.slice(eq + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
-        }
-        if (val) out[key] = val;
-      }
-    } catch {
-      // ignore unreadable env file
-    }
-  }
-  return out;
-}
+import { resolveOwnerConfig } from "./lib/owner-client.mjs";
 
-const fileEnv = loadDotEnvFiles();
-const baseRaw = process.env.CTXBASE_URL ?? fileEnv.CTXBASE_URL ?? "";
-const token = process.env.CTXBASE_OWNER_TOKEN ?? fileEnv.CTXBASE_OWNER_TOKEN ?? "";
-if (!baseRaw || !token) {
-  console.error("CTXBASE_URL and CTXBASE_OWNER_TOKEN are required");
+let config;
+try {
+  config = resolveOwnerConfig(process.argv.slice(2));
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
-const base = baseRaw.replace(/\/$/, "");
-const authHeaders = { authorization: `Bearer ${token}` };
+const { base, ownerToken } = config;
+const authHeaders = { authorization: `Bearer ${ownerToken}` };
 
 const res = await fetch(`${base}/export`, { headers: authHeaders });
 if (!res.ok) {

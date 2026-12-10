@@ -29,6 +29,7 @@ import {
   MemoryService,
   MigrationRequiredError,
   NotFoundError,
+  OnboardingStore,
   ProposalSnapshotError,
   ProposalSnapshotStore,
   ProposalStaleError,
@@ -40,6 +41,11 @@ import {
   TransactionInvalidError,
   VERSION,
   ValidationError,
+  canConfirmReadbackByReadContext,
+  canConfirmReadbackBySearch,
+  isChallengeExpired,
+  isInbox,
+  textMatchesChallengeCode,
   type AppendExecutor,
   type AppendResultSummary,
   type ArchiveOptions,
@@ -88,7 +94,7 @@ import {
   type StructuredLogger,
 } from "./http.js";
 import { applySecurityHeaders } from "./http-security.js";
-import { handleMcp } from "./mcp.js";
+import { handleMcp, type McpActivityEvent } from "./mcp.js";
 import {
   authorizationServerMetadata,
   handleAuthorizeGet,
@@ -124,6 +130,11 @@ import {
   handleSetupHeader,
   handleSetupLogin,
   handleSetupLogout,
+  handleSetupOnboardingChallenge,
+  handleSetupOnboardingComplete,
+  handleSetupOnboardingConfirmWrite,
+  handleSetupOnboardingGet,
+  handleSetupOnboardingSkip,
   handleSetupPage,
   handleSetupProposalApprove,
   handleSetupProposalGenerate,
@@ -436,6 +447,7 @@ export function createWorker(deps: {
     new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
   const proposals = new ProposalStore(deps.storage);
   const snapshots = new ProposalSnapshotStore(deps.storage);
+  const onboarding = new OnboardingStore(deps.storage);
   const nowFn = deps.now ?? (() => Date.now());
   const oauthStore = deps.oauthStore ?? new OAuthStore(deps.storage, { now: nowFn });
   const warnedMissingBindings = new Set<string>();
@@ -499,10 +511,10 @@ export function createWorker(deps: {
     const workerDeps: WorkerDeps = {
       config,
       oauthSecret: deps.oauthSecret,
-      recordSeen: (agentId) => provider.status.recordSeen(agentId),
+      recordSeen: (agentId) => provider.status.recordSeen(agentId, new Date(nowFn())),
       scheduleBackground: deps.scheduleBackground,
     };
-    const service = new MemoryService(deps.storage, config, appends);
+    const service = new MemoryService(deps.storage, config, appends, () => new Date(nowFn()));
     return {
       snapshot,
       config,
@@ -517,6 +529,7 @@ export function createWorker(deps: {
         storage: deps.storage,
         proposals,
         snapshots,
+        onboarding,
         resolvePromotionLlm,
         requestId,
         now: nowFn,
@@ -782,14 +795,122 @@ export function createWorker(deps: {
       if (searchLimited) return searchLimited;
     }
 
-    const res = await handleMcp(request, ctx.service, identity, { parsedBody, requestId });
-    if (
-      res.status === 200 &&
-      identity.role === "agent" &&
-      (method === "initialize" || method === "tools/list")
-    ) {
-      await provider.status.recordSeen(identity.id);
+    async function handleMcpActivityEvent(event: McpActivityEvent): Promise<void> {
+      if (event.agent.role !== "agent") return;
+      const nowMs = nowFn();
+      const nowDate = new Date(nowMs);
+      const nowIso = nowDate.toISOString();
+
+      if (event.kind === "initialize") {
+        await provider.status.recordAgentActivity(event.agent.id, "initialize", nowDate);
+        return;
+      }
+      if (event.kind === "tools_list") {
+        await provider.status.recordAgentActivity(event.agent.id, "seen", nowDate);
+        return;
+      }
+      if (event.kind === "remember") {
+        await provider.status.recordAgentActivity(event.agent.id, "write", nowDate);
+        const ch = await onboarding.load();
+        if (
+          ch &&
+          !ch.writeConfirmedAt &&
+          !isChallengeExpired(ch, nowMs) &&
+          ch.senderAgentId === event.agent.id &&
+          ch.targetSection === event.section &&
+          Date.parse(event.at) >= Date.parse(ch.createdAt) &&
+          (await textMatchesChallengeCode(event.text, ch.codeHash))
+        ) {
+          const inboxTarget = isInbox(ch.targetSection);
+          await onboarding.update((cur) => {
+            if (!cur || cur.challengeId !== ch.challengeId || cur.writeConfirmedAt) return null;
+            return {
+              ...cur,
+              writeConfirmedAt: nowIso,
+              writeEntryId: event.entryId,
+              writeMethod: "code_match",
+              ...(inboxTarget
+                ? {
+                    readbackConfirmedAt: nowIso,
+                    readbackMethod: "not_required_inbox",
+                  }
+                : {}),
+            };
+          });
+          if (inboxTarget) {
+            await provider.status.markAgentVerified(ch.senderAgentId, ch.challengeId, nowDate);
+          }
+        }
+        return;
+      }
+      if (event.kind === "read_context") {
+        await provider.status.recordAgentActivity(event.agent.id, "read", nowDate);
+        const ch = await onboarding.load();
+        if (
+          ch &&
+          canConfirmReadbackByReadContext({
+            challenge: ch,
+            readerAgentId: event.agent.id,
+            sectionsRead: event.sections,
+            nowMs,
+          })
+        ) {
+          const updated = await onboarding.update((cur) => {
+            if (!cur || cur.challengeId !== ch.challengeId || cur.readbackConfirmedAt) return null;
+            return {
+              ...cur,
+              readbackConfirmedAt: nowIso,
+              readbackAgentId: event.agent.id,
+              readbackMethod: "other_agent_read_context",
+            };
+          });
+          if (updated?.readbackConfirmedAt) {
+            await Promise.all([
+              provider.status.markAgentVerified(ch.senderAgentId, ch.challengeId, nowDate),
+              provider.status.markAgentVerified(event.agent.id, ch.challengeId, nowDate),
+            ]);
+          }
+        }
+        return;
+      }
+      if (event.kind === "search") {
+        await provider.status.recordAgentActivity(event.agent.id, "read", nowDate);
+        const ch = await onboarding.load();
+        if (
+          ch &&
+          (await canConfirmReadbackBySearch({
+            challenge: ch,
+            readerAgentId: event.agent.id,
+            query: event.query,
+            hitSections: event.hitSections,
+            hitEntryIds: event.hitEntryIds,
+            nowMs,
+          }))
+        ) {
+          const updated = await onboarding.update((cur) => {
+            if (!cur || cur.challengeId !== ch.challengeId || cur.readbackConfirmedAt) return null;
+            return {
+              ...cur,
+              readbackConfirmedAt: nowIso,
+              readbackAgentId: event.agent.id,
+              readbackMethod: "other_agent_search",
+            };
+          });
+          if (updated?.readbackConfirmedAt) {
+            await Promise.all([
+              provider.status.markAgentVerified(ch.senderAgentId, ch.challengeId, nowDate),
+              provider.status.markAgentVerified(event.agent.id, ch.challengeId, nowDate),
+            ]);
+          }
+        }
+      }
     }
+
+    const res = await handleMcp(request, ctx.service, identity, {
+      parsedBody,
+      requestId,
+      onEvent: handleMcpActivityEvent,
+    });
     // Spec §3.E: No automatic external LLM calls are ever triggered from MCP traffic.
     return res;
   }
@@ -1308,6 +1429,11 @@ export function createWorker(deps: {
     const setupRouteMethodMap: Record<string, { method: "GET" | "POST"; maxBytes?: number; bucket: "mcp" | "expensive" }> = {
       "/setup": { method: "GET", bucket: "mcp" },
       "/setup/status": { method: "GET", bucket: "mcp" },
+      "/setup/onboarding": { method: "GET", bucket: "mcp" },
+      "/setup/onboarding/challenge": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/onboarding/confirm-write": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/onboarding/skip": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/onboarding/complete": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/session/revoke-all": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/agents": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/token-hash": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
@@ -1391,6 +1517,16 @@ export function createWorker(deps: {
       switch (pathname) {
         case "/setup/status":
           return await handleSetupStatus(request, setupCtx);
+        case "/setup/onboarding":
+          return await handleSetupOnboardingGet(request, setupCtx);
+        case "/setup/onboarding/challenge":
+          return await handleSetupOnboardingChallenge(request, setupCtx);
+        case "/setup/onboarding/confirm-write":
+          return await handleSetupOnboardingConfirmWrite(request, setupCtx);
+        case "/setup/onboarding/skip":
+          return await handleSetupOnboardingSkip(request, setupCtx);
+        case "/setup/onboarding/complete":
+          return await handleSetupOnboardingComplete(request, setupCtx);
         case "/setup/session/revoke-all":
           return await handleSetupSessionRevokeAll(request, setupCtx);
         case "/setup/agents":

@@ -460,7 +460,6 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
   }
 });
 
-
 test("real browser (Headless Chrome): direct header, proposals, and rules keep user input and show inline errors near the target field on reserved structures", async (t) => {
   const chromePath = findChromeBinary();
   if (!chromePath) {
@@ -705,7 +704,6 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
-
 test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads, wizard Step 1->Step 2 Bearer issue never self-conflicts, and blank rulesText resets to standard", async (t) => {
   const chromePath = findChromeBinary();
   if (!chromePath) {
@@ -777,10 +775,17 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
     })()`);
     await browser.waitFor(`!document.getElementById("wizard").hidden && !document.getElementById("wstep1").hidden`, "wizard step 1 visible");
 
-    // Click Step 1 -> Step 2 (optimistic transition; /setup/agents is delayed by 350ms),
+    // Spec §3.G: presets start unselected and to-step2 is disabled until at least one AI is chosen.
+    // Select Claude Code, click Step 1 -> Step 2 (optimistic transition; /setup/agents is delayed by 350ms),
     // then IMMEDIATELY click Claude Code Bearer token issue in Step 2 before Step 1 save completes.
     await browser.evaluate(`(() => {
-      document.getElementById("to-step2").click();
+      const nextBtn = document.getElementById("to-step2");
+      if (!nextBtn.disabled) throw new Error("to-step2 must be disabled when no preset is selected");
+      const ccCb = document.querySelector('#preset-list input[type="checkbox"][value="claude-code"]');
+      if (!ccCb || ccCb.checked) throw new Error("claude-code preset must start unchecked");
+      ccCb.click();
+      if (nextBtn.disabled) throw new Error("to-step2 must be enabled after selecting claude-code");
+      nextBtn.click();
       const details = [...document.querySelectorAll("#connect-list details.agent")];
       const cc = details.find((d) => d.querySelector("summary").textContent.includes("Claude Code"));
       if (!cc) throw new Error("Claude Code panel missing");
@@ -801,14 +806,18 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
     assert.equal(tokenHashRequests, 1);
     assert.equal(config409Count, 0, "wizard consecutive Step 1 -> Step 2 Bearer issue must NOT self-conflict with 409");
 
-    // Finish wizard to move into admin view.
+    // Finish wizard via explicit unconnected exit (no agent has connected yet) to move into admin view.
     delayAgentsPostMs = 0;
     await browser.evaluate(`(() => {
       document.getElementById("to-step3").click();
       document.getElementById("to-step4").click();
     })()`);
     await browser.waitFor(`!document.getElementById("wstep4").hidden`, "wizard step 4 visible");
-    await browser.evaluate(`document.getElementById("skip-finish").click()`);
+    await browser.waitFor(
+      `!document.getElementById("exit-unconnected").hidden && document.getElementById("finish").disabled`,
+      "unconnected exit shown and normal finish disabled",
+    );
+    await browser.evaluate(`document.getElementById("exit-unconnected").click()`);
     await browser.waitFor(`!document.getElementById("admin").hidden`, "admin screen visible");
 
     // 2. rulesText: save custom rule -> save whitespace-only -> resets cleanly to standard (null in R2, never empty string).
@@ -888,7 +897,6 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
-
 test("real browser (Headless Chrome): /setup direct header save supports allowBlockedOverride confirmation without echoing matched text", async (t) => {
   const chromePath = findChromeBinary();
   if (!chromePath) {
@@ -1013,7 +1021,6 @@ test("real browser (Headless Chrome): /setup direct header save supports allowBl
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
-
 test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old cookie rejected, zero CSP violations, frame blocking, cross-origin form blocked, and no-store caching", async (t) => {
   const chromePath = findChromeBinary();
   if (!chromePath) {
@@ -1772,6 +1779,584 @@ test("real browser (Headless Chrome): E manual proposal UI shows destination, se
     assert.ok(draftCardText.includes("手動生成: gemini / gemini-3.8-flash"));
     assert.ok(draftCardText.includes("https://generativelanguage.googleapis.com/v1beta"));
     assert.ok(draftCardText.includes("snap_"));
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): G initial defaults, custom role in preset list, permission matrix, focus on error, clipboard failure, and not_connected -> connected_unverified -> verified transition", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-g1-owner-token";
+  const configProvider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-g1-oauth-secret-1234567890",
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const browser = await launchHeadlessChrome(chromePath);
+
+  async function mcpCall(agentId: string, token: string, method: string, params: Record<string, unknown> = {}) {
+    const r = await fetch(`${base}/mcp/${agentId}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+  }
+
+  try {
+    // 1. Login on fresh environment -> Step 1 has NO preset selected and #to-step2 is disabled.
+    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wizard").hidden && !document.getElementById("wstep1").hidden`, "step 1 visible");
+
+    const step1Init = await browser.evaluate<{ checkedCount: number; nextDisabled: boolean; totalPresets: number }>(`(() => {
+      const cbs = [...document.querySelectorAll('#preset-list input[type="checkbox"]')];
+      return {
+        checkedCount: cbs.filter((c) => c.checked).length,
+        nextDisabled: document.getElementById("to-step2").disabled,
+        totalPresets: cbs.length,
+      };
+    })()`);
+    assert.equal(step1Init.checkedCount, 0, "all presets must start unchecked");
+    assert.equal(step1Init.nextDisabled, true, "next button must be disabled until an AI or custom role is chosen");
+    assert.ok(step1Init.totalPresets >= 4);
+
+    // 2. Focus moves to #custom-id on invalid custom role ID error.
+    await browser.evaluate(`(() => {
+      document.getElementById("custom-id").value = "INVALID_ID!";
+      document.getElementById("custom-add").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("custom-err").hidden`, "custom-id error shown");
+    const customErrFocus = await browser.evaluate<{ activeId: string; invalid: string | null }>(`(() => ({
+      activeId: document.activeElement ? document.activeElement.id : "",
+      invalid: document.getElementById("custom-id").getAttribute("aria-invalid"),
+    }))()`);
+    assert.equal(customErrFocus.activeId, "custom-id", "focus must move to #custom-id after validation error");
+    assert.equal(customErrFocus.invalid, "true");
+
+    // 3. Add a custom role ("reviewer") -> appears in the SAME #preset-list alongside app presets and enables #to-step2.
+    await browser.evaluate(`(() => {
+      document.getElementById("custom-id").value = "reviewer";
+      document.getElementById("custom-label").value = "レビュー担当";
+      document.getElementById("custom-kind").value = "bearer";
+      document.getElementById("custom-add").click();
+    })()`);
+    await browser.waitFor(
+      `Boolean(document.querySelector('#preset-list input[type="checkbox"][value="reviewer"]'))`,
+      "custom role appears in #preset-list",
+    );
+    const afterCustom = await browser.evaluate<{
+      reviewerChecked: boolean;
+      nextDisabled: boolean;
+      inSameList: boolean;
+    }>(`(() => {
+      const cb = document.querySelector('#preset-list input[type="checkbox"][value="reviewer"]');
+      return {
+        reviewerChecked: Boolean(cb && cb.checked),
+        nextDisabled: document.getElementById("to-step2").disabled,
+        inSameList: Boolean(cb && cb.closest("#preset-list")),
+      };
+    })()`);
+    assert.equal(afterCustom.inSameList, true);
+    assert.equal(afterCustom.reviewerChecked, true);
+    assert.equal(afterCustom.nextDisabled, false);
+
+    // Also select Claude Code and advance to Step 2.
+    await browser.evaluate(`(() => {
+      document.querySelector('#preset-list input[type="checkbox"][value="claude-code"]').click();
+      document.getElementById("to-step2").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wstep2").hidden`, "step 2 visible");
+
+    // 4. Step 2: both agents show "未接続"; issue Bearer tokens and test clipboard rejection handling.
+    const step2Badges = await browser.evaluate<Record<string, string>>(`(() => {
+      const out = {};
+      document.querySelectorAll('[data-badge]').forEach((b) => {
+        out[b.getAttribute("data-badge")] = b.textContent.trim();
+      });
+      return out;
+    })()`);
+    assert.equal(step2Badges["claude-code"], "未接続");
+    assert.equal(step2Badges["reviewer"], "未接続");
+
+    // Issue tokens for both claude-code and reviewer
+    await browser.evaluate(`(() => {
+      document.querySelectorAll("#connect-list details.agent").forEach((d) => { d.open = true; });
+      const cc = [...document.querySelectorAll("#connect-list details.agent")].find((d) => d.querySelector('[data-badge="claude-code"]'));
+      cc.querySelector("button.btn-sub").click();
+    })()`);
+    await browser.waitFor(
+      `document.querySelector('[data-snippet="claude-code"] pre.code')?.textContent.includes("ctxb_claude-code_")`,
+      "claude-code token snippet issued",
+    );
+    await browser.evaluate(`(() => {
+      const rv = [...document.querySelectorAll("#connect-list details.agent")].find((d) => d.querySelector('[data-badge="reviewer"]'));
+      rv.querySelector("button.btn-sub").click();
+    })()`);
+    await browser.waitFor(
+      `document.querySelector('[data-snippet="reviewer"] pre.code')?.textContent.includes("ctxb_reviewer_")`,
+      "reviewer token snippet issued",
+    );
+
+    const tokens = await browser.evaluate<{ ccToken: string; rvToken: string }>(`(() => {
+      const ccPre = document.querySelector('[data-snippet="claude-code"] pre.code').textContent;
+      const rvPre = document.querySelector('[data-snippet="reviewer"] pre.code').textContent;
+      const m1 = ccPre.match(/ctxb_claude-code_[A-Za-z0-9_-]+/);
+      const m2 = rvPre.match(/ctxb_reviewer_[A-Za-z0-9_-]+/);
+      return { ccToken: m1 ? m1[0] : "", rvToken: m2 ? m2[0] : "" };
+    })()`);
+    assert.ok(tokens.ccToken.startsWith("ctxb_claude-code_"));
+    assert.ok(tokens.rvToken.startsWith("ctxb_reviewer_"));
+
+    // Stub navigator.clipboard.writeText to reject -> copy button MUST NOT show "コピーしました", inline error MUST appear & receive focus.
+    await browser.evaluate(`(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: () => Promise.reject(new Error("clipboard denied")) },
+      });
+      const copyBtn = document.querySelector('[data-snippet="claude-code"] button.btn-sub');
+      copyBtn.click();
+    })()`);
+    await browser.waitFor(
+      `(() => {
+        const err = document.querySelector('[data-snippet="claude-code"] .copy-err');
+        return Boolean(err && !err.hidden);
+      })()`,
+      "clipboard failure error shown near copy button",
+    );
+    const clipFailState = await browser.evaluate<{ btnText: string; errText: string; focusedErr: boolean }>(`(() => {
+      const btn = document.querySelector('[data-snippet="claude-code"] button.btn-sub');
+      const err = document.querySelector('[data-snippet="claude-code"] .copy-err');
+      return {
+        btnText: btn.textContent.trim(),
+        errText: err.textContent.trim(),
+        focusedErr: document.activeElement === err,
+      };
+    })()`);
+    assert.notEqual(clipFailState.btnText, "コピーしました", "must not misreport copy success on reject");
+    assert.ok(clipFailState.errText.includes("コピーできませんでした"));
+    assert.equal(clipFailState.focusedErr, true, "focus must move to copy error alert");
+
+    // 5. Step 3: permission defaults = none, inbox cannot be read, private column is fixed/non-selectable, presets work, new section starts at none, error focus works.
+    await browser.evaluate(`document.getElementById("to-step3").click()`);
+    await browser.waitFor(`!document.getElementById("wstep3").hidden`, "step 3 visible");
+
+    const matrixInitial = await browser.evaluate<{
+      selectValues: Array<{ agent: string; section: string; value: string; options: string[] }>;
+      fixedCells: string[];
+      presetStandardChecked: boolean;
+      presetCarefulChecked: boolean;
+    }>(`(() => {
+      const selectValues = [...document.querySelectorAll("#matrix-wrap select")].map((s) => ({
+        agent: s.getAttribute("data-agent"),
+        section: s.getAttribute("data-section"),
+        value: s.value,
+        options: [...s.options].map((o) => o.value),
+      }));
+      const fixedCells = [...document.querySelectorAll("#matrix-wrap td.fixed-cell")].map((td) => td.textContent.trim());
+      return {
+        selectValues,
+        fixedCells,
+        presetStandardChecked: document.querySelector('input[name="preset"][value="standard"]').checked,
+        presetCarefulChecked: document.querySelector('input[name="preset"][value="careful"]').checked,
+      };
+    })()`);
+    assert.equal(matrixInitial.presetStandardChecked, false);
+    assert.equal(matrixInitial.presetCarefulChecked, false);
+    assert.ok(matrixInitial.fixedCells.length === 2 && matrixInitial.fixedCells.every((t) => t.includes("本人のみ")));
+    for (const s of matrixInitial.selectValues) {
+      assert.equal(s.value, "none", `initial permission for ${s.agent}/${s.section} must be none`);
+      if (s.section === "inbox") {
+        assert.deepEqual(s.options, ["write", "none"], "inbox must never offer read option");
+      }
+    }
+
+    // Invalid section name ("agent-secret") -> open fold as a real user does, error + focus moves to #new-section
+    await browser.evaluate(`(() => {
+      document.querySelector("#wstep3 details.agent").open = true;
+      document.getElementById("new-section").value = "agent-secret";
+      document.getElementById("add-section").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("new-section-err").hidden`, "invalid section error shown");
+    const secErrFocus = await browser.evaluate<string>(`document.activeElement ? document.activeElement.id : ""`);
+    assert.equal(secErrFocus, "new-section", "focus must move to #new-section on error");
+
+    // Apply careful preset -> shared=r, inbox=write; then standard preset -> shared=rw, inbox=write; add "work" -> work=none for all AIs
+    await browser.evaluate(`(() => {
+      document.querySelector('input[name="preset"][value="careful"]').click();
+    })()`);
+    const afterCareful = await browser.evaluate<Record<string, string>>(`(() => {
+      const out = {};
+      document.querySelectorAll("#matrix-wrap select").forEach((s) => {
+        out[s.getAttribute("data-agent") + ":" + s.getAttribute("data-section")] = s.value;
+      });
+      return out;
+    })()`);
+    assert.equal(afterCareful["claude-code:shared"], "r");
+    assert.equal(afterCareful["claude-code:inbox"], "write");
+    assert.equal(afterCareful["reviewer:shared"], "r");
+    assert.equal(afterCareful["reviewer:inbox"], "write");
+
+    await browser.evaluate(`(() => {
+      document.querySelector('input[name="preset"][value="standard"]').click();
+      document.getElementById("new-section").value = "work";
+      document.getElementById("add-section").click();
+    })()`);
+    const afterWork = await browser.evaluate<Record<string, string>>(`(() => {
+      const out = {};
+      document.querySelectorAll("#matrix-wrap select").forEach((s) => {
+        out[s.getAttribute("data-agent") + ":" + s.getAttribute("data-section")] = s.value;
+      });
+      return out;
+    })()`);
+    assert.equal(afterWork["claude-code:shared"], "rw");
+    assert.equal(afterWork["reviewer:shared"], "rw");
+    assert.equal(afterWork["claude-code:work"], "none", "new section must start with none for claude-code");
+    assert.equal(afterWork["reviewer:work"], "none", "new section must start with none for reviewer");
+
+    // 6. Step 4: unconnected state -> #finish disabled & #exit-unconnected visible; clipboard error check on #act1-copy.
+    await browser.evaluate(`document.getElementById("to-step4").click()`);
+    await browser.waitFor(
+      `!document.getElementById("wstep4").hidden && document.getElementById("act1-prompt").textContent.includes("[ctxbase-check:")`,
+      "step 4 visible with challenge prompt",
+    );
+    // Explicitly select claude-code as sender so challenge sender matches the MCP calls below.
+    await browser.evaluate(`(() => {
+      const sel = document.getElementById("act-sender");
+      if (sel.value !== "claude-code") {
+        sel.value = "claude-code";
+        sel.dispatchEvent(new Event("change"));
+      }
+    })()`);
+    await browser.waitFor(
+      `document.getElementById("act1-target").textContent.includes("Claude Code") && document.getElementById("act1-prompt").textContent.includes("[ctxbase-check:")`,
+      "challenge updated for claude-code sender",
+    );
+
+    const step4Unconnected = await browser.evaluate<{
+      finishDisabled: boolean;
+      exitVisible: boolean;
+      skipHidden: boolean;
+      promptText: string;
+    }>(`(() => ({
+      finishDisabled: document.getElementById("finish").disabled,
+      exitVisible: !document.getElementById("exit-unconnected").hidden,
+      skipHidden: document.getElementById("skip-finish").hidden,
+      promptText: document.getElementById("act1-prompt").textContent,
+    }))()`);
+    assert.equal(step4Unconnected.finishDisabled, true, "finish must be disabled when all AIs are not_connected");
+    assert.equal(step4Unconnected.exitVisible, true, "exit-unconnected must be visible when all AIs are not_connected");
+    assert.equal(step4Unconnected.skipHidden, true);
+    assert.ok(step4Unconnected.promptText.includes("省略せずそのまま remember に含めてください"));
+
+    // Clipboard failure on #act1-copy must not misreport success
+    await browser.evaluate(`document.getElementById("act1-copy").click()`);
+    await browser.waitFor(`!document.getElementById("act1-copy-err").hidden`, "act1 clipboard failure error shown");
+    const act1CopyLabel = await browser.evaluate<string>(`document.getElementById("act1-copy").textContent.trim()`);
+    assert.notEqual(act1CopyLabel, "コピーしました");
+
+    // 7. Transition: not_connected -> connected_unverified (initialize) -> visual fallback candidate appears when code omitted
+    const initRes = await mcpCall("claude-code", tokens.ccToken, "initialize", {});
+    assert.equal(initRes.status, 200);
+    await browser.evaluate(`document.getElementById("act1-recheck").click()`);
+    await browser.waitFor(`document.getElementById("exit-unconnected").hidden && !document.getElementById("skip-finish").hidden`, "connected_unverified updates unconnected notice");
+    assert.equal(await browser.evaluate<boolean>(`document.getElementById("finish").disabled`), true);
+
+    // Send remember WITHOUT verification code -> fallback button appears
+    const omitRes = await mcpCall("claude-code", tokens.ccToken, "tools/call", {
+      name: "remember",
+      arguments: { section: "shared", text: "確認コードを省いて送った初回メモ" },
+    });
+    assert.equal(omitRes.status, 200);
+    assert.equal((omitRes.json.result as { isError?: boolean })?.isError, false);
+    await browser.evaluate(`document.getElementById("act1-recheck").click()`);
+    await browser.waitFor(`Boolean(document.querySelector(".btn-fallback-confirm"))`, "visual fallback confirm button appears");
+    const fallbackBtnText = await browser.evaluate<string>(`document.querySelector(".btn-fallback-confirm").textContent.trim()`);
+    assert.equal(fallbackBtnText, "この記録が届いています（確認済みにする）");
+    await browser.evaluate(`document.querySelector(".btn-fallback-confirm").click()`);
+    await browser.waitFor(
+      `document.getElementById("act1-badge").textContent.trim() === "目視で確定済み"`,
+      "visual fallback confirmed in 1 click",
+    );
+
+    // 8. Refresh challenge and perform full verification-code write + other-agent read_context -> verified!
+    await browser.evaluate(`document.getElementById("act-refresh-challenge").click()`);
+    await browser.waitFor(
+      `document.getElementById("act1-prompt").textContent.includes("[ctxbase-check:") && document.getElementById("act1-badge").textContent.trim() === "書き込み待ち"`,
+      "fresh challenge issued",
+    );
+    const freshPrompt = await browser.evaluate<string>(`document.getElementById("act1-prompt").textContent`);
+    const tagMatch = freshPrompt.match(/\[ctxbase-check:[A-Z0-9]+\]/);
+    assert.ok(tagMatch, `challenge tag missing in prompt: ${freshPrompt}`);
+
+    const writeRes = await mcpCall("claude-code", tokens.ccToken, "tools/call", {
+      name: "remember",
+      arguments: { section: "shared", text: `実ブラウザ一往復確認 ${tagMatch[0]}` },
+    });
+    assert.equal(writeRes.status, 200);
+    assert.equal((writeRes.json.result as { isError?: boolean })?.isError, false);
+    await browser.evaluate(`document.getElementById("act1-recheck").click()`);
+    await browser.waitFor(
+      `document.getElementById("act1-badge").textContent.trim() === "書き込み確認済み"`,
+      "write confirmed by verification code",
+    );
+    assert.equal(await browser.evaluate<boolean>(`document.getElementById("finish").disabled`), true, "still awaiting other-agent readback");
+
+    // Other agent (reviewer) calls read_context on shared -> readback confirmed -> #finish enabled!
+    const readRes = await mcpCall("reviewer", tokens.rvToken, "tools/call", {
+      name: "read_context",
+      arguments: {},
+    });
+    assert.equal(readRes.status, 200);
+    assert.equal((readRes.json.result as { isError?: boolean })?.isError, false);
+    await browser.evaluate(`document.getElementById("act1-recheck").click()`);
+    await browser.waitFor(
+      `document.getElementById("act2-badge").textContent.trim() === "読み戻し確認済み" && !document.getElementById("finish").disabled`,
+      "readback confirmed and finish enabled",
+    );
+
+    // Click #finish -> enters Admin screen and both agents display "確認済み" badge
+    await browser.evaluate(`document.getElementById("finish").click()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "entered admin after completing onboarding");
+    const admBadges = await browser.evaluate<string[]>(`
+      [...document.querySelectorAll("#adm-agents .badge")].map((b) => b.textContent.trim())
+    `);
+    assert.deepEqual(admBadges, ["確認済み", "確認済み"]);
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): G responsive 320px width, 200% zoom, and keyboard-only navigation", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-g2-owner-token";
+  const configProvider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-g2-oauth-secret-1234567890",
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const browser = await launchHeadlessChrome(chromePath);
+
+  async function dispatchKey(key: string, code: string, vk: number, charText?: string) {
+    await browser.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    });
+    if (charText) {
+      await browser.send("Input.dispatchKeyEvent", {
+        type: "char",
+        text: charText,
+        unmodifiedText: charText,
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+      });
+    }
+    await browser.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    });
+  }
+
+  async function assertNoHorizontalOverflow(label: string) {
+    const metrics = await browser.evaluate<{
+      innerWidth: number;
+      scrollWidth: number;
+      minBtnHeight: number;
+    }>(`(() => {
+      const visibleBtns = [...document.querySelectorAll("button")].filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const minBtnHeight = visibleBtns.length > 0 ? Math.min(...visibleBtns.map((b) => b.getBoundingClientRect().height)) : 44;
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        minBtnHeight,
+      };
+    })()`);
+    assert.ok(
+      metrics.scrollWidth <= metrics.innerWidth + 1,
+      `${label}: horizontal overflow detected (scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth})`,
+    );
+    assert.ok(metrics.minBtnHeight >= 40, `${label}: button target height too small (${metrics.minBtnHeight}px)`);
+  }
+
+  try {
+    // 1. 320px viewport width check + keyboard-only login and Step 1 -> Step 2 flow
+    await browser.send("Emulation.setDeviceMetricsOverride", {
+      width: 320,
+      height: 640,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock visible at 320px");
+    await assertNoHorizontalOverflow("320px unlock");
+
+    // Keyboard-only login: focus #tok, type token via insertText, press Enter
+    await browser.evaluate(`document.getElementById("tok").focus()`);
+    await browser.send("Input.insertText", { text: ownerToken });
+    await dispatchKey("Enter", "Enter", 13, "\r");
+    await browser.waitFor(`!document.getElementById("wizard").hidden && !document.getElementById("wstep1").hidden`, "step 1 visible via keyboard login");
+    await assertNoHorizontalOverflow("320px step 1");
+
+    // Keyboard-only Step 1 selection: Tab until reaching claude-code checkbox, Space to toggle, Tab to #to-step2, Enter to advance
+    let reachedCheckbox = false;
+    for (let i = 0; i < 20; i++) {
+      await dispatchKey("Tab", "Tab", 9);
+      const isTarget = await browser.evaluate<boolean>(
+        `document.activeElement?.tagName === "INPUT" && document.activeElement?.value === "claude-code"`,
+      );
+      if (isTarget) {
+        reachedCheckbox = true;
+        break;
+      }
+    }
+    assert.equal(reachedCheckbox, true, "must reach claude-code preset checkbox by Tab key alone");
+    await dispatchKey(" ", "Space", 32, " ");
+    const checkedBySpace = await browser.evaluate<boolean>(
+      `Boolean(document.querySelector('#preset-list input[type="checkbox"][value="claude-code"]')?.checked)`,
+    );
+    assert.equal(checkedBySpace, true, "Space key must check preset checkbox");
+
+    let reachedNext = false;
+    for (let i = 0; i < 25; i++) {
+      await dispatchKey("Tab", "Tab", 9);
+      const isNext = await browser.evaluate<boolean>(`document.activeElement?.id === "to-step2"`);
+      if (isNext) {
+        reachedNext = true;
+        break;
+      }
+    }
+    assert.equal(reachedNext, true, "must reach #to-step2 by Tab key alone");
+    await dispatchKey("Enter", "Enter", 13, "\r");
+    await browser.waitFor(`!document.getElementById("wstep2").hidden`, "step 2 visible via keyboard Enter");
+    await assertNoHorizontalOverflow("320px step 2");
+
+    // Step 3 at 320px (table scrolls inside .table-scroll without page overflow)
+    await browser.evaluate(`document.getElementById("to-step3").click()`);
+    await browser.waitFor(`!document.getElementById("wstep3").hidden`, "step 3 visible at 320px");
+    await assertNoHorizontalOverflow("320px step 3");
+
+    // Choose standard preset and go to Step 4 at 320px
+    await browser.evaluate(`(() => {
+      document.querySelector('input[name="preset"][value="standard"]').click();
+      document.getElementById("to-step4").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wstep4").hidden`, "step 4 visible at 320px");
+    await assertNoHorizontalOverflow("320px step 4");
+
+    // 2. 200% zoom check (640x360 CSS px = 1280x720 at 200% zoom, plus 200% root font scaling)
+    await browser.send("Emulation.setDeviceMetricsOverride", {
+      width: 640,
+      height: 480,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    await browser.evaluate(`document.documentElement.style.fontSize = "200%"`);
+    await assertNoHorizontalOverflow("200% zoom step 4");
+    await browser.evaluate(`document.getElementById("back-step3").click()`);
+    await browser.waitFor(`!document.getElementById("wstep3").hidden`, "step 3 visible at 200% zoom");
+    await assertNoHorizontalOverflow("200% zoom step 3");
 
     assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
     assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
