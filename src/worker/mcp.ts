@@ -82,10 +82,10 @@ async function callTool(
       }
       case "remember": {
         // NOTE: identity comes only from the authenticated credentials.
-        // Any author/agent fields inside args are deliberately ignored.
+        // Any author/agent/id fields inside args are deliberately ignored.
         const res = await service.remember(agent, String(args.section ?? ""), String(args.text ?? ""));
         return toolText(
-          `追記しました（section: ${res.section}, at: ${res.at}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
+          `追記しました（section: ${res.section}, at: ${res.at}, id: ${res.id}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
         );
       }
       case "search": {
@@ -96,7 +96,7 @@ async function callTool(
         return toolText(`未知のツールです: ${name}`, true);
     }
   } catch (err) {
-    if (err instanceof CtxbaseError) return toolText(err.message, true);
+    if (err instanceof CtxbaseError) return toolText(`[${err.code}] ${err.message}`, true);
     throw err;
   }
 }

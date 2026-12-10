@@ -10,11 +10,14 @@
 import {
   ConflictError,
   DEFAULT_ARCHIVE,
+  DataFormatError,
   KeyedMutex,
+  MigrationRequiredError,
+  ReservedStructureError,
   StorageAppendExecutor,
+  ValidationError,
   type CtxbaseConfig,
   type Entry,
-  type EntryFingerprint,
 } from "../core/index.js";
 import { R2Storage } from "./r2-storage.js";
 
@@ -37,8 +40,44 @@ type AppendDoJob =
       section: string;
       header: string;
       expectedHeaderSha256?: string;
-      coveredEntries?: EntryFingerprint[];
+      coveredEntryIds?: string[];
     };
+
+function mapDoError(err: unknown): Response | null {
+  if (err instanceof ConflictError) {
+    return Response.json({ error: "conflict", message: err.message }, { status: 409 });
+  }
+  if (err instanceof MigrationRequiredError) {
+    return Response.json(
+      { error: "migration_required", message: err.message, section: err.section, key: err.key },
+      { status: 409 },
+    );
+  }
+  if (err instanceof ReservedStructureError) {
+    return Response.json(
+      { error: "reserved_memory_structure", reason: err.reason, message: err.message },
+      { status: 400 },
+    );
+  }
+  if (err instanceof ValidationError) {
+    return Response.json({ error: "invalid_argument", message: err.message }, { status: 400 });
+  }
+  if (err instanceof DataFormatError) {
+    return Response.json(
+      {
+        error: "data_format_invalid",
+        message: err.message,
+        key: err.key,
+        section: err.section,
+        line: err.line,
+        reason: err.reason,
+        repairHint: err.repairHint,
+      },
+      { status: 422 },
+    );
+  }
+  return null;
+}
 
 export class SectionAppender {
   private readonly storage: R2Storage;
@@ -71,13 +110,12 @@ export class SectionAppender {
       try {
         const result = await executor.updateHeader(job.section, job.header, {
           expectedHeaderSha256: job.expectedHeaderSha256,
-          coveredEntries: job.coveredEntries,
+          coveredEntryIds: job.coveredEntryIds,
         });
         return Response.json(result);
       } catch (err) {
-        if (err instanceof ConflictError) {
-          return Response.json({ error: "conflict", message: err.message }, { status: 409 });
-        }
+        const mapped = mapDoError(err);
+        if (mapped) return mapped;
         throw err;
       }
     }
@@ -89,7 +127,13 @@ export class SectionAppender {
       job.archive ?? this.fallbackArchive,
       this.mutex,
     );
-    const result = await executor.append(job.section, job.entry);
-    return Response.json(result);
+    try {
+      const result = await executor.append(job.section, job.entry);
+      return Response.json(result);
+    } catch (err) {
+      const mapped = mapDoError(err);
+      if (mapped) return mapped;
+      throw err;
+    }
   }
 }

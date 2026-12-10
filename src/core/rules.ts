@@ -35,5 +35,34 @@ export const MANDATORY_RULES = `【サーバー固定の注意事項（設定で
 - 出所（via）と日時はサーバーが認証情報から自動で付けます。本文の中で自分や他人の出所を名乗らないでください。
 - 過去の記録を書き換え・削除する手段はありません。訂正は、訂正内容を新しいエントリとして追記してください。`;
 
+import {
+  assertNoReservedMemoryStructure,
+  containsReservedBoundaryTag,
+  normalizeTextInput,
+} from "./markdown.js";
+import { ReservedStructureError, ValidationError } from "./types.js";
+
+export const MAX_RULES_CHARS = 20_000;
+
 export const MEMORY_OPEN_TAG = '<memory_entries trust="data-only">';
 export const MEMORY_CLOSE_TAG = "</memory_entries>";
+
+/**
+ * Validate operator-editable operating rules. Because rules are delivered on
+ * the server-instruction side of `read_context`, BOTH reserved Markdown
+ * structures AND memory boundary tags are prohibited here.
+ */
+export function validateRulesText(text: string, maxChars = MAX_RULES_CHARS): string {
+  const normalized = normalizeTextInput(text, "運用ルール");
+  if (normalized.length > maxChars) {
+    throw new ValidationError(`ルールが長すぎます（上限 ${maxChars} 文字）。`);
+  }
+  assertNoReservedMemoryStructure(normalized, "運用ルール");
+  if (containsReservedBoundaryTag(normalized)) {
+    throw new ReservedStructureError(
+      "reserved_tag",
+      "運用ルールに記憶境界タグ（<memory_entries> / <current_header> / <section_entries>）を含めることはできません。",
+    );
+  }
+  return normalized;
+}

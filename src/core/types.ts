@@ -128,3 +128,28 @@ export class ConflictError extends CtxbaseError {
     super("conflict", message);
   }
 }
+
+export type ReservedStructureReason = "reserved_marker" | "fake_provenance" | "reserved_tag";
+
+export class ReservedStructureError extends CtxbaseError {
+  readonly reason: ReservedStructureReason;
+  constructor(reason: ReservedStructureReason, message: string) {
+    super("reserved_memory_structure", message);
+    this.reason = reason;
+  }
+}
+
+export class MigrationRequiredError extends CtxbaseError {
+  readonly section?: string;
+  readonly key?: string;
+  constructor(section?: string, key?: string, message?: string) {
+    const target = section ? `欄「${section}」` : "対象データ";
+    super(
+      "migration_required",
+      message ??
+        `${target}は旧データ形式（v1）のため変更できません。読み取りは引き続き可能ですが、変更するにはデータ移行を完了してください。`,
+    );
+    this.section = section;
+    this.key = key;
+  }
+}

@@ -127,7 +127,7 @@ async function callSetup(path, method = "GET", body = undefined) {
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) {
-    const msg = (json && json.error) || `HTTP ${res.status}`;
+    const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
     console.error(`失敗 (${path}): ${msg}`);
     process.exit(1);
   }

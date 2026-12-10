@@ -22,10 +22,15 @@
 
 import {
   ConflictError,
+  DataFormatError,
   MemoryService,
+  MigrationRequiredError,
   ProposalStore,
+  ReservedStructureError,
   StorageAppendExecutor,
   VERSION,
+  ValidationError,
+  isValidEntryId,
   sha256Hex,
   validateProposedHeader,
   validateSectionName,
@@ -36,6 +41,7 @@ import {
   type HeaderUpdateOptions,
   type HeaderUpdateSummary,
   type PromotionProposal,
+  type ReservedStructureReason,
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
@@ -105,6 +111,45 @@ export interface Env extends PromotionLlmEnv {
   SECTION_APPENDER?: DurableObjectNamespace;
 }
 
+async function rethrowDoError(res: Response): Promise<never> {
+  const data = (await res.json().catch(() => null)) as {
+    error?: string;
+    message?: string;
+    reason?: string;
+    section?: string;
+    key?: string;
+    line?: number;
+    repairHint?: string;
+  } | null;
+  if (data?.error === "conflict") {
+    throw new ConflictError(
+      data.message ?? "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
+    );
+  }
+  if (data?.error === "migration_required") {
+    throw new MigrationRequiredError(data.section, data.key, data.message);
+  }
+  if (data?.error === "reserved_memory_structure") {
+    throw new ReservedStructureError(
+      (data.reason as ReservedStructureReason | undefined) ?? "reserved_marker",
+      data.message ?? "予約構造が含まれているため保存できません。",
+    );
+  }
+  if (data?.error === "invalid_argument") {
+    throw new ValidationError(data.message ?? "入力が不正です。");
+  }
+  if (data?.error === "data_format_invalid") {
+    throw new DataFormatError(data.message ?? "データ形式が不正です。", {
+      key: data.key,
+      section: data.section,
+      line: data.line,
+      reason: data.reason,
+      repairHint: data.repairHint,
+    });
+  }
+  throw new Error(`append DO failed: ${res.status}`);
+}
+
 /** Routes appends through the per-section Durable Object (see append-do.ts).
  *  The current archive settings travel with each append job (v0.2), so GUI
  *  edits apply to the DO path immediately as well. */
@@ -122,7 +167,7 @@ class DoAppendExecutor implements AppendExecutor {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ section, entry, archive }),
     });
-    if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
+    if (!res.ok) await rethrowDoError(res);
     return (await res.json()) as { rotated: boolean };
   }
 
@@ -140,14 +185,10 @@ class DoAppendExecutor implements AppendExecutor {
         section,
         header,
         expectedHeaderSha256: opts?.expectedHeaderSha256,
-        coveredEntries: opts?.coveredEntries,
+        coveredEntryIds: opts?.coveredEntryIds,
       }),
     });
-    if (res.status === 409) {
-      const data = (await res.json().catch(() => null)) as { message?: string } | null;
-      throw new ConflictError(data?.message ?? "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。");
-    }
-    if (!res.ok) throw new Error(`append DO failed: ${res.status}`);
+    if (!res.ok) await rethrowDoError(res);
     return (await res.json()) as HeaderUpdateSummary;
   }
 }
@@ -305,13 +346,18 @@ export function createWorker(deps: {
           try {
             validateSectionName(section);
             const threshold = Math.max(10, Math.floor(ctx.config.archive.maxEntries * 0.5));
-            const { header, entries } = await ctx.service.sectionFile(section);
+            const { formatVersion, header, entries } = await ctx.service.sectionFile(section);
+            if (formatVersion !== 2) return;
             if (entries.length < threshold) return;
             if (await proposals.get(section)) return;
+            const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
+            if (sourceEntryIds.length !== entries.length) return;
             const draft = await generator.generate({ section, header, entries });
             validateProposedHeader(draft.proposedHeader);
             if (await proposals.get(section)) return;
             const proposal: PromotionProposal = {
+              schemaVersion: 2,
+              status: "pending",
               id: crypto.randomUUID(),
               section,
               createdAt: new Date().toISOString(),
@@ -319,7 +365,7 @@ export function createWorker(deps: {
               baseHeader: header,
               baseHeaderSha256: await sha256Hex(header),
               sourceEntryCount: entries.length,
-              sourceEntries: entries.map((e) => ({ at: e.at, via: e.via })),
+              sourceEntryIds,
             };
             await proposals.save(proposal);
           } catch {

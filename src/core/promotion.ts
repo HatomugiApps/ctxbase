@@ -1,4 +1,4 @@
-// Promotion proposals (stage 4): AI-assisted header consolidation drafts
+// Promotion proposals: AI-assisted header consolidation drafts
 // with mandatory owner approval before mutating any section header.
 //
 // Proposals live under `_system/proposals/<section>.json` (outside `spaces/`),
@@ -7,7 +7,14 @@
 // owner approval triggers the serialized header update + entry archival.
 
 import { validateSectionName } from "./acl.js";
-import { byteLength, formatEntry, parseFile, type Entry, type EntryFingerprint } from "./markdown.js";
+import {
+  escapeReservedTagsForModel,
+  formatEntryForDisplay,
+  isValidEntryId,
+  validateHeaderText,
+  type Entry,
+  type EntryFingerprint,
+} from "./markdown.js";
 import { SYSTEM_PROPOSALS_PREFIX, proposalKey, type StoragePort } from "./storage.js";
 import { MAX_HEADER_BYTES, ValidationError } from "./types.js";
 
@@ -31,7 +38,13 @@ export interface GeneratedProposalDraft {
   dropped: ProposalChangeItem[];
 }
 
+export type ProposalStatus = "pending" | "stale";
+
 export interface PromotionProposal extends GeneratedProposalDraft {
+  /** Schema version 2 uses `sourceEntryIds`; omitted on legacy v1 proposals. */
+  schemaVersion?: 2;
+  /** Pending proposals can be approved; stale proposals cannot be approved until regenerated. */
+  status?: ProposalStatus;
   id: string;
   section: string;
   createdAt: string;
@@ -40,8 +53,10 @@ export interface PromotionProposal extends GeneratedProposalDraft {
   /** SHA-256 hex of `baseHeader`, checked atomically on approval to prevent silent clobbering. */
   baseHeaderSha256: string;
   sourceEntryCount: number;
-  /** Exact (at, via) fingerprints of the entries included in this proposal. */
-  sourceEntries: EntryFingerprint[];
+  /** Exact server-assigned entry IDs covered by this v2 proposal. */
+  sourceEntryIds?: string[];
+  /** Legacy v1 (at, via) fingerprints, retained only when reading pre-migration proposals. */
+  sourceEntries?: EntryFingerprint[];
 }
 
 const MAX_ITEMS_PER_LIST = 100;
@@ -49,21 +64,24 @@ const MAX_SUMMARY_CHARS = 2000;
 const MAX_ITEM_CHARS = 1000;
 
 /**
- * Validate a proposed header string so it fits size bounds and cannot inject
- * a fake entry boundary (`---\n[ISO | via: ...]`) that would corrupt parsing.
+ * Validate a proposed header string via the shared header validator.
+ * Proposed headers cannot be empty, must not contain control chars or reserved
+ * Markdown entry structures, and may contain boundary tags (escaped on output).
  */
-export function validateProposedHeader(header: string): void {
-  if (typeof header !== "string" || header.trim().length === 0) {
-    throw new ValidationError("まとめ案の本文（proposedHeader）が空です。");
-  }
-  if (byteLength(header) > MAX_HEADER_BYTES) {
-    throw new ValidationError(`まとめ案の本文が長すぎます（上限 ${MAX_HEADER_BYTES} バイト）。`);
-  }
-  if (parseFile(header).entries.length > 0) {
-    throw new ValidationError(
-      "まとめ案の本文にエントリ区切り形式（--- の直後に [日時 | via: ...]）を含めることはできません。",
-    );
-  }
+export function validateProposedHeader(header: string): string {
+  return validateHeaderText(header, {
+    allowEmpty: false,
+    maxBytes: MAX_HEADER_BYTES,
+    fieldLabel: "まとめ案の本文（proposedHeader）",
+  });
+}
+
+export function isV2Proposal(proposal: PromotionProposal): boolean {
+  return (
+    proposal.schemaVersion === 2 &&
+    Array.isArray(proposal.sourceEntryIds) &&
+    proposal.sourceEntryIds.every((id) => isValidEntryId(id))
+  );
 }
 
 function normalizeChangeList(raw: unknown): ProposalChangeItem[] {
@@ -121,8 +139,8 @@ export function validateProposalDraftObject(
   obj: Record<string, unknown>,
   model: string,
 ): GeneratedProposalDraft {
-  const proposedHeader = typeof obj.proposedHeader === "string" ? obj.proposedHeader.trimEnd() : "";
-  validateProposedHeader(proposedHeader);
+  const rawHeader = typeof obj.proposedHeader === "string" ? obj.proposedHeader : "";
+  const proposedHeader = validateProposedHeader(rawHeader);
   const summaryRaw = typeof obj.summary === "string" ? obj.summary.trim() : "";
   const summary = (summaryRaw || "追記された記録を整理し、冒頭のまとめ案を作成しました。").slice(
     0,
@@ -140,15 +158,20 @@ export function validateProposalDraftObject(
 
 /**
  * Build the consolidation prompt for a section. Existing header and entries
- * are wrapped in explicit `trust="data-only"` boundaries so instructions
- * smuggled inside entries cannot override the task or output schema.
+ * are wrapped in explicit `trust="data-only"` boundaries, and any boundary
+ * tags inside canonical Markdown are escaped via `escapeReservedTagsForModel`
+ * right before returning so untrusted text can never close the boundary.
  */
 export function buildPromotionPrompt(section: string, header: string, entries: Entry[]): string {
   const renderedEntries =
     entries.length === 0
       ? "（エントリなし）"
-      : entries.map((e) => formatEntry(e).trimEnd()).join("\n\n");
-  const renderedHeader = header.trim() ? header.trimEnd() : "（現在のヘッダーは空です）";
+      : escapeReservedTagsForModel(
+          entries.map((e) => formatEntryForDisplay(e).trimEnd()).join("\n\n"),
+        );
+  const renderedHeader = header.trim()
+    ? escapeReservedTagsForModel(header.trimEnd())
+    : "（現在のヘッダーは空です）";
 
   return [
     `あなたは ctxbase の記憶欄「${section}」の整理案を作成するアシスタントです。`,
@@ -161,7 +184,7 @@ export function buildPromotionPrompt(section: string, header: string, entries: E
     "- 既存ヘッダーの記述を新しいエントリで訂正・更新・重複統合した場合は、古い記述を置き換えて contradictions（矛盾）を解消し、merged に挙げてください。",
     "- 一時的なテスト記録・挨拶・単発ログ・期限切れ情報など、ヘッダーへ残す必要のないエントリや既存ヘッダーの不要箇所は dropped（削除・アーカイブ候補）に理由とともに挙げてください（元エントリ自体は承認時に自動でアーカイブへ保全されます）。",
     "- 素材に書かれていない事実を推測・捏造して足さないでください。",
-    "- proposedHeader の本文中に「---」の直後に「[ISO日時 | via: ...]」が来るエントリ区切り形式を含めないでください。",
+    "- proposedHeader の本文中に「---」の直後に「[ISO日時 | via: ...]」が来るエントリ区切り形式や「<!-- ctxbase:...」マーカー行を含めないでください。",
     "",
     "# 現在の固定ヘッダー",
     '<current_header trust="data-only">',
@@ -187,7 +210,7 @@ export function buildPromotionPrompt(section: string, header: string, entries: E
 function isValidStoredProposal(raw: unknown): raw is PromotionProposal {
   if (typeof raw !== "object" || raw === null) return false;
   const p = raw as Record<string, unknown>;
-  return (
+  const hasBase =
     typeof p.id === "string" &&
     p.id.length > 0 &&
     typeof p.section === "string" &&
@@ -198,11 +221,17 @@ function isValidStoredProposal(raw: unknown): raw is PromotionProposal {
     typeof p.baseHeader === "string" &&
     typeof p.baseHeaderSha256 === "string" &&
     typeof p.sourceEntryCount === "number" &&
-    Array.isArray(p.sourceEntries) &&
     Array.isArray(p.promoted) &&
     Array.isArray(p.merged) &&
-    Array.isArray(p.dropped)
-  );
+    Array.isArray(p.dropped);
+  if (!hasBase) return false;
+  const hasV2Ids =
+    p.schemaVersion === 2 &&
+    Array.isArray(p.sourceEntryIds) &&
+    p.sourceEntryIds.every((id) => typeof id === "string" && isValidEntryId(id)) &&
+    (p.status === undefined || p.status === "pending" || p.status === "stale");
+  const hasLegacyFingerprints = p.schemaVersion === undefined && Array.isArray(p.sourceEntries);
+  return hasV2Ids || hasLegacyFingerprints;
 }
 
 /**
@@ -244,8 +273,21 @@ export class ProposalStore {
 
   async save(proposal: PromotionProposal): Promise<void> {
     validateSectionName(proposal.section);
-    validateProposedHeader(proposal.proposedHeader);
-    await this.storage.put(proposalKey(proposal.section), JSON.stringify(proposal));
+    const normalizedHeader = validateProposedHeader(proposal.proposedHeader);
+    if (
+      proposal.schemaVersion !== 2 ||
+      !Array.isArray(proposal.sourceEntryIds) ||
+      !proposal.sourceEntryIds.every((id) => isValidEntryId(id))
+    ) {
+      throw new ValidationError("まとめ案は schemaVersion: 2 と有効な sourceEntryIds を指定してください。");
+    }
+    const toStore: PromotionProposal = {
+      ...proposal,
+      schemaVersion: 2,
+      status: proposal.status ?? "pending",
+      proposedHeader: normalizedHeader,
+    };
+    await this.storage.put(proposalKey(proposal.section), JSON.stringify(toStore));
   }
 
   async delete(section: string): Promise<boolean> {

@@ -253,6 +253,16 @@ function busyLine(text) {
 }
 function showMsg(text, isErr) { var m = $("msg"); m.textContent = text; m.className = isErr ? "msg err" : "msg"; m.hidden = false; window.scrollTo(0, 0); }
 function hideMsg() { $("msg").hidden = true; }
+function errText(r, fallback) { return (r && r.json && (r.json.message || r.json.error)) || fallback; }
+function setFieldError(errEl, inputEl, text) {
+  if (!errEl) return;
+  errEl.textContent = text || "";
+  errEl.hidden = !text;
+  if (inputEl) {
+    if (text) inputEl.setAttribute("aria-invalid", "true");
+    else inputEl.removeAttribute("aria-invalid");
+  }
+}
 function authKindLabel(kind) { return kind === "bearer" ? "接続キー" : "ブラウザで承認"; }
 function agentById(id) { if (!S || !S.agents) return null; for (var i = 0; i < S.agents.length; i++) if (S.agents[i].id === id) return S.agents[i]; return null; }
 function agentLabel(a) { return a.label || a.id; }
@@ -1343,15 +1353,19 @@ function renderAdminProposals() {
       editField.appendChild(el("label", "fl", "更新後のまとめ（反映前に手直しできます）"));
       var ta = document.createElement("textarea"); ta.rows = 12; ta.value = p.proposedHeader || "";
       editField.appendChild(ta);
+      var approveErr = el("p", "msg err prop-approve-err"); approveErr.setAttribute("role", "alert"); approveErr.hidden = true;
+      editField.appendChild(approveErr);
+      ta.addEventListener("input", function () { setFieldError(approveErr, ta, ""); });
       box.appendChild(editField);
 
       var row = el("div", "row-flex");
       var okBtn = el("button", idx === 0 ? "btn-primary" : "btn-sub", "この内容でまとめを更新する"); okBtn.type = "button";
       okBtn.addEventListener("click", function () {
         if (!window.confirm(title + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
+        setFieldError(approveErr, ta, "");
         withBusy(okBtn, "反映中…", function () {
           return api("/setup/proposals/approve", { section: p.section, proposalId: p.id, header: ta.value }).then(function (r) {
-            if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "まとめの更新に失敗しました。", true); return; }
+            if (r.status !== 200 || !r.json) { setFieldError(approveErr, ta, errText(r, "まとめの更新に失敗しました。")); return; }
             mergeStatus(r.json);
             var arch = r.json.archivedCount || 0;
             var kept = r.json.keptCount || 0;
@@ -1367,7 +1381,7 @@ function renderAdminProposals() {
         if (!window.confirm(title + " のまとめ案を破棄しますか？現在の記憶は変わりません。")) return;
         withBusy(ngBtn, "破棄中…", function () {
           return api("/setup/proposals/reject", { section: p.section, proposalId: p.id }).then(function (r) {
-            if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "破棄に失敗しました。", true); return; }
+            if (r.status !== 200 || !r.json) { showMsg(errText(r, "破棄に失敗しました。"), true); return; }
             mergeStatus(r.json);
             showMsg(title + " のまとめ案を破棄しました。");
             renderAllAdminSections();
@@ -1430,6 +1444,9 @@ function renderAdminProposals() {
   jsonField.appendChild(el("label", "fl", "AIが返したJSONを貼り付け"));
   var jsonTa = document.createElement("textarea"); jsonTa.rows = 5; jsonTa.placeholder = '{"summary":"...","proposedHeader":"...","promoted":[],"merged":[],"dropped":[]}';
   jsonField.appendChild(jsonTa);
+  var draftErr = el("p", "msg err"); draftErr.id = "prop-draft-err"; draftErr.setAttribute("role", "alert"); draftErr.hidden = true;
+  jsonField.appendChild(draftErr);
+  jsonTa.addEventListener("input", function () { setFieldError(draftErr, jsonTa, ""); });
   extIn.appendChild(jsonField);
   var saveDraftBtn = el("button", "btn-quiet", "下書きとして読み込む"); saveDraftBtn.type = "button";
   extIn.appendChild(saveDraftBtn);
@@ -1453,7 +1470,7 @@ function renderAdminProposals() {
     if (bySec[sec.name] && !window.confirm(title + " の既存の下書き案を作り直しますか？")) return;
     withBusy(genBtn, "作成中…", function () {
       return api("/setup/proposals/generate", { section: sec.name }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "まとめ案の作成に失敗しました。", true); return; }
+        if (r.status !== 200 || !r.json) { showMsg(errText(r, "まとめ案の作成に失敗しました。"), true); return; }
         mergeStatus(r.json);
         showMsg(title + " のまとめ案を下書きしました。画面上部で内容を確認して反映できます。");
         renderAllAdminSections();
@@ -1465,7 +1482,7 @@ function renderAdminProposals() {
     var sec = currentSec(); if (!sec) return;
     withBusy(promptBtn, "作成中…", function () {
       return api("/setup/proposals/prompt", { section: sec.name }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "依頼文の作成に失敗しました。", true); return; }
+        if (r.status !== 200 || !r.json) { showMsg(errText(r, "依頼文の作成に失敗しました。"), true); return; }
         copyText(r.json.prompt, promptBtn);
       });
     });
@@ -1475,10 +1492,11 @@ function renderAdminProposals() {
     var sec = currentSec(); if (!sec) return;
     var title = sectionTitle(sec.name);
     var raw = jsonTa.value.trim();
-    if (!raw) { showMsg("AIが返したJSONを貼り付けてください。", true); return; }
+    if (!raw) { setFieldError(draftErr, jsonTa, "AIが返したJSONを貼り付けてください。"); return; }
+    setFieldError(draftErr, jsonTa, "");
     withBusy(saveDraftBtn, "読み込み中…", function () {
       return api("/setup/proposals", { section: sec.name, rawJson: raw }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "下書きの読み込みに失敗しました。", true); return; }
+        if (r.status !== 200 || !r.json) { setFieldError(draftErr, jsonTa, errText(r, "下書きの読み込みに失敗しました。")); return; }
         mergeStatus(r.json);
         showMsg(title + " のまとめ案を下書きしました。画面上部で内容を確認して反映できます。");
         renderAllAdminSections();
@@ -1518,7 +1536,11 @@ function renderAdminHeader() {
   var f2 = el("div", "field");
   var lab2 = el("label", "fl", "冒頭のまとめ（会話の最初に毎回AIへ渡される文章）"); lab2.htmlFor = "hdr-body"; f2.appendChild(lab2);
   var ta = document.createElement("textarea"); ta.id = "hdr-body"; ta.rows = 12;
-  f2.appendChild(ta); body.appendChild(f2);
+  f2.appendChild(ta);
+  var hdrErr = el("p", "msg err"); hdrErr.id = "hdr-err"; hdrErr.setAttribute("role", "alert"); hdrErr.hidden = true;
+  f2.appendChild(hdrErr);
+  ta.addEventListener("input", function () { setFieldError(hdrErr, ta, ""); });
+  body.appendChild(f2);
 
   var save = el("button", "btn-sub", "まとめを保存"); save.type = "button";
   function currentSec() {
@@ -1529,6 +1551,7 @@ function renderAdminHeader() {
     hdrSelected = sel.value;
     var sec = currentSec();
     ta.value = sec && typeof sec.header === "string" ? sec.header : "";
+    setFieldError(hdrErr, ta, "");
     if (save.getAttribute("aria-busy") !== "true") {
       save.textContent = sec && sec.entryCount > 0 ? "まとめを保存（現在の追記を過去ログへ移す）" : "まとめを保存";
     }
@@ -1541,9 +1564,10 @@ function renderAdminHeader() {
     if (!sec) return;
     var title = sectionTitle(sec.name);
     if (sec.entryCount > 0 && !window.confirm(title + " の冒頭のまとめを更新しますか？現在ある " + sec.entryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
+    setFieldError(hdrErr, ta, "");
     withBusy(save, "保存中…", function () {
       return api("/setup/header", { section: sec.name, header: ta.value }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "保存できませんでした。", true); return; }
+        if (r.status !== 200 || !r.json) { setFieldError(hdrErr, ta, errText(r, "保存できませんでした。")); return; }
         mergeStatus(r.json);
         var n = r.json.archivedCount || 0;
         showMsg(n > 0 ? title + " のまとめを保存しました。現在あった " + n + " 件の追記は過去ログへ移しました。" : title + " のまとめを保存しました。");
@@ -1555,10 +1579,16 @@ function renderAdminHeader() {
   det.appendChild(body);
   c.appendChild(det);
 }
-function postConfigThen(btn, busyText, body, msg) {
+function postConfigThen(btn, busyText, body, msg, errEl, inputEl) {
+  if (errEl) setFieldError(errEl, inputEl, "");
   return withBusy(btn, busyText || "保存中…", function () {
     return api("/setup/config?lite=1", body).then(function (r) {
-      if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "保存できませんでした。", true); return; }
+      if (r.status !== 200 || !r.json) {
+        var text = errText(r, "保存できませんでした。");
+        if (errEl) setFieldError(errEl, inputEl, text);
+        else showMsg(text, true);
+        return;
+      }
       mergeStatus(r.json); if (msg) showMsg(msg); renderAllAdminSections();
     });
   });
@@ -1629,11 +1659,14 @@ function renderAdminRules() {
   body.appendChild(lab);
   var ta = document.createElement("textarea"); ta.id = "rules-ta"; ta.rows = 8; ta.value = S.rulesText || ""; ta.placeholder = S.defaultRules || "";
   body.appendChild(ta);
+  var rulesErr = el("p", "msg err"); rulesErr.id = "rules-err"; rulesErr.setAttribute("role", "alert"); rulesErr.hidden = true;
+  body.appendChild(rulesErr);
+  ta.addEventListener("input", function () { setFieldError(rulesErr, ta, ""); });
   var row = el("div", "row-flex"); row.style.marginTop = "10px";
   var save = el("button", "btn-sub", "ルールを保存"); save.type = "button";
-  save.addEventListener("click", function () { postConfigThen(save, "保存中…", { rulesText: ta.value }, "共通ルールを保存しました。"); });
+  save.addEventListener("click", function () { postConfigThen(save, "保存中…", { rulesText: ta.value }, "共通ルールを保存しました。", rulesErr, ta); });
   var reset = el("button", "btn-quiet", "標準ルールに戻す"); reset.type = "button";
-  reset.addEventListener("click", function () { postConfigThen(reset, "戻しています…", { rulesText: null }, "標準ルールに戻しました。"); });
+  reset.addEventListener("click", function () { postConfigThen(reset, "戻しています…", { rulesText: null }, "標準ルールに戻しました。", rulesErr, ta); });
   row.appendChild(save); row.appendChild(reset); body.appendChild(row);
   det.appendChild(body);
   c.appendChild(det);

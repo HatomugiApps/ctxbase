@@ -16,6 +16,7 @@ import {
   InMemoryStorage,
   SYSTEM_CONFIG_KEY,
   parseFile,
+  renderFile,
   sha256Hex,
   type CtxbaseConfig,
   type StoragePort,
@@ -919,13 +920,13 @@ test("SectionAppender DO serializes concurrent append and updateHeader over asyn
 
   await appender.fetch(req({
     section: "shared",
-    entry: { at: "2026-12-08T01:00:00Z", via: "alice", body: "DO事前" },
+    entry: { id: "ent_do_0", at: "2026-12-08T01:00:00Z", via: "alice", body: "DO事前" },
   }));
 
   await Promise.all([
     appender.fetch(req({
       section: "shared",
-      entry: { at: "2026-12-08T01:01:00Z", via: "bob", body: "DO同時1" },
+      entry: { id: "ent_do_1", at: "2026-12-08T01:01:00Z", via: "bob", body: "DO同時1" },
     })),
     appender.fetch(req({
       op: "updateHeader",
@@ -934,7 +935,7 @@ test("SectionAppender DO serializes concurrent append and updateHeader over asyn
     })),
     appender.fetch(req({
       section: "shared",
-      entry: { at: "2026-12-08T01:02:00Z", via: "alice", body: "DO同時2" },
+      entry: { id: "ent_do_2", at: "2026-12-08T01:02:00Z", via: "alice", body: "DO同時2" },
     })),
   ]);
 
@@ -953,11 +954,16 @@ test("POST /setup/header groups archived entries by month and appends to existin
   const storage = new InMemoryStorage();
   await storage.put(
     "spaces/archive/shared-2026-11.md",
-    "# archive: shared (2026-11)\n\n---\n[2026-11-01T00:00:00Z | via: alice]\n\n既存の11月アーカイブ\n",
+    renderFile("# archive: shared (2026-11)", [
+      { id: "ent_nov_0", at: "2026-11-01T00:00:00Z", via: "alice", body: "既存の11月アーカイブ" },
+    ]),
   );
   await storage.put(
     "spaces/shared.md",
-    "# shared\n\n旧ヘッダー\n\n---\n[2026-11-28T12:00:00Z | via: bob]\n\n11月末エントリ\n\n---\n[2026-12-08T05:00:00Z | via: alice]\n\n12月エントリ\n",
+    renderFile("# shared\n\n旧ヘッダー", [
+      { id: "ent_nov_1", at: "2026-11-28T12:00:00Z", via: "bob", body: "11月末エントリ" },
+      { id: "ent_dec_1", at: "2026-12-08T05:00:00Z", via: "alice", body: "12月エントリ" },
+    ]),
   );
   const worker = createWorker({ storage, config: await baseConfig(), oauthSecret: OAUTH_SECRET });
   const res = await worker.fetch(
@@ -1217,7 +1223,7 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
 
 test("zero-touch maintenance: remember auto-drafts a summary proposal in background without mutating spaces/*", async () => {
   const storage = new InMemoryStorage();
-  await storage.put("spaces/shared.md", "# shared\n\n初期ヘッダー\n");
+  await storage.put("spaces/shared.md", renderFile("# shared\n\n初期ヘッダー", []));
   const cfg = await baseConfig();
   cfg.archive = { thresholdBytes: 32768, maxEntries: 20, keepEntries: 5 }; // auto-draft threshold = max(10, 20*0.5) = 10
   let genCalls = 0;
@@ -1311,7 +1317,7 @@ test("zero-touch maintenance: remember auto-drafts a summary proposal in backgro
 
 test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and proposals without browser", async () => {
   const storage = new InMemoryStorage();
-  await storage.put("spaces/shared.md", "# shared\n\n初期まとめ\n");
+  await storage.put("spaces/shared.md", renderFile("# shared\n\n初期まとめ", []));
   const provider = new StaticConfigProvider(await baseConfig(), storage);
   const worker = createWorker({
     storage,
