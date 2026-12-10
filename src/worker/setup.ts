@@ -30,6 +30,7 @@
 // page shows the plaintext exactly once, inside the finished snippet.
 
 import {
+  BACKUP_FORMAT_VERSION,
   BlockedError,
   Blocklist,
   ConfigConflictError,
@@ -48,6 +49,8 @@ import {
   MAX_ENTRY_CHARS,
   MAX_HEADER_BYTES,
   MAX_PROPOSAL_INPUT_BYTES,
+  MIGRATION_PRESERVATION_NOTE,
+  MIGRATION_ROLLBACK_NOTICE,
   MIN_ARCHIVE_KEEP_ENTRIES,
   MIN_ARCHIVE_MAX_ENTRIES,
   MIN_ARCHIVE_THRESHOLD_BYTES,
@@ -63,7 +66,9 @@ import {
   ProposalStore,
   ReservedStructureError,
   SYSTEM_CONFIG_KEY,
+  SYSTEM_CONFIG_QUARANTINE_PREFIX,
   SYSTEM_HEADER_HISTORY_PREFIX,
+  SYSTEM_PROPOSAL_QUARANTINE_PREFIX,
   SYSTEM_TRANSACTIONS_PREFIX,
   StorageUnavailableError,
   TransactionConflictError,
@@ -71,6 +76,7 @@ import {
   VERSION,
   ValidationError,
   agentSectionOwner,
+  buildMigrationDryRunReport,
   buildPromotionPrompt,
   byteLength,
   canRead,
@@ -82,7 +88,11 @@ import {
   deriveSessionCsrfToken,
   emptySystemConfigV2,
   evaluateWriteCandidateEntries,
+  executeMigrationApply,
+  filterBackupCandidateSummaries,
   hasDisallowedControlChars,
+  inspectMigrationProgress,
+  inspectOAuthClientJson,
   inspectPendingTransactions,
   isChallengeExpired,
   isInbox,
@@ -91,7 +101,11 @@ import {
   isReservedAgentId,
   isValidAgentId,
   isValidEntryId,
+  isValidMigrationDryRunReport,
+  isValidMigrationReportId,
   isValidSnapshotId,
+  loadRawProposalsForMigration,
+  migrationReportKey,
   normalizeRulesText,
   parseCurrentSectionKey,
   parseFile,
@@ -110,6 +124,7 @@ import {
   validateSystemConfigV2,
   type AgentStatusRecord,
   type AppendExecutor,
+  type ConfigMigrationConfirmationKind,
   type Entry,
   type FormatVersion,
   type MemoryService,
@@ -3133,7 +3148,451 @@ export function renderSetupPageResponse(opts: {
   );
 }
 
-// --- Owner-token-only diagnostics & config recovery (works even when config is invalid) ---
+// --- Owner-token-only diagnostics, migration APIs & config recovery ---
+
+const MIGRATION_DRY_RUN_ALLOWED_KEYS = new Set<string>([]);
+const MIGRATION_APPLY_ALLOWED_KEYS = new Set<string>([
+  "reportId",
+  "confirmations",
+  "backupPath",
+  "confirmNoRollback",
+]);
+const ALLOWED_MIGRATION_CONFIRMATIONS = new Set<ConfigMigrationConfirmationKind>([
+  "drop_custom_regex",
+  "clamp_limits",
+  "drop_unknown_fields",
+]);
+
+async function mapChunkedSetup<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  for (let i = 0; i < items.length; i += concurrency) {
+    const slice = items.slice(i, i + concurrency);
+    const chunk = await Promise.all(slice.map(fn));
+    for (let j = 0; j < chunk.length; j++) {
+      results[i + j] = chunk[j] as R;
+    }
+  }
+  return results;
+}
+
+async function loadMarkdownFilesForMigration(storage: StoragePort): Promise<Record<string, string>> {
+  const keys = await storage.list("spaces/");
+  const entries = await mapChunkedSetup(keys, 8, async (key) => {
+    const content = await storage.get(key);
+    return content !== null ? ([key, content] as const) : null;
+  });
+  const files: Record<string, string> = {};
+  for (const item of entries) {
+    if (item) files[item[0]] = item[1];
+  }
+  return files;
+}
+
+export interface SetupMigrationHandlerOptions {
+  provider: ConfigProvider;
+  storage: StoragePort;
+  requestId?: string;
+  now?: () => number;
+  logger?: StructuredLogger;
+  /** True when route layer already verified owner authentication (Bearer or Cookie+CSRF). */
+  ownerVerified?: boolean;
+}
+
+/**
+ * POST /setup/migration/dry-run (spec §4.1)
+ * Runs a full read-only migration audit, persists the secret-free report to
+ * `_system/migration-reports/<report-id>.json`, and returns the report + report ID.
+ * Available via owner token even when `_system/config.json` is `invalid` (spec §3.D).
+ */
+export async function handleSetupMigrationDryRun(
+  request: Request,
+  opts: SetupMigrationHandlerOptions,
+): Promise<Response> {
+  const requestId = opts.requestId ?? "";
+  const ownerHash = opts.provider.ownerTokenSha256();
+  if (!opts.ownerVerified) {
+    if (!ownerHash) {
+      return apiError(
+        503,
+        "config_invalid",
+        "オーナートークンハッシュを解決できないため移行 dry-run を実行できません。",
+        requestId,
+      );
+    }
+    if (!(await isOwnerTokenHash(request, ownerHash))) {
+      return unauthorized(requestId);
+    }
+  }
+
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId, { allowEmpty: true });
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, MIGRATION_DRY_RUN_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  const nowDate = new Date(opts.now ? opts.now() : Date.now());
+  const [snapshot, pendingJournals, markdownFiles, proposals] = await Promise.all([
+    opts.provider.getSnapshot(true),
+    inspectPendingTransactions(opts.storage),
+    loadMarkdownFilesForMigration(opts.storage),
+    loadRawProposalsForMigration(opts.storage),
+  ]);
+
+  let configRawText: string | null = null;
+  if (snapshot.state === "legacy" || (snapshot.state === "invalid" && snapshot.error?.source === "legacy")) {
+    configRawText = opts.provider.legacyConfigRaw ? opts.provider.legacyConfigRaw() : null;
+  } else if (snapshot.state !== "absent") {
+    configRawText = await opts.storage.get(SYSTEM_CONFIG_KEY);
+  }
+
+  const report = await buildMigrationDryRunReport({
+    now: nowDate,
+    configState: snapshot.state,
+    configRawText,
+    configRawObject: snapshot.rawV1,
+    configSystem: snapshot.system,
+    configInvalidIssues: snapshot.error?.issues,
+    configInvalidSource: snapshot.error?.source ?? null,
+    ownerTokenSha256: ownerHash,
+    markdownFiles,
+    proposals,
+    pendingJournals,
+  });
+
+  await opts.storage.put(report.reportKey, JSON.stringify(report));
+
+  emitLog(opts.logger, {
+    level: "info",
+    event: "migration_dry_run_completed",
+    requestId,
+    routeKind: "setup_migration_dry_run",
+    method: "POST",
+    status: 200,
+    actor: "owner",
+    reportId: report.reportId,
+    objectCount:
+      report.objects.markdown.filter((m) => m.needsMigration).length +
+      report.objects.proposals.filter((p) => p.needsMigration).length +
+      (report.objects.config.needsMigration ? 1 : 0),
+  });
+
+  return Response.json(report);
+}
+
+/**
+ * GET /setup/migration/report?reportId=<report-id>
+ * Fetch a previously generated dry-run migration report by ID.
+ */
+export async function handleSetupMigrationReportGet(
+  request: Request,
+  opts: SetupMigrationHandlerOptions,
+): Promise<Response> {
+  const requestId = opts.requestId ?? "";
+  const ownerHash = opts.provider.ownerTokenSha256();
+  if (!opts.ownerVerified) {
+    if (!ownerHash) {
+      return apiError(503, "config_invalid", "オーナートークンハッシュを解決できません。", requestId);
+    }
+    if (!(await isOwnerTokenHash(request, ownerHash))) {
+      return unauthorized(requestId);
+    }
+  }
+
+  const url = new URL(request.url);
+  const reportId = url.searchParams.get("reportId");
+  if (!isValidMigrationReportId(reportId)) {
+    return apiError(
+      400,
+      "invalid_argument",
+      "有効な reportId クエリパラメータを指定してください。",
+      requestId,
+    );
+  }
+  const key = migrationReportKey(reportId);
+  const raw = await opts.storage.get(key);
+  if (raw === null) {
+    return apiError(
+      404,
+      "not_found",
+      `指定された移行レポート（${reportId}）が見つかりません。先に移行 dry-run を実行してください。`,
+      requestId,
+      { reportId },
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return apiError(
+      422,
+      "data_format_invalid",
+      `移行レポート（${key}）の JSON が破損しています。新しく移行 dry-run を実行してください。`,
+      requestId,
+      { reportId, key },
+    );
+  }
+  if (!isValidMigrationDryRunReport(parsed)) {
+    return apiError(
+      422,
+      "data_format_invalid",
+      `移行レポート（${key}）の形式が不正です。新しく移行 dry-run を実行してください。`,
+      requestId,
+      { reportId, key },
+    );
+  }
+  return Response.json(parsed);
+}
+
+/**
+ * POST /setup/migration/apply (spec §4.1)
+ * Idempotent, resumable migration apply requiring a persisted dry-run `reportId`.
+ * Runs in strict order: Markdown (per section, single-file putVersioned CAS, no journal)
+ * -> Proposals (single-file CAS) -> Config (CAS + history; legacy creates `_system/config.json`
+ * without deleting `CTXBASE_CONFIG`).
+ */
+export async function handleSetupMigrationApply(
+  request: Request,
+  opts: SetupMigrationHandlerOptions,
+): Promise<Response> {
+  const requestId = opts.requestId ?? "";
+  const ownerHash = opts.provider.ownerTokenSha256();
+  if (!opts.ownerVerified) {
+    if (!ownerHash) {
+      return apiError(503, "config_invalid", "オーナートークンハッシュを解決できません。", requestId);
+    }
+    if (!(await isOwnerTokenHash(request, ownerHash))) {
+      return unauthorized(requestId);
+    }
+  }
+
+  const snapshot = await opts.provider.getSnapshot(true);
+  if (snapshot.state === "invalid") {
+    return apiError(
+      503,
+      "config_invalid",
+      "設定が破損しているため移行を適用できません。診断（GET /setup/diagnostics）と移行 dry-run で問題を確認し、設定の退避または復元を行ってください。",
+      requestId,
+      { configIssues: snapshot.error?.issues ?? [] },
+    );
+  }
+
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, MIGRATION_APPLY_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  if (!isValidMigrationReportId(body.reportId)) {
+    return apiError(
+      400,
+      "invalid_argument",
+      "移行の適用には有効な reportId が必須です。先に移行 dry-run を実行して reportId を取得してください。",
+      requestId,
+    );
+  }
+  const reportId = body.reportId;
+
+  if (body.confirmNoRollback === false) {
+    return apiError(
+      400,
+      "confirmation_required",
+      MIGRATION_ROLLBACK_NOTICE,
+      requestId,
+      { reportId },
+    );
+  }
+
+  let backupPath: string | null = null;
+  if (body.backupPath !== undefined && body.backupPath !== null) {
+    if (
+      typeof body.backupPath !== "string" ||
+      body.backupPath.trim().length === 0 ||
+      body.backupPath.length > 512 ||
+      hasDisallowedControlChars(body.backupPath)
+    ) {
+      return apiError(
+        400,
+        "invalid_argument",
+        "backupPath は 512 文字以内の制御文字を含まない文字列で指定してください。",
+        requestId,
+      );
+    }
+    backupPath = body.backupPath.trim();
+  }
+
+  const providedConfirmations = new Set<ConfigMigrationConfirmationKind>();
+  if (body.confirmations !== undefined) {
+    if (!Array.isArray(body.confirmations)) {
+      return apiError(
+        400,
+        "invalid_argument",
+        "confirmations は文字列の配列で指定してください。",
+        requestId,
+      );
+    }
+    for (const item of body.confirmations) {
+      if (typeof item !== "string" || !ALLOWED_MIGRATION_CONFIRMATIONS.has(item as ConfigMigrationConfirmationKind)) {
+        return apiError(
+          400,
+          "invalid_argument",
+          `未対応の confirmations 項目です: ${String(item)}`,
+          requestId,
+        );
+      }
+      providedConfirmations.add(item as ConfigMigrationConfirmationKind);
+    }
+  }
+
+  const reportKey = migrationReportKey(reportId);
+  const rawReport = await opts.storage.get(reportKey);
+  if (rawReport === null) {
+    return apiError(
+      404,
+      "not_found",
+      `指定された移行レポート（${reportId}）が見つかりません。先に移行 dry-run を実行してください。`,
+      requestId,
+      { reportId },
+    );
+  }
+  let parsedReport: unknown;
+  try {
+    parsedReport = JSON.parse(rawReport);
+  } catch {
+    return apiError(
+      422,
+      "data_format_invalid",
+      `移行レポート（${reportKey}）の JSON が破損しています。新しく移行 dry-run を実行してください。`,
+      requestId,
+      { reportId, key: reportKey },
+    );
+  }
+  if (!isValidMigrationDryRunReport(parsedReport)) {
+    return apiError(
+      422,
+      "data_format_invalid",
+      `移行レポート（${reportKey}）の形式が不正です。新しく移行 dry-run を実行してください。`,
+      requestId,
+      { reportId, key: reportKey },
+    );
+  }
+  const report = parsedReport;
+
+  const livePendingJournals = await inspectPendingTransactions(opts.storage);
+  if (livePendingJournals.length > 0) {
+    return apiError(
+      409,
+      "pending_journal",
+      `未完了のトランザクションジャーナルが ${livePendingJournals.length} 件あるため移行を適用できません。先に POST /setup/recovery/transactions で復旧してください。`,
+      requestId,
+      { reportId, pendingJournals: livePendingJournals },
+    );
+  }
+
+  if (!report.canApply || report.blockers.length > 0) {
+    return apiError(
+      409,
+      "migration_blocked",
+      `移行を止める問題（blocker）が ${report.blockers.length} 件あるため適用できません。問題を解消してから新しく dry-run を実行してください。`,
+      requestId,
+      { reportId, blockers: report.blockers },
+    );
+  }
+
+  const missingConfirmations = report.requiredConfirmations.filter((c) => !providedConfirmations.has(c));
+  if (missingConfirmations.length > 0) {
+    return apiError(
+      409,
+      "migration_confirmation_required",
+      `オーナー確認が必要な設定項目が未確認のため移行を停止しました（未確認: ${missingConfirmations.join(", ")}）。dry-run レポートを確認のうえ明示的に確認を指定して再実行してください。`,
+      requestId,
+      {
+        reportId,
+        requiredConfirmations: report.requiredConfirmations,
+        missingConfirmations,
+      },
+    );
+  }
+
+  const nowDate = new Date(opts.now ? opts.now() : Date.now());
+  const outcome = await executeMigrationApply({
+    report,
+    storage: opts.storage,
+    ownerTokenSha256: ownerHash,
+    confirmations: {
+      dropCustomRegex: providedConfirmations.has("drop_custom_regex"),
+      clampLimits: providedConfirmations.has("clamp_limits"),
+      dropUnknownFields: providedConfirmations.has("drop_unknown_fields"),
+    },
+    readLegacyConfigRaw: () => (opts.provider.legacyConfigRaw ? opts.provider.legacyConfigRaw() : null),
+    saveConfigV2: async (cfg, expectedVersion) =>
+      opts.provider.store.saveSystemConfigV2(cfg, expectedVersion, {
+        ownerTokenSha256: ownerHash,
+        now: nowDate,
+        allowOverwriteLegacy: true,
+      }),
+    onConfigSaved: () => opts.provider.invalidateCache(),
+  });
+
+  if (!outcome.ok) {
+    emitLog(opts.logger, {
+      level: "warn",
+      event: "migration_apply_failed",
+      requestId,
+      routeKind: "setup_migration_apply",
+      method: "POST",
+      status: outcome.httpStatus,
+      errorCode: outcome.error,
+      actor: "owner",
+      reportId: outcome.reportId,
+      section: outcome.section,
+    });
+    return apiError(outcome.httpStatus, outcome.error, outcome.message, requestId, {
+      reportId: outcome.reportId,
+      phase: outcome.phase,
+      ...(outcome.conflictKey ? { conflictKey: outcome.conflictKey } : {}),
+      ...(outcome.failedKey ? { failedKey: outcome.failedKey } : {}),
+      ...(outcome.section ? { section: outcome.section } : {}),
+      applied: outcome.applied,
+      skipped: outcome.skipped,
+      remaining: outcome.remaining,
+      resumableWithSameReportId: outcome.resumableWithSameReportId,
+    });
+  }
+
+  emitLog(opts.logger, {
+    level: "info",
+    event: "migration_apply_completed",
+    requestId,
+    routeKind: "setup_migration_apply",
+    method: "POST",
+    status: 200,
+    actor: "owner",
+    reportId: outcome.reportId,
+    objectCount: outcome.applied.length + outcome.skipped.length,
+  });
+
+  return Response.json({
+    ok: true,
+    reportId: outcome.reportId,
+    backupPath,
+    rollbackNotice: MIGRATION_ROLLBACK_NOTICE,
+    preservationNote: MIGRATION_PRESERVATION_NOTE,
+    applied: outcome.applied,
+    skipped: outcome.skipped,
+    sectionsCompleted: outcome.sectionsCompleted,
+    summary: outcome.summary,
+    compatibility: report.compatibility,
+    legacySecretNotice: outcome.legacySecretNotice,
+  });
+}
+
+export interface DiagnosticsOptions {
+  appends?: AppendExecutor;
+  hasDurableObjectBinding?: boolean;
+}
 
 export async function handleSetupDiagnostics(
   request: Request,
@@ -3143,6 +3602,7 @@ export async function handleSetupDiagnostics(
   rateLimiters?: RateLimiterBindings,
   requestId = "",
   oauthStore?: OAuthStore,
+  diagOpts: DiagnosticsOptions = {},
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
@@ -3159,6 +3619,53 @@ export async function handleSetupDiagnostics(
 
   const effectiveOAuthStore = oauthStore ?? new OAuthStore(storage);
   const proposalStore = new ProposalStore(storage);
+
+  // R2 health + object listing for backup readiness and storage summaries.
+  let r2Health: { ok: boolean; objectCount: number; error?: string } = { ok: true, objectCount: 0 };
+  let allSummaries: Awaited<ReturnType<StoragePort["listDetailed"]>> = [];
+  try {
+    allSummaries = await storage.listDetailed("");
+    r2Health = { ok: true, objectCount: allSummaries.length };
+  } catch {
+    r2Health = { ok: false, objectCount: 0, error: "storage_unavailable" };
+  }
+
+  // Durable Object health check via `ping("shared")`.
+  const hasDoBinding = Boolean(diagOpts.hasDurableObjectBinding);
+  let durableObjectHealth: {
+    configured: boolean;
+    ok: boolean;
+    mode: "durable_object" | "in_process";
+    section: string;
+    error?: string;
+  };
+  if (diagOpts.appends?.ping) {
+    try {
+      await diagOpts.appends.ping("shared");
+      durableObjectHealth = {
+        configured: hasDoBinding,
+        ok: true,
+        mode: hasDoBinding ? "durable_object" : "in_process",
+        section: "shared",
+      };
+    } catch {
+      durableObjectHealth = {
+        configured: hasDoBinding,
+        ok: false,
+        mode: hasDoBinding ? "durable_object" : "in_process",
+        section: "shared",
+        error: "durable_object_unavailable",
+      };
+    }
+  } else {
+    durableObjectHealth = {
+      configured: hasDoBinding,
+      ok: true,
+      mode: hasDoBinding ? "durable_object" : "in_process",
+      section: "shared",
+    };
+  }
+
   const [
     snapshot,
     configHistory,
@@ -3179,6 +3686,52 @@ export async function handleSetupDiagnostics(
     resolvePromotionLlm(),
   ]);
 
+  const migration = await inspectMigrationProgress({
+    storage,
+    spaceKeys,
+    configState: snapshot.state,
+    configRawObject: snapshot.rawV1,
+    ownerTokenSha256: ownerHash,
+    proposals: proposalScan.proposals,
+    proposalErrors: proposalScan.errors,
+  });
+
+  // Backup readiness summary aligned with Stage 10 K manifest rules.
+  const backupCandidates = filterBackupCandidateSummaries(allSummaries);
+  const oauthCandidates = backupCandidates.filter((c) => c.classification.kind === "oauth_client");
+  const approvedOAuthKeys = new Set<string>();
+  if (oauthCandidates.length > 0) {
+    const checks = await mapChunkedSetup(oauthCandidates, 8, async (item) => {
+      const raw = await storage.get(item.summary.key);
+      if (raw === null) return { key: item.summary.key, include: false };
+      const inspected = inspectOAuthClientJson(raw, item.classification.clientId as string);
+      return { key: item.summary.key, include: inspected.ok && inspected.approved };
+    });
+    for (const c of checks) {
+      if (c.include) approvedOAuthKeys.add(c.key);
+    }
+  }
+  let backupAllowlistedCount = 0;
+  let backupTotalBytes = 0;
+  for (const item of backupCandidates) {
+    if (item.classification.kind === "oauth_client" && !approvedOAuthKeys.has(item.summary.key)) {
+      continue;
+    }
+    backupAllowlistedCount++;
+    backupTotalBytes += item.summary.size;
+  }
+  const backupBlockedReasons: string[] = [];
+  if (pendingTransactions.length > 0) backupBlockedReasons.push("pending_journal");
+  if (snapshot.state === "invalid") backupBlockedReasons.push("config_invalid");
+  if (!r2Health.ok) backupBlockedReasons.push("storage_unavailable");
+
+  const quarantinedConfigCount = allSummaries.filter((s) =>
+    s.key.startsWith(SYSTEM_CONFIG_QUARANTINE_PREFIX),
+  ).length;
+  const quarantinedProposalCount = allSummaries.filter((s) =>
+    s.key.startsWith(SYSTEM_PROPOSAL_QUARANTINE_PREFIX),
+  ).length;
+
   const rateLimitBindings = inspectRateLimitBindings(rateLimiters);
 
   const currentSections: string[] = [];
@@ -3198,7 +3751,15 @@ export async function handleSetupDiagnostics(
         ? "CTXBASE_CONFIG"
         : SYSTEM_CONFIG_KEY;
 
+  const migrationRequired = snapshot.migrationRequired || migration.required;
+
   const recoverySteps: string[] = [];
+  if (!r2Health.ok) {
+    recoverySteps.push("R2 バケットへの接続を確認してください。");
+  }
+  if (!durableObjectHealth.ok) {
+    recoverySteps.push("Durable Object（SectionAppender）のバインディングと稼働状態を確認してください。");
+  }
   if (!rateLimitBindings.ok) {
     recoverySteps.push(
       `Rate Limiting binding が不足しています（未設定: ${rateLimitBindings.missing.join(", ")}）。wrangler.toml の [[ratelimits]] 設定と Wrangler 4.36.0 以上でのデプロイを確認してください。`,
@@ -3222,9 +3783,13 @@ export async function handleSetupDiagnostics(
         '設定込みバックアップから戻すには、POST /setup/recovery/config に action: "restore_backup" と config（v2 JSON）、expectedConfigVersion を指定してください。',
       );
     }
-  } else if (snapshot.migrationRequired) {
+  } else if (migrationRequired) {
+    const pendingHint =
+      migration.pendingSections.length > 0
+        ? `（未移行欄: ${migration.pendingSections.join(", ")} / 完了済み欄: ${migration.completedSections.join(", ") || "なし"}）`
+        : "";
     recoverySteps.push(
-      "設定は旧形式（v1 / legacy）のため読み取り専用です。設定込みバックアップを取得し、移行 dry-run で確認してから v2 へ移行してください。",
+      `旧形式データまたは設定が残っているため変更が制限されています${pendingHint}。設定込みバックアップ（npm run backup）を取得し、npm run migrate -- dry-run で確認してから npm run migrate -- apply --report <report-id> --backup <パス> を実行してください。`,
     );
   } else if (snapshot.state === "absent" && (spaceKeys.length > 0 || headerHistoryKeys.length > 0 || oauthSummary.approvedClientCount > 0)) {
     recoverySteps.push(
@@ -3250,15 +3815,77 @@ export async function handleSetupDiagnostics(
     );
   }
 
+  const backupReadiness = {
+    backupFormatVersion: BACKUP_FORMAT_VERSION,
+    canBackup: backupBlockedReasons.length === 0,
+    blockedReasons: backupBlockedReasons,
+    allowlistedObjectCount: backupAllowlistedCount,
+    totalBytes: backupTotalBytes,
+    excludedObjectCount: Math.max(0, allSummaries.length - backupAllowlistedCount),
+    invalidArchiveKeyCount: archiveScan.invalid.length,
+    quarantinedConfigCount,
+    quarantinedProposalCount,
+    manifestEndpoint: "/setup/backup/manifest",
+  };
+
+  const bindings = {
+    r2: r2Health,
+    durableObject: durableObjectHealth,
+    rateLimitBindings,
+    ownerTokenHashConfigured: Boolean(ownerHash),
+    legacyConfigSecretPresent: Boolean(provider.legacyConfigRaw && provider.legacyConfigRaw()),
+  };
+
+  const recoveryPaths = {
+    configRecovery: {
+      endpoint: "POST /setup/recovery/config",
+      historyEndpoint: "GET /setup/recovery/config/history",
+      quarantinePrefix: SYSTEM_CONFIG_QUARANTINE_PREFIX,
+      actions: ["quarantine", "restore_history", "restore_backup"],
+    },
+    transactionRecovery: {
+      endpoint: "POST /setup/recovery/transactions",
+      cli: "npm run admin -- recovery transactions [<欄名>]",
+    },
+    proposalRecovery: {
+      endpoint: "POST /setup/proposals/recover",
+      quarantinePrefix: SYSTEM_PROPOSAL_QUARANTINE_PREFIX,
+      actions: ["quarantine", "delete"],
+      cli: "npm run admin -- proposal recover <欄名> <--quarantine|--delete>",
+    },
+    backup: {
+      manifestEndpoint: "GET /setup/backup/manifest",
+      objectEndpoint: "GET /setup/backup/object",
+      cli: "npm run backup -- <出力先ディレクトリ>",
+    },
+    restore: {
+      preflightEndpoint: "POST /setup/restore/preflight",
+      objectEndpoint: "POST /setup/restore/object",
+      cli: "npm run restore -- <バックアップディレクトリ> [--apply]",
+    },
+    migration: {
+      dryRunEndpoint: "POST /setup/migration/dry-run",
+      applyEndpoint: "POST /setup/migration/apply",
+      reportEndpoint: "GET /setup/migration/report?reportId=<report-id>",
+      cliDryRun: "npm run migrate -- dry-run",
+      cliApply: "npm run migrate -- apply --report <report-id> --backup <バックアップパス>",
+    },
+  };
+
   return Response.json({
     version: VERSION,
     configState: snapshot.state,
     configVersion: snapshot.version,
     schemaVersion: snapshot.state === "v2" ? 2 : snapshot.state === "v1" ? 1 : null,
-    migrationRequired: snapshot.migrationRequired,
+    migrationRequired,
     configTarget,
     configIssues: snapshot.error?.issues ?? [],
     configHistory,
+    r2: r2Health,
+    durableObject: durableObjectHealth,
+    bindings,
+    migration,
+    backupReadiness,
     pendingTransactionCount: pendingTransactions.length,
     pendingTransactions,
     proposalErrorCount: proposalScan.errors.length,
@@ -3274,6 +3901,7 @@ export async function handleSetupDiagnostics(
     },
     promotionLlm: buildPromotionLlmStatus(llmBinding.resolution),
     oauth: oauthSummary,
+    recoveryPaths,
     recoverySteps,
   });
 }

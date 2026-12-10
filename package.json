@@ -16,6 +16,7 @@
   "pull": "node scripts/pull.mjs",
   "backup": "node scripts/backup.mjs",
   "restore": "node scripts/restore.mjs",
+  "migrate": "node scripts/migrate.mjs",
   "smoke": "npm run build && node scripts/smoke.mjs",
   "test": "npm run build && node --test dist/tests/*.test.js",
   "typecheck": "tsc --noEmit",

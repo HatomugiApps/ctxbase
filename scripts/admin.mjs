@@ -25,6 +25,7 @@ import {
   assertNoTokenArg,
   confirmDestructive,
   createOwnerClient,
+  formatDiagnosticsLines,
   resolveOwnerConfig,
   takeBool,
   takeOption,
@@ -38,7 +39,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 
 コマンド:
   npm run admin -- status
-  npm run admin -- diagnostics
+  npm run admin -- diagnostics [--json]
   npm run admin -- session revoke-all [--yes]
   npm run admin -- recovery transactions [<欄名>]
   npm run admin -- inbox
@@ -73,6 +74,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- export [<出力先JSONパス>]        （記録だけのJSON出力。設定は含みません）
   npm run admin -- backup [<出力先ディレクトリ>]      （設定込みバックアップ。\`npm run backup\` と同じ共通処理）
   npm run admin -- restore <バックアップ> [--apply]   （空環境への復元・既定dry-run。\`npm run restore\` と同じ共通処理）
+  npm run migrate -- dry-run | apply --report <id>    （データ形式 v2 / 設定 schema v2 への移行専用CLI）
 `;
 
 const argv = process.argv.slice(2);
@@ -231,60 +233,13 @@ if (cmd === "status") {
     }
   }
 } else if (cmd === "diagnostics") {
+  const jsonOutput = takeBool(args, "--json");
   const diag = await callSetup("/setup/diagnostics");
-  console.log(`ctxbase v${diag.version} 診断 (${base})`);
-  console.log(`設定状態: ${diag.configState} / 対象: ${diag.configTarget} / configVersion=${diag.configVersion ?? "null"}`);
-  if (diag.migrationRequired) console.log("移行要否: 必要");
-  if (Array.isArray(diag.configIssues) && diag.configIssues.length > 0) {
-    console.log("\n[設定の問題]");
-    for (const issue of diag.configIssues) {
-      console.log(`  - ${issue.path} [${issue.code}]: ${issue.message}`);
-    }
-  }
-  if (Array.isArray(diag.configHistory) && diag.configHistory.length > 0) {
-    console.log(`\n[設定履歴] ${diag.configHistory.length} 件`);
-    for (const h of diag.configHistory) {
-      console.log(`  - ${h.operationId} (${h.savedAt ?? "日時不明"})`);
-    }
-  }
-  if (Array.isArray(diag.pendingTransactions) && diag.pendingTransactions.length > 0) {
-    console.log(`\n[未完了のトランザクション] ${diag.pendingTransactions.length} 件`);
-    for (const tx of diag.pendingTransactions) {
-      if (tx.valid) {
-        console.log(
-          `  - ${tx.section}: ${tx.type} (op=${tx.operationId}, archives=${tx.archiveMoveCount}, createdAt=${tx.createdAt})`,
-        );
-      } else {
-        console.log(`  - ${tx.key} [破損]: ${tx.error ?? "解析不可"}`);
-      }
-    }
-  }
-  if (Array.isArray(diag.proposalErrors) && diag.proposalErrors.length > 0) {
-    console.log(`\n[破損したまとめ案] ${diag.proposalErrors.length} 件`);
-    for (const pe of diag.proposalErrors) {
-      console.log(`  - ${pe.section ?? pe.key} [${pe.code}]: ${pe.message}`);
-    }
-  }
-  if (diag.promotionLlm) {
-    const llm = diag.promotionLlm;
-    console.log("\n[まとめ案の手動生成（外部LLM）]");
-    console.log(`  APIキー: ${llm.hasApiKey ? "あり" : "なし"} / 送信先確定: ${llm.canResolveDestination ? "可能" : "不可"}`);
-    if (llm.canResolveDestination) {
-      console.log(`  送信先: ${llm.provider} / ${llm.model} (${llm.baseUrl})`);
-    } else if (llm.message) {
-      console.log(`  理由: ${llm.message}`);
-    }
-  }
-  if (diag.rateLimitBindings) {
-    const rl = diag.rateLimitBindings;
-    console.log(
-      `\n[レート制限 binding] ${rl.ok ? "OK" : `不足あり（未設定: ${(rl.missing || []).join(", ")}）`}`,
-    );
-  }
-  if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
-    console.log("\n[復旧手順]");
-    for (const step of diag.recoverySteps) {
-      console.log(`  - ${step}`);
+  if (jsonOutput) {
+    console.log(JSON.stringify(diag, null, 2));
+  } else {
+    for (const line of formatDiagnosticsLines(diag, base)) {
+      console.log(line);
     }
   }
 } else if (cmd === "session") {

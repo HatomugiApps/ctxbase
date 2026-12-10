@@ -1169,11 +1169,24 @@ export type ConfigConversionIssueCode =
   | "invalid_acl"
   | "invalid_field";
 
+export type ConfigMigrationConfirmationKind =
+  | "drop_custom_regex"
+  | "clamp_limits"
+  | "drop_unknown_fields";
+
+export interface ConfigMigrationConfirmations {
+  dropCustomRegex?: boolean;
+  clampLimits?: boolean;
+  dropUnknownFields?: boolean;
+}
+
 export interface ConfigConversionIssue {
   path: string;
   code: ConfigConversionIssueCode;
   message: string;
-  /** Safe metadata (e.g., regex count/labels). Never contains regex pattern bodies or token hashes. */
+  /** Set when this issue can be resolved via explicit owner confirmation on migration apply. */
+  confirmationKind?: ConfigMigrationConfirmationKind;
+  /** Safe metadata (e.g., regex count/labels or recommended limit). Never contains regex pattern bodies or token hashes. */
   detail?: Record<string, unknown>;
 }
 
@@ -1182,11 +1195,31 @@ export interface ConfigConversionResult {
   config: SystemConfigV2 | null;
   issues: ConfigConversionIssue[];
   autoFixes: string[];
+  /** Custom regex summary (never contains pattern bodies). */
+  customRegex: {
+    present: boolean;
+    count: number;
+    labels: string[];
+  };
 }
 
 export interface ConvertConfigOptions {
   source?: "v1" | "legacy";
   ownerTokenSha256?: string | null;
+  /**
+   * Explicit owner confirmations for dropping deprecated custom regexes,
+   * clamping out-of-range numeric limits to v2 bounds, or dropping unknown fields.
+   * Defaults to all false (never silently drops or clamps).
+   */
+  confirmations?: ConfigMigrationConfirmations;
+}
+
+function clampInteger(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const intVal = Math.floor(value);
+  if (intVal < min) return min;
+  if (intVal > max) return max;
+  return intVal;
 }
 
 /**
@@ -1223,6 +1256,8 @@ export function convertLegacyOrV1ConfigToV2(
 
   const issues: ConfigConversionIssue[] = [];
   const autoFixes: string[] = [];
+  const confirmations = opts.confirmations ?? {};
+  const customRegex = { present: false, count: 0, labels: [] as string[] };
 
   if (!isPlainObject(raw)) {
     return {
@@ -1230,16 +1265,22 @@ export function convertLegacyOrV1ConfigToV2(
       config: null,
       issues: [{ path: "$", code: "invalid_field", message: "設定のルートはJSONオブジェクトである必要があります。" }],
       autoFixes,
+      customRegex,
     };
   }
 
   for (const key of Object.keys(raw)) {
     if (!allowedRoot.has(key)) {
-      issues.push({
-        path: key,
-        code: "unknown_field",
-        message: `未知のフィールド "${key}" が含まれています。オーナーの確認なしに破棄できません。`,
-      });
+      if (confirmations.dropUnknownFields) {
+        autoFixes.push(`オーナー確認により未知のフィールド "${key}" を除外しました。`);
+      } else {
+        issues.push({
+          path: key,
+          code: "unknown_field",
+          confirmationKind: "drop_unknown_fields",
+          message: `未知のフィールド "${key}" が含まれています。オーナーの確認なしに破棄できません。`,
+        });
+      }
     }
   }
 
@@ -1257,12 +1298,22 @@ export function convertLegacyOrV1ConfigToV2(
           ? p.label.trim()
           : `#${idx + 1}`,
       );
-      issues.push({
-        path: "extraBlockPatterns",
-        code: "unsupported_custom_regex",
-        message: `カスタム正規表現が ${raw.extraBlockPatterns.length} 件設定されています。v2 では廃止されたため、オーナーが無効化を確認するまで移行できません。`,
-        detail: { count: raw.extraBlockPatterns.length, labels },
-      });
+      customRegex.present = true;
+      customRegex.count = raw.extraBlockPatterns.length;
+      customRegex.labels = labels;
+      if (confirmations.dropCustomRegex) {
+        autoFixes.push(
+          `オーナー確認によりカスタム正規表現 ${raw.extraBlockPatterns.length} 件（ラベル: ${labels.join(", ")}）を無効化しました。`,
+        );
+      } else {
+        issues.push({
+          path: "extraBlockPatterns",
+          code: "unsupported_custom_regex",
+          confirmationKind: "drop_custom_regex",
+          message: `カスタム正規表現が ${raw.extraBlockPatterns.length} 件設定されています。v2 では廃止されたため、オーナーが無効化を確認するまで移行できません。`,
+          detail: { count: raw.extraBlockPatterns.length, labels },
+        });
+      }
     } else {
       autoFixes.push("空の extraBlockPatterns 配列を除去しました。");
     }
@@ -1293,11 +1344,16 @@ export function convertLegacyOrV1ConfigToV2(
       }
       for (const k of Object.keys(item)) {
         if (!V2_AGENT_KEYS.has(k)) {
-          issues.push({
-            path: `${basePath}.${k}`,
-            code: "unknown_field",
-            message: `未知の agent フィールド "${k}" が含まれています。オーナーの確認なしに破棄できません。`,
-          });
+          if (confirmations.dropUnknownFields) {
+            autoFixes.push(`オーナー確認により未知の agent フィールド "${basePath}.${k}" を除外しました。`);
+          } else {
+            issues.push({
+              path: `${basePath}.${k}`,
+              code: "unknown_field",
+              confirmationKind: "drop_unknown_fields",
+              message: `未知の agent フィールド "${k}" が含まれています。オーナーの確認なしに破棄できません。`,
+            });
+          }
         }
       }
 
@@ -1464,7 +1520,7 @@ export function convertLegacyOrV1ConfigToV2(
     });
   }
 
-  // archive: never silently clamp out-of-range values
+  // archive: never silently clamp out-of-range values unless explicitly confirmed by owner
   let archive: ArchiveOptions = { ...DEFAULT_ARCHIVE };
   if (raw.archive !== undefined) {
     if (!isPlainObject(raw.archive)) {
@@ -1472,60 +1528,114 @@ export function convertLegacyOrV1ConfigToV2(
     } else {
       for (const k of Object.keys(raw.archive)) {
         if (!V2_ARCHIVE_KEYS.has(k)) {
-          issues.push({
-            path: `archive.${k}`,
-            code: "unknown_field",
-            message: `未知の archive フィールド "${k}" が含まれています。`,
-          });
+          if (confirmations.dropUnknownFields) {
+            autoFixes.push(`オーナー確認により未知の archive フィールド "archive.${k}" を除外しました。`);
+          } else {
+            issues.push({
+              path: `archive.${k}`,
+              code: "unknown_field",
+              confirmationKind: "drop_unknown_fields",
+              message: `未知の archive フィールド "${k}" が含まれています。`,
+            });
+          }
         }
       }
       const th = raw.archive.thresholdBytes;
       const mx = raw.archive.maxEntries;
       const kp = raw.archive.keepEntries;
-      if (
-        typeof th !== "number" ||
-        !Number.isSafeInteger(th) ||
-        th < MIN_ARCHIVE_THRESHOLD_BYTES ||
-        th > MAX_ARCHIVE_THRESHOLD_BYTES
-      ) {
+
+      let nextTh = DEFAULT_ARCHIVE.thresholdBytes;
+      const thValid =
+        typeof th === "number" &&
+        Number.isSafeInteger(th) &&
+        th >= MIN_ARCHIVE_THRESHOLD_BYTES &&
+        th <= MAX_ARCHIVE_THRESHOLD_BYTES;
+      if (thValid) {
+        nextTh = th;
+      } else if (typeof th === "number" && Number.isFinite(th)) {
+        const recommended = clampInteger(th, MIN_ARCHIVE_THRESHOLD_BYTES, MAX_ARCHIVE_THRESHOLD_BYTES, DEFAULT_ARCHIVE.thresholdBytes);
+        if (confirmations.clampLimits) {
+          nextTh = recommended;
+          autoFixes.push(`オーナー確認により archive.thresholdBytes を ${th} から ${recommended} へ変更しました。`);
+        } else {
+          issues.push({
+            path: "archive.thresholdBytes",
+            code: "limit_out_of_range",
+            confirmationKind: "clamp_limits",
+            message: `archive.thresholdBytes は ${MIN_ARCHIVE_THRESHOLD_BYTES}〜${MAX_ARCHIVE_THRESHOLD_BYTES} の範囲である必要があります（現在 ${String(th)}、推奨 ${recommended}）。`,
+            detail: { current: th, min: MIN_ARCHIVE_THRESHOLD_BYTES, max: MAX_ARCHIVE_THRESHOLD_BYTES, recommended },
+          });
+        }
+      } else {
         issues.push({
           path: "archive.thresholdBytes",
           code: "limit_out_of_range",
           message: `archive.thresholdBytes は ${MIN_ARCHIVE_THRESHOLD_BYTES}〜${MAX_ARCHIVE_THRESHOLD_BYTES} の範囲である必要があります（現在 ${String(th)}）。`,
         });
       }
-      if (
-        typeof mx !== "number" ||
-        !Number.isSafeInteger(mx) ||
-        mx < MIN_ARCHIVE_MAX_ENTRIES ||
-        mx > MAX_ARCHIVE_MAX_ENTRIES
-      ) {
+
+      let nextMx = DEFAULT_ARCHIVE.maxEntries;
+      const mxValid =
+        typeof mx === "number" &&
+        Number.isSafeInteger(mx) &&
+        mx >= MIN_ARCHIVE_MAX_ENTRIES &&
+        mx <= MAX_ARCHIVE_MAX_ENTRIES;
+      if (mxValid) {
+        nextMx = mx;
+      } else if (typeof mx === "number" && Number.isFinite(mx)) {
+        const recommended = clampInteger(mx, MIN_ARCHIVE_MAX_ENTRIES, MAX_ARCHIVE_MAX_ENTRIES, DEFAULT_ARCHIVE.maxEntries);
+        if (confirmations.clampLimits) {
+          nextMx = recommended;
+          autoFixes.push(`オーナー確認により archive.maxEntries を ${mx} から ${recommended} へ変更しました。`);
+        } else {
+          issues.push({
+            path: "archive.maxEntries",
+            code: "limit_out_of_range",
+            confirmationKind: "clamp_limits",
+            message: `archive.maxEntries は ${MIN_ARCHIVE_MAX_ENTRIES}〜${MAX_ARCHIVE_MAX_ENTRIES} の範囲である必要があります（現在 ${String(mx)}、推奨 ${recommended}）。`,
+            detail: { current: mx, min: MIN_ARCHIVE_MAX_ENTRIES, max: MAX_ARCHIVE_MAX_ENTRIES, recommended },
+          });
+        }
+      } else {
         issues.push({
           path: "archive.maxEntries",
           code: "limit_out_of_range",
           message: `archive.maxEntries は ${MIN_ARCHIVE_MAX_ENTRIES}〜${MAX_ARCHIVE_MAX_ENTRIES} の範囲である必要があります（現在 ${String(mx)}）。`,
         });
       }
-      const maxKp = typeof mx === "number" && Number.isSafeInteger(mx) ? mx - 1 : MAX_ARCHIVE_MAX_ENTRIES - 1;
-      if (
-        typeof kp !== "number" ||
-        !Number.isSafeInteger(kp) ||
-        kp < MIN_ARCHIVE_KEEP_ENTRIES ||
-        kp > maxKp
-      ) {
+
+      const maxKp = Math.max(MIN_ARCHIVE_KEEP_ENTRIES, nextMx - 1);
+      let nextKp = Math.min(DEFAULT_ARCHIVE.keepEntries, maxKp);
+      const kpValid =
+        typeof kp === "number" &&
+        Number.isSafeInteger(kp) &&
+        kp >= MIN_ARCHIVE_KEEP_ENTRIES &&
+        kp <= maxKp;
+      if (kpValid) {
+        nextKp = kp;
+      } else if (typeof kp === "number" && Number.isFinite(kp)) {
+        const recommended = clampInteger(kp, MIN_ARCHIVE_KEEP_ENTRIES, maxKp, Math.min(DEFAULT_ARCHIVE.keepEntries, maxKp));
+        if (confirmations.clampLimits) {
+          nextKp = recommended;
+          autoFixes.push(`オーナー確認により archive.keepEntries を ${kp} から ${recommended} へ変更しました。`);
+        } else {
+          issues.push({
+            path: "archive.keepEntries",
+            code: "limit_out_of_range",
+            confirmationKind: "clamp_limits",
+            message: `archive.keepEntries は ${MIN_ARCHIVE_KEEP_ENTRIES} 以上かつ maxEntries 未満である必要があります（現在 ${String(kp)}、推奨 ${recommended}）。`,
+            detail: { current: kp, min: MIN_ARCHIVE_KEEP_ENTRIES, max: maxKp, recommended },
+          });
+        }
+      } else {
         issues.push({
           path: "archive.keepEntries",
           code: "limit_out_of_range",
           message: `archive.keepEntries は ${MIN_ARCHIVE_KEEP_ENTRIES} 以上かつ maxEntries 未満である必要があります（現在 ${String(kp)}）。`,
         });
       }
-      if (
-        typeof th === "number" &&
-        typeof mx === "number" &&
-        typeof kp === "number"
-      ) {
-        archive = { thresholdBytes: th, maxEntries: mx, keepEntries: kp };
-      }
+
+      archive = { thresholdBytes: nextTh, maxEntries: nextMx, keepEntries: nextKp };
     }
   } else {
     autoFixes.push("archive 設定を既定値で補完しました。");
@@ -1593,18 +1703,32 @@ export function convertLegacyOrV1ConfigToV2(
   if (raw.maxEntryChars === undefined) {
     autoFixes.push(`maxEntryChars を既定値（${DEFAULT_MAX_ENTRY_CHARS}）で補完しました。`);
   } else if (
-    typeof raw.maxEntryChars !== "number" ||
-    !Number.isSafeInteger(raw.maxEntryChars) ||
-    raw.maxEntryChars < MIN_ENTRY_CHARS ||
-    raw.maxEntryChars > MAX_ENTRY_CHARS
+    typeof raw.maxEntryChars === "number" &&
+    Number.isSafeInteger(raw.maxEntryChars) &&
+    raw.maxEntryChars >= MIN_ENTRY_CHARS &&
+    raw.maxEntryChars <= MAX_ENTRY_CHARS
   ) {
+    maxEntryChars = raw.maxEntryChars;
+  } else if (typeof raw.maxEntryChars === "number" && Number.isFinite(raw.maxEntryChars)) {
+    const recommended = clampInteger(raw.maxEntryChars, MIN_ENTRY_CHARS, MAX_ENTRY_CHARS, DEFAULT_MAX_ENTRY_CHARS);
+    if (confirmations.clampLimits) {
+      maxEntryChars = recommended;
+      autoFixes.push(`オーナー確認により maxEntryChars を ${raw.maxEntryChars} から ${recommended} へ変更しました。`);
+    } else {
+      issues.push({
+        path: "maxEntryChars",
+        code: "limit_out_of_range",
+        confirmationKind: "clamp_limits",
+        message: `maxEntryChars は ${MIN_ENTRY_CHARS}〜${MAX_ENTRY_CHARS} の範囲である必要があります（現在 ${String(raw.maxEntryChars)}、推奨 ${recommended}）。`,
+        detail: { current: raw.maxEntryChars, min: MIN_ENTRY_CHARS, max: MAX_ENTRY_CHARS, recommended },
+      });
+    }
+  } else {
     issues.push({
       path: "maxEntryChars",
       code: "limit_out_of_range",
       message: `maxEntryChars は ${MIN_ENTRY_CHARS}〜${MAX_ENTRY_CHARS} の範囲である必要があります（現在 ${String(raw.maxEntryChars)}）。`,
     });
-  } else {
-    maxEntryChars = raw.maxEntryChars;
   }
 
   // onboarding
@@ -1614,7 +1738,7 @@ export function convertLegacyOrV1ConfigToV2(
       : { status: "not_started" };
 
   if (issues.length > 0) {
-    return { ok: false, config: null, issues, autoFixes };
+    return { ok: false, config: null, issues, autoFixes, customRegex };
   }
 
   const candidate: SystemConfigV2 = {
@@ -1631,7 +1755,7 @@ export function convertLegacyOrV1ConfigToV2(
 
   try {
     const validated = validateSystemConfigV2(candidate, { ownerTokenSha256: ownerHash, source: "input" });
-    return { ok: true, config: validated, issues: [], autoFixes };
+    return { ok: true, config: validated, issues: [], autoFixes, customRegex };
   } catch (err) {
     if (err instanceof ConfigInvalidError) {
       return {
@@ -1643,6 +1767,7 @@ export function convertLegacyOrV1ConfigToV2(
           message: i.message,
         })),
         autoFixes,
+        customRegex,
       };
     }
     throw err;

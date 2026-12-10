@@ -51,9 +51,11 @@ export const SYSTEM_TRANSACTIONS_PREFIX = "_system/transactions/";
 export const SYSTEM_HEADER_HISTORY_PREFIX = "_system/header-history/";
 export const SYSTEM_OAUTH_CLIENTS_PREFIX = "_system/oauth/clients/";
 export const SYSTEM_OAUTH_CODES_PREFIX = "_system/oauth/codes/";
+export const SYSTEM_MIGRATION_REPORTS_PREFIX = "_system/migration-reports/";
 export const SYSTEM_AUDIT_KEY = "_system/audit.json";
 
 const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MIGRATION_REPORT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
 const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -194,6 +196,41 @@ export function parseAgentStatusKey(key: string): string | null {
   const agentId = key.slice(SYSTEM_AGENT_STATUS_PREFIX.length, -".json".length);
   if (agentId.includes("/") || !isValidSectionName(agentId)) return null;
   return agentId;
+}
+
+let migrationReportSeq = 0;
+
+export function isValidMigrationReportId(reportId: unknown): reportId is string {
+  return (
+    typeof reportId === "string" &&
+    MIGRATION_REPORT_ID_RE.test(reportId) &&
+    !reportId.includes("..") &&
+    !reportId.includes("/")
+  );
+}
+
+export function createMigrationReportId(now: Date = new Date()): string {
+  const ts = now.toISOString().replace(/[-:.]/g, "");
+  const seq = String(++migrationReportSeq % 10_000).padStart(4, "0");
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+  return `mig_${ts}_${seq}_${hex}`;
+}
+
+export function migrationReportKey(reportId: string): string {
+  if (!isValidMigrationReportId(reportId)) {
+    throw new ValidationError("移行レポート ID の形式が不正です。");
+  }
+  return `${SYSTEM_MIGRATION_REPORTS_PREFIX}${reportId}.json`;
+}
+
+export function parseMigrationReportKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_MIGRATION_REPORTS_PREFIX) || !key.endsWith(".json")) return null;
+  const reportId = key.slice(SYSTEM_MIGRATION_REPORTS_PREFIX.length, -".json".length);
+  if (!isValidMigrationReportId(reportId)) return null;
+  return reportId;
 }
 
 /** In-memory implementation for tests and local development. */

@@ -38,6 +38,7 @@ export interface StructuredLogEntry {
   actor?: string;
   section?: string;
   operationId?: string;
+  reportId?: string;
   entryId?: string;
   bucket?: string;
   bindingName?: string;

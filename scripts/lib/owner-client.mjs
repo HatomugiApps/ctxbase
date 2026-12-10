@@ -182,8 +182,21 @@ export async function confirmDestructive(opts) {
   return true;
 }
 
+export function formatOwnerApiError(path, status, json, reqId = "") {
+  const msg = (json && (json.message || json.error)) || `HTTP ${status}`;
+  const sentNote =
+    json && typeof json.sent === "boolean"
+      ? json.sent
+        ? " [外部AIへ送信後に失敗・自動再試行なし]"
+        : " [外部AIへ送信していません]"
+      : "";
+  return `失敗 (${path}, HTTP ${status}${reqId ? `, requestId=${reqId}` : ""})${sentNote}: ${msg}`;
+}
+
 export function createOwnerClient({ base, ownerToken, fetchImpl = fetch }) {
-  async function callSetup(path, method = "GET", body = undefined) {
+  async function requestJson(path, opts = {}) {
+    const method = opts.method ?? "GET";
+    const body = opts.body;
     const headers = { authorization: `Bearer ${ownerToken}` };
     if (body !== undefined) headers["content-type"] = "application/json";
     let res;
@@ -194,37 +207,201 @@ export function createOwnerClient({ base, ownerToken, fetchImpl = fetch }) {
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch {
-      console.error(`失敗 (${path}): サーバーへ接続できませんでした（${base}）。URL と通信状況を確認してください。`);
-      process.exit(1);
+      throw new OwnerCliError(
+        `失敗 (${path}): サーバーへ接続できませんでした（${base}）。URL と通信状況を確認してください。`,
+        "network_error",
+      );
     }
     const json = await res.json().catch(() => null);
-    if (!res.ok) {
-      const reqId = (json && json.requestId) || res.headers.get("x-request-id") || "";
-      const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
-      const sentNote =
-        json && typeof json.sent === "boolean"
-          ? json.sent
-            ? " [外部AIへ送信後に失敗・自動再試行なし]"
-            : " [外部AIへ送信していません]"
-          : "";
-      console.error(`失敗 (${path}, HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ""})${sentNote}: ${msg}`);
-      if (res.status === 409 && json?.error === "config_conflict") {
+    const reqId = (json && json.requestId) || res.headers.get("x-request-id") || "";
+    const retryAfter = res.headers.get("retry-after") || "";
+    return { ok: res.ok, status: res.status, json, reqId, retryAfter };
+  }
+
+  async function callSetup(path, method = "GET", body = undefined) {
+    let result;
+    try {
+      result = await requestJson(path, { method, body });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    const { ok, status, json, reqId, retryAfter } = result;
+    if (!ok) {
+      console.error(formatOwnerApiError(path, status, json, reqId));
+      if (status === 409 && json?.error === "config_conflict") {
         console.error("再実行する前に `npm run admin -- status` で最新の設定を確認してください。");
-      } else if (res.status === 409 && json?.error === "token_already_exists") {
+      } else if (status === 409 && json?.error === "token_already_exists") {
         console.error("既存の接続キーを上書きする場合は `npm run admin -- agent issue-token <id> --yes` を実行してください。");
-      } else if (res.status === 503 && json?.error === "config_invalid") {
+      } else if (status === 503 && json?.error === "config_invalid") {
         console.error("`npm run admin -- diagnostics` で壊れた設定の詳細と復旧手順を確認してください。");
-      } else if (res.status === 400 && json?.error === "blocked_content" && json?.canOverride) {
+      } else if (status === 400 && json?.error === "blocked_content" && json?.canOverride) {
         console.error(`一致した禁止パターン: ${json.label ?? "不明"}`);
         console.error("秘密情報ではなく誤検知であることを確認した場合は、--allow-blocked-override を付けて再実行してください。");
-      } else if (res.status === 429) {
-        const retryAfter = res.headers.get("retry-after") || "60";
-        console.error(`レート制限に達しました。${retryAfter} 秒ほど待ってから再実行してください。`);
+      } else if (status === 429) {
+        console.error(`レート制限に達しました。${retryAfter || "60"} 秒ほど待ってから再実行してください。`);
       }
       process.exit(1);
     }
     return json;
   }
 
-  return { base, callSetup };
+  return {
+    base,
+    requestJson,
+    callSetup,
+    getDiagnostics: () => requestJson("/setup/diagnostics", { method: "GET" }),
+    getBackupManifest: () => requestJson("/setup/backup/manifest", { method: "GET" }),
+    migrationDryRun: () => requestJson("/setup/migration/dry-run", { method: "POST", body: {} }),
+    getMigrationReport: (reportId) =>
+      requestJson(`/setup/migration/report?reportId=${encodeURIComponent(reportId)}`, { method: "GET" }),
+    migrationApply: (payload) => requestJson("/setup/migration/apply", { method: "POST", body: payload }),
+  };
+}
+
+/**
+ * Format `GET /setup/diagnostics` JSON into consistent human-readable Japanese lines
+ * without ever emitting memory bodies or secrets.
+ */
+export function formatDiagnosticsLines(diag, base = "") {
+  const lines = [];
+  lines.push(`ctxbase v${diag.version} 診断${base ? ` (${base})` : ""}`);
+  lines.push(
+    `設定状態: ${diag.configState} / schema=${String(diag.schemaVersion ?? "null")} / 対象: ${diag.configTarget} / configVersion=${diag.configVersion ?? "null"}`,
+  );
+  lines.push(`移行要否: ${diag.migrationRequired ? "必要" : "不要"}`);
+
+  if (diag.migration) {
+    const m = diag.migration;
+    lines.push("\n[移行状況]");
+    lines.push(
+      `  データ形式: ${m.dataFormat} / 設定移行: ${m.configNeedsMigration ? "必要" : "不要"} / オブジェクト: 完了 ${m.objects?.migratedCount ?? 0} / 未移行 ${m.objects?.pendingCount ?? 0} / 破損 ${m.objects?.invalidCount ?? 0}（合計 ${m.objects?.totalCount ?? 0}）`,
+    );
+    lines.push(`  完了済み欄: ${(m.completedSections || []).join(", ") || "なし"}`);
+    lines.push(`  未移行欄: ${(m.pendingSections || []).join(", ") || "なし"}`);
+    if (Array.isArray(m.invalidSections) && m.invalidSections.length > 0) {
+      lines.push(`  破損欄: ${m.invalidSections.join(", ")}`);
+    }
+    if (Array.isArray(m.objects?.pendingKeys) && m.objects.pendingKeys.length > 0) {
+      lines.push(`  未移行キー: ${m.objects.pendingKeys.join(", ")}`);
+    }
+    if (m.compatibility) {
+      lines.push(
+        `  Bearer継続: ${m.compatibility.bearerTokensPreserved ? "可能" : "要修正"} / OAuth再認可: ${m.compatibility.oauthReauthorizationRequired ? "必要（移行後1回）" : "不要"} / 自動下書き: なし（手動生成のみ）`,
+      );
+    }
+    if (Array.isArray(m.latestReports) && m.latestReports.length > 0) {
+      lines.push(`  直近移行レポート (${m.latestReports.length} 件):`);
+      for (const rep of m.latestReports.slice(0, 5)) {
+        lines.push(
+          `    - ${rep.reportId} (${rep.createdAt ?? "日時不明"} / canApply=${String(rep.canApply)} / migrationNeeded=${String(rep.migrationNeeded)})`,
+        );
+      }
+    }
+  }
+
+  if (diag.r2 || diag.durableObject || diag.rateLimitBindings) {
+    lines.push("\n[基盤・binding]");
+    if (diag.r2) {
+      lines.push(`  R2: ${diag.r2.ok ? `OK (オブジェクト ${diag.r2.objectCount} 件)` : `エラー (${diag.r2.error ?? "不明"})`}`);
+    }
+    if (diag.durableObject) {
+      lines.push(
+        `  Durable Object: ${diag.durableObject.ok ? "OK" : `エラー (${diag.durableObject.error ?? "不明"})`} (mode=${diag.durableObject.mode}, configured=${String(diag.durableObject.configured)})`,
+      );
+    }
+    if (diag.rateLimitBindings) {
+      const rl = diag.rateLimitBindings;
+      lines.push(
+        `  レート制限 binding: ${rl.ok ? "OK" : `不足あり（未設定: ${(rl.missing || []).join(", ")}）`}`,
+      );
+    }
+    if (diag.bindings) {
+      lines.push(
+        `  オーナートークンハッシュ: ${diag.bindings.ownerTokenHashConfigured ? "設定済み" : "未設定"} / 旧 CTXBASE_CONFIG Secret: ${diag.bindings.legacyConfigSecretPresent ? "あり" : "なし"}`,
+      );
+    }
+  }
+
+  if (diag.storageSummary) {
+    const ss = diag.storageSummary;
+    lines.push("\n[ストレージ要約]");
+    lines.push(
+      `  現行欄: ${ss.currentSectionCount} 件 / archive: ${ss.archiveFileCount} 件 / 無効archiveキー: ${ss.invalidArchiveKeyCount} 件 / header履歴: ${ss.headerHistoryCount} 件`,
+    );
+    if (Array.isArray(ss.invalidArchiveKeys) && ss.invalidArchiveKeys.length > 0) {
+      for (const inv of ss.invalidArchiveKeys) {
+        lines.push(`    - [無効archive] ${inv.key}: ${inv.message}`);
+      }
+    }
+  }
+
+  if (diag.backupReadiness) {
+    const br = diag.backupReadiness;
+    lines.push("\n[バックアップ整合性要約]");
+    lines.push(
+      `  実行可否: ${br.canBackup ? "可能" : `不可（理由: ${(br.blockedReasons || []).join(", ")}）`} / 対象オブジェクト: ${br.allowlistedObjectCount} 件 (${br.totalBytes} B) / 除外: ${br.excludedObjectCount} 件`,
+    );
+    if ((br.quarantinedConfigCount ?? 0) > 0 || (br.quarantinedProposalCount ?? 0) > 0) {
+      lines.push(
+        `  退避済みオブジェクト: 設定 ${br.quarantinedConfigCount ?? 0} 件 / まとめ案 ${br.quarantinedProposalCount ?? 0} 件`,
+      );
+    }
+  }
+
+  if (diag.oauth) {
+    const o = diag.oauth;
+    lines.push("\n[OAuth client]");
+    lines.push(
+      `  承認済み: ${o.approvedClientCount} 件 / 未承認: ${o.unapprovedClientCount} 件（期限切れ未承認: ${o.expiredUnapprovedClientCount ?? 0} 件、不正: ${o.invalidClientCount ?? 0} 件） / 認可コード: ${o.codeCount ?? 0} 件`,
+    );
+  }
+
+  if (Array.isArray(diag.configIssues) && diag.configIssues.length > 0) {
+    lines.push("\n[設定の問題]");
+    for (const issue of diag.configIssues) {
+      lines.push(`  - ${issue.path} [${issue.code}]: ${issue.message}`);
+    }
+  }
+  if (Array.isArray(diag.configHistory) && diag.configHistory.length > 0) {
+    lines.push(`\n[設定履歴] ${diag.configHistory.length} 件`);
+    for (const h of diag.configHistory) {
+      lines.push(`  - ${h.operationId} (${h.savedAt ?? "日時不明"})`);
+    }
+  }
+  if (Array.isArray(diag.pendingTransactions) && diag.pendingTransactions.length > 0) {
+    lines.push(`\n[未完了のトランザクション] ${diag.pendingTransactions.length} 件`);
+    for (const tx of diag.pendingTransactions) {
+      if (tx.valid) {
+        lines.push(
+          `  - ${tx.section}: ${tx.type} (op=${tx.operationId}, archives=${tx.archiveMoveCount}, createdAt=${tx.createdAt})`,
+        );
+      } else {
+        lines.push(`  - ${tx.key} [破損]: ${tx.error ?? "解析不可"}`);
+      }
+    }
+  }
+  if (Array.isArray(diag.proposalErrors) && diag.proposalErrors.length > 0) {
+    lines.push(`\n[破損したまとめ案] ${diag.proposalErrors.length} 件`);
+    for (const pe of diag.proposalErrors) {
+      lines.push(`  - ${pe.section ?? pe.key} [${pe.code}]: ${pe.message}`);
+    }
+  }
+  if (diag.promotionLlm) {
+    const llm = diag.promotionLlm;
+    lines.push("\n[まとめ案の手動生成（外部LLM）]");
+    lines.push(`  APIキー: ${llm.hasApiKey ? "あり" : "なし"} / 送信先確定: ${llm.canResolveDestination ? "可能" : "不可"}`);
+    if (llm.canResolveDestination) {
+      lines.push(`  送信先: ${llm.provider} / ${llm.model} (${llm.baseUrl})`);
+    } else if (llm.message) {
+      lines.push(`  理由: ${llm.message}`);
+    }
+  }
+  if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
+    lines.push("\n[復旧・次の手順]");
+    for (const step of diag.recoverySteps) {
+      lines.push(`  - ${step}`);
+    }
+  }
+  return lines;
 }

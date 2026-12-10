@@ -12,6 +12,7 @@
 //   GET  /setup/export                         owner-only export for the GUI (v0.2)
 //   GET  /setup/diagnostics | /setup/recovery/config/history
 //   POST /setup/recovery/config | /setup/recovery/transactions
+//   POST /setup/migration/dry-run | /setup/migration/apply | GET /setup/migration/report
 //   GET  /.well-known/oauth-authorization-server
 //   GET  /.well-known/oauth-protected-resource[/mcp/<agent-id>]
 //   POST /oauth/register | GET,POST /oauth/authorize | POST /oauth/token
@@ -131,6 +132,9 @@ import {
   handleSetupHeader,
   handleSetupLogin,
   handleSetupLogout,
+  handleSetupMigrationApply,
+  handleSetupMigrationDryRun,
+  handleSetupMigrationReportGet,
   handleSetupOnboardingChallenge,
   handleSetupOnboardingComplete,
   handleSetupOnboardingConfirmWrite,
@@ -403,6 +407,9 @@ function routeKindForPath(pathname: string): string {
   if (pathname === "/setup/logout") return "setup_logout";
   if (pathname === "/setup/session/revoke-all") return "setup_session_revoke_all";
   if (pathname === "/setup/diagnostics") return "setup_diagnostics";
+  if (pathname === "/setup/migration/dry-run") return "setup_migration_dry_run";
+  if (pathname === "/setup/migration/apply") return "setup_migration_apply";
+  if (pathname === "/setup/migration/report") return "setup_migration_report";
   if (pathname === "/setup/proposals/preview") return "setup_proposal_preview";
   if (pathname === "/setup/proposals/generate") return "setup_proposal_generate";
   if (pathname === "/setup/proposals/recover") return "setup_proposal_recover";
@@ -439,6 +446,8 @@ export function createWorker(deps: {
   transferHandler?: OwnerTransferHandler;
   /** Optional custom OAuthStore (for tests / deterministic clock). */
   oauthStore?: OAuthStore;
+  /** Optional explicit flag indicating whether a Durable Object binding is wired (for diagnostics). */
+  hasDurableObjectBinding?: boolean;
   /** Optional clock override returning epoch ms (default Date.now). */
   now?: () => number;
 }): WorkerHandle {
@@ -1124,7 +1133,87 @@ export function createWorker(deps: {
         deps.rateLimiters,
         requestId,
         oauthStore,
+        {
+          appends,
+          hasDurableObjectBinding:
+            deps.hasDurableObjectBinding ?? appends instanceof DoAppendExecutor,
+        },
       );
+    }
+
+    // Migration dry-run & report read:
+    // - Owner Bearer token works even when `_system/config.json` is `invalid` (spec §3.D).
+    // - Owner Cookie session works only when config is NOT `invalid`, enforcing Origin + CSRF on POST (spec §3.I).
+    // - Rate-limited under EXPENSIVE_RATE_LIMITER (spec §3.J).
+    if (pathname === "/setup/migration/dry-run" || pathname === "/setup/migration/report") {
+      const isDryRun = pathname === "/setup/migration/dry-run";
+      const expectedMethod = isDryRun ? "POST" : "GET";
+      if (request.method !== expectedMethod) {
+        return methodNotAllowedResponse([expectedMethod], requestId, "admin");
+      }
+      if (isDryRun) {
+        assertContentLengthWithinLimit(request, BODY_LIMITS.configAdmin);
+      }
+      const ownerHash = provider.ownerTokenSha256();
+      if (!ownerHash) {
+        return apiError(
+          503,
+          "config_invalid",
+          "オーナートークンハッシュを解決できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
+          requestId,
+        );
+      }
+      const routeKind = isDryRun ? "setup_migration_dry_run" : "setup_migration_report";
+      if (await isOwnerTokenHash(request, ownerHash)) {
+        const limited = await enforceLimit({
+          bucket: "expensive",
+          host,
+          routeKind,
+          actor: "owner",
+          requestId,
+          method: request.method,
+          surface: "admin",
+        });
+        if (limited) return limited;
+      } else {
+        const snap = await provider.getSnapshot(true);
+        if (snap.state === "invalid") {
+          const authFailed = hasAuthAttemptHeader(request);
+          const limited = await enforceLimit({
+            bucket: authFailed ? "auth" : "public",
+            host,
+            routeKind: authFailed ? "auth_fail" : "public",
+            actor: clientIp,
+            requestId,
+            method: request.method,
+            surface: "admin",
+          });
+          if (limited) return limited;
+          return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
+        }
+        const ctx = contextFromSnapshot(snap, requestId);
+        const gate = await requireOwnerWithRateLimit({
+          request,
+          ctx,
+          host,
+          bucket: "expensive",
+          routeKind,
+          requestId,
+          requireCsrf: isDryRun,
+        });
+        if (!gate.ok) return gate.response;
+      }
+      const migOpts = {
+        provider,
+        storage: deps.storage,
+        requestId,
+        now: nowFn,
+        logger: scopedLogger,
+        ownerVerified: true,
+      };
+      return isDryRun
+        ? await handleSetupMigrationDryRun(request, migOpts)
+        : await handleSetupMigrationReportGet(request, migOpts);
     }
     if (pathname === "/setup/recovery/config/history") {
       if (request.method !== "GET") {
@@ -1458,6 +1547,7 @@ export function createWorker(deps: {
       "/setup/proposals/approve": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
       "/setup/proposals/reject": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/proposals/recover": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/migration/apply": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "expensive" },
       "/setup/export": { method: "GET", bucket: "expensive" },
       "/export": { method: "GET", bucket: "expensive" },
     };
@@ -1565,6 +1655,15 @@ export function createWorker(deps: {
           return await handleSetupProposalReject(request, setupCtx);
         case "/setup/proposals/recover":
           return await handleSetupProposalRecover(request, setupCtx);
+        case "/setup/migration/apply":
+          return await handleSetupMigrationApply(request, {
+            provider,
+            storage: deps.storage,
+            requestId,
+            now: nowFn,
+            logger: scopedLogger,
+            ownerVerified: true,
+          });
         case "/setup/export":
           return await handleSetupExport(request, setupCtx);
       }

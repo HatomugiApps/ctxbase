@@ -80,6 +80,8 @@ export interface ConfigProvider {
   ): Promise<SaveConfigResult>;
   /** Owner token hash from secrets (available even when R2 config is `invalid`, for diagnostics). */
   ownerTokenSha256(): string;
+  /** Raw legacy `CTXBASE_CONFIG` JSON secret if configured (for migration dry-run/apply hashing). */
+  legacyConfigRaw?(): string | null;
   /** Drop any isolate-level cache entry (e.g. after recovery/quarantine). */
   invalidateCache(): void;
   /** Underlying config/history/status store. */
@@ -261,6 +263,10 @@ export class StorageConfigProvider implements ConfigProvider {
     const leg = this.resolveLegacy();
     if (leg.kind === "ok") return leg.parsed.ownerTokenSha256;
     return "";
+  }
+
+  legacyConfigRaw(): string | null {
+    return this.opts.legacyConfigJson ?? null;
   }
 
   invalidateCache(): void {
