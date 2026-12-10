@@ -64,6 +64,7 @@ import {
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
+import { handleBackupTransferRoute } from "./backup.js";
 import {
   StaticConfigProvider,
   StorageConfigProvider,
@@ -187,6 +188,7 @@ export type OwnerTransferHandler = (
     requestId: string;
     storage: StoragePort;
     provider: ConfigProvider;
+    logger?: StructuredLogger;
   },
 ) => Promise<Response>;
 
@@ -1174,13 +1176,19 @@ export function createWorker(deps: {
 
     // Backup/restore object transfer wiring (Stage 10 K): uses OWNER_TRANSFER_RATE_LIMITER
     // (600/60s) instead of EXPENSIVE_RATE_LIMITER (30/60s) so 50+ object transfers never self-DoS.
-    if (deps.transferHandler && isOwnerTransferPath(pathname)) {
-      const expectedMethod = pathname === "/setup/restore/object" ? "POST" : "GET";
+    if (isOwnerTransferPath(pathname)) {
+      const isPostTransfer =
+        pathname === "/setup/restore/object" || pathname === "/setup/restore/preflight";
+      const expectedMethod = isPostTransfer ? "POST" : "GET";
       if (request.method !== expectedMethod) {
         return methodNotAllowedResponse([expectedMethod], requestId, "admin");
       }
-      if (expectedMethod === "POST") {
-        assertContentLengthWithinLimit(request, BODY_LIMITS.restoreObject);
+      if (isPostTransfer) {
+        const limit =
+          pathname === "/setup/restore/object"
+            ? BODY_LIMITS.restoreObject
+            : BODY_LIMITS.headerProposal;
+        assertContentLengthWithinLimit(request, limit);
       }
       const gate = await requireOwnerTokenWithRateLimit({
         request,
@@ -1191,11 +1199,13 @@ export function createWorker(deps: {
         requestId,
       });
       if (gate) return gate;
-      return await deps.transferHandler(request, {
+      const transferHandler = deps.transferHandler ?? handleBackupTransferRoute;
+      return await transferHandler(request, {
         pathname,
         requestId,
         storage: deps.storage,
         provider,
+        logger: scopedLogger,
       });
     }
 

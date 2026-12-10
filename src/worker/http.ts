@@ -47,6 +47,8 @@ export interface StructuredLogEntry {
   model?: string;
   inputBytes?: number;
   sent?: boolean;
+  objectCount?: number;
+  keyKind?: string;
 }
 
 export type StructuredLogger = (entry: StructuredLogEntry) => void;

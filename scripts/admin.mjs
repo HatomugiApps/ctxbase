@@ -19,6 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
+import { runBackupCli, runRestoreCli } from "./lib/backup-cli.mjs";
 import {
   OwnerCliError,
   assertNoTokenArg,
@@ -69,7 +70,9 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- rules set <テキストファイルパス>
   npm run admin -- rules reset [--yes]
   npm run admin -- limits [--threshold-bytes <N>] [--max-entries <N>] [--keep-entries <N>] [--max-entry-chars <N>]
-  npm run admin -- export [<出力先JSONパス>]
+  npm run admin -- export [<出力先JSONパス>]        （記録だけのJSON出力。設定は含みません）
+  npm run admin -- backup [<出力先ディレクトリ>]      （設定込みバックアップ。\`npm run backup\` と同じ共通処理）
+  npm run admin -- restore <バックアップ> [--apply]   （空環境への復元・既定dry-run。\`npm run restore\` と同じ共通処理）
 `;
 
 const argv = process.argv.slice(2);
@@ -78,6 +81,22 @@ try {
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
+}
+
+// Delegate `backup` and `restore` directly to the shared CLI engine so
+// `npm run admin -- backup|restore` and `npm run backup|restore` share identical behavior.
+if (argv[0] === "backup" || argv[0] === "restore") {
+  try {
+    if (argv[0] === "backup") {
+      await runBackupCli(argv.slice(1));
+    } else {
+      await runRestoreCli(argv.slice(1));
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }
 
 if (argv.length === 0 || argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
@@ -917,7 +936,8 @@ if (cmd === "status") {
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(payload, null, 2), "utf8");
   const count = Object.keys(payload.files || {}).length;
-  console.log(`エクスポート完了 (${count} ファイル): ${outPath}`);
+  console.log(`記録だけのエクスポート完了 (${count} ファイル): ${outPath}`);
+  console.log("※ 設定・まとめ案・履歴を含むバックアップは `npm run backup` を使用してください。");
 } else {
   console.error(`不明なコマンドです: ${cmd}（--help で使い方表示）`);
   process.exit(1);

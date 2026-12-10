@@ -1,16 +1,23 @@
-// Owner pull: download every stored Markdown file (current + archives)
-// from GET /export and write them under ./backup/ preserving key paths.
+// Owner pull (record-only export): download Markdown record files (spaces/ current + archives)
+// from GET /export, strictly validate every key against path traversal and allowlist rules,
+// write into a staging directory, and swap atomically into ./backup/ (or --out <dir>).
+//
+// For config-inclusive backups (settings, proposals, history, approved OAuth clients,
+// manifest, SHA-256 checksums), use `npm run backup` instead.
 //
 //   CTXBASE_URL=https://your-worker.example.workers.dev \
 //   CTXBASE_OWNER_TOKEN=... \
 //   npm run pull
 //
 // Also reads ~/.config/ctxbase/owner.env (or ./.env) when env vars are unset.
-// `--token` CLI args and non-localhost HTTP URLs are refused (spec §3.G).
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+// `--token` CLI args and non-localhost HTTP URLs are refused (spec §3.G, §3.K).
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 
-import { resolveOwnerConfig } from "./lib/owner-client.mjs";
+import { assertSafeRecordKey, resolveSafePathUnder } from "./lib/backup-cli.mjs";
+import { resolveOwnerConfig, takeOption } from "./lib/owner-client.mjs";
 
 let config;
 try {
@@ -19,7 +26,9 @@ try {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
-const { base, ownerToken } = config;
+const { base, ownerToken, args } = config;
+const outOpt = takeOption(args, "--out");
+const outDir = resolve(process.cwd(), outOpt ?? "backup");
 const authHeaders = { authorization: `Bearer ${ownerToken}` };
 
 const res = await fetch(`${base}/export`, { headers: authHeaders });
@@ -27,16 +36,60 @@ if (!res.ok) {
   console.error(`export failed: ${res.status}`);
   process.exit(1);
 }
-const { exportedAt, files } = await res.json();
-const outDir = join(process.cwd(), "backup");
-let count = 0;
-for (const [key, content] of Object.entries(files)) {
-  const path = join(outDir, key);
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, content, "utf8");
-  count++;
+const payload = await res.json();
+const exportedAt = payload?.exportedAt ?? "";
+const files = payload?.files;
+if (typeof files !== "object" || files === null || Array.isArray(files)) {
+  console.error("エラー: /export の応答形式が不正です（files オブジェクトがありません）。");
+  process.exit(1);
 }
-console.log(`exportedAt=${exportedAt} files=${count} -> ${outDir}`);
+
+const entries = Object.entries(files);
+try {
+  for (const [key, content] of entries) {
+    assertSafeRecordKey(key);
+    if (typeof content !== "string") {
+      throw new Error(`エラー: ファイル内容が文字列ではありません: ${key}`);
+    }
+  }
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
+
+const parentDir = dirname(outDir);
+await mkdir(parentDir, { recursive: true });
+const token = `${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+const tmpDir = join(parentDir, `.ctxbase-pull-tmp-${token}`);
+const prevDir = join(parentDir, `.ctxbase-pull-prev-${token}`);
+await mkdir(tmpDir, { recursive: true });
+
+let movedOld = false;
+try {
+  for (const [key, content] of entries) {
+    const dest = resolveSafePathUnder(tmpDir, key);
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, content, "utf8");
+  }
+  if (existsSync(outDir)) {
+    await rename(outDir, prevDir);
+    movedOld = true;
+  }
+  await rename(tmpDir, outDir);
+  if (movedOld) {
+    await rm(prevDir, { recursive: true, force: true }).catch(() => {});
+  }
+} catch (err) {
+  if (movedOld && !existsSync(outDir) && existsSync(prevDir)) {
+    await rename(prevDir, outDir).catch(() => {});
+  }
+  await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  console.error(`エラー: 出力先の更新に失敗しました（既存ディレクトリは保持しています）: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
+console.log(`記録だけの export（pull）が完了しました: exportedAt=${exportedAt} files=${entries.length} -> ${outDir}`);
+console.log("※ 設定・まとめ案・履歴を含むバックアップは `npm run backup` を使用してください。");
 
 // Best-effort passive digest: surface pending consolidation proposals or inbox
 // items so the owner notices them without ever opening /setup.

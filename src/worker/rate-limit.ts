@@ -88,6 +88,7 @@ export const ALL_RATE_LIMIT_BINDING_NAMES: readonly RateLimiterBindingName[] = [
 const OWNER_TRANSFER_PATHS = new Set<string>([
   "/setup/backup/manifest",
   "/setup/backup/object",
+  "/setup/restore/preflight",
   "/setup/restore/object",
 ]);
 

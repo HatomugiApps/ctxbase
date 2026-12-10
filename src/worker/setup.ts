@@ -3226,6 +3226,10 @@ export async function handleSetupDiagnostics(
     recoverySteps.push(
       "設定は旧形式（v1 / legacy）のため読み取り専用です。設定込みバックアップを取得し、移行 dry-run で確認してから v2 へ移行してください。",
     );
+  } else if (snapshot.state === "absent" && (spaceKeys.length > 0 || headerHistoryKeys.length > 0 || oauthSummary.approvedClientCount > 0)) {
+    recoverySteps.push(
+      "設定（_system/config.json）が未配置のまま記録やシステムオブジェクトが存在します（復元途中の可能性があります）。同じバックアップで `npm run restore -- <バックアップ> --apply` を再実行して完了するか、対象環境を確認してください。",
+    );
   }
 
   const validPending = pendingTransactions.filter((t) => t.valid);

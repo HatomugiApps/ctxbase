@@ -51,6 +51,7 @@ export const SYSTEM_TRANSACTIONS_PREFIX = "_system/transactions/";
 export const SYSTEM_HEADER_HISTORY_PREFIX = "_system/header-history/";
 export const SYSTEM_OAUTH_CLIENTS_PREFIX = "_system/oauth/clients/";
 export const SYSTEM_OAUTH_CODES_PREFIX = "_system/oauth/codes/";
+export const SYSTEM_AUDIT_KEY = "_system/audit.json";
 
 const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
@@ -61,6 +62,13 @@ export function configHistoryKey(operationId: string): string {
     throw new Error(`Invalid config history operationId: ${operationId}`);
   }
   return `${SYSTEM_CONFIG_HISTORY_PREFIX}${operationId}.json`;
+}
+
+export function parseConfigHistoryKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_CONFIG_HISTORY_PREFIX) || !key.endsWith(".json")) return null;
+  const opId = key.slice(SYSTEM_CONFIG_HISTORY_PREFIX.length, -".json".length);
+  if (opId.includes("/") || opId.includes("..") || !OPERATION_ID_RE.test(opId)) return null;
+  return opId;
 }
 
 export function configQuarantineKey(operationId: string): string {
@@ -125,6 +133,18 @@ export function headerHistoryKey(section: string, operationId: string): string {
     throw new ValidationError(`header 履歴の operationId が不正です: ${operationId}`);
   }
   return `${SYSTEM_HEADER_HISTORY_PREFIX}${section}/${operationId}.md`;
+}
+
+export function parseHeaderHistoryKey(key: string): { section: string; operationId: string } | null {
+  if (!key.startsWith(SYSTEM_HEADER_HISTORY_PREFIX) || !key.endsWith(".md")) return null;
+  const rest = key.slice(SYSTEM_HEADER_HISTORY_PREFIX.length, -".md".length);
+  const slash = rest.indexOf("/");
+  if (slash <= 0) return null;
+  const section = rest.slice(0, slash);
+  const operationId = rest.slice(slash + 1);
+  if (operationId.includes("/") || !isValidSectionName(section)) return null;
+  if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) return null;
+  return { section, operationId };
 }
 
 export function isValidOAuthClientId(clientId: string): boolean {
@@ -459,4 +479,222 @@ export async function scanArchiveKeys(storage: StoragePort): Promise<ArchiveKeys
 export async function listInvalidArchiveKeys(storage: StoragePort): Promise<InvalidArchiveKey[]> {
   const scan = await scanArchiveKeys(storage);
   return scan.invalid;
+}
+
+// --- Path safety and strict allowlist for pull / backup / restore (spec §3.K) ---
+
+const UNSAFE_KEY_CONTROL_RE = /[\u0000-\u001F\u007F]/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+export type UnsafePathReason =
+  | "empty_or_invalid_type"
+  | "too_long"
+  | "control_char"
+  | "whitespace_edge"
+  | "backslash"
+  | "absolute_path"
+  | "windows_drive_or_colon"
+  | "empty_segment"
+  | "dot_segment";
+
+export interface SafeKeyValidationResult {
+  ok: boolean;
+  reason?: UnsafePathReason;
+  message?: string;
+}
+
+/**
+ * Strictly verify that a storage key / relative path cannot traverse directories
+ * on POSIX or Windows (rejects `../`, leading `/`, Windows backslashes like
+ * `..\_system\config.json` or `C:\temp\x`, drive prefixes, colons, NUL/control chars,
+ * and empty or dot segments).
+ */
+export function validateSafeStorageKey(key: unknown): SafeKeyValidationResult {
+  if (typeof key !== "string" || key.length === 0) {
+    return { ok: false, reason: "empty_or_invalid_type", message: "キーが空または文字列ではありません。" };
+  }
+  if (key.length > 512) {
+    return { ok: false, reason: "too_long", message: "キーが長すぎます（上限 512 文字）。" };
+  }
+  if (UNSAFE_KEY_CONTROL_RE.test(key)) {
+    return { ok: false, reason: "control_char", message: "キーに制御文字または NUL 文字は含められません。" };
+  }
+  if (key !== key.trim()) {
+    return { ok: false, reason: "whitespace_edge", message: "キーの先頭または末尾に空白は含められません。" };
+  }
+  if (key.includes("\\")) {
+    return {
+      ok: false,
+      reason: "backslash",
+      message: "キーにバックスラッシュ（\\）を含めることはできません（危険なパスとして拒否しました）。",
+    };
+  }
+  if (key.startsWith("/") || key.endsWith("/")) {
+    return {
+      ok: false,
+      reason: "absolute_path",
+      message: "絶対パスまたは末尾スラッシュを含むキーは許可されていません。",
+    };
+  }
+  if (WINDOWS_DRIVE_PREFIX_RE.test(key) || key.includes(":")) {
+    return {
+      ok: false,
+      reason: "windows_drive_or_colon",
+      message: "ドライブ文字やコロン（:）を含むキーは許可されていません。",
+    };
+  }
+  const segments = key.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      return { ok: false, reason: "empty_segment", message: "空のパスセグメント（//）は許可されていません。" };
+    }
+    if (seg === "." || seg === "..") {
+      return {
+        ok: false,
+        reason: "dot_segment",
+        message: "相対パス参照（. や ..）を含むキーは許可されていません。",
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export type BackupObjectKind =
+  | "section"
+  | "archive"
+  | "config"
+  | "proposal"
+  | "header_history"
+  | "config_history"
+  | "oauth_client"
+  | "onboarding"
+  | "agent_status"
+  | "audit";
+
+export interface BackupKeyClassification {
+  kind: BackupObjectKind;
+  key: string;
+  contentType: "text/markdown; charset=utf-8" | "application/json; charset=utf-8";
+  section?: string;
+  yearMonth?: string;
+  operationId?: string;
+  clientId?: string;
+  agentId?: string;
+}
+
+/**
+ * Strictly classify a storage key against the backup/restore allowlist (spec §3.K).
+ * Returns null for unsafe paths, excluded prefixes (OAuth codes, transaction journals,
+ * proposal snapshots, quarantine objects), and any unknown keys.
+ */
+export function classifyBackupKey(key: string): BackupKeyClassification | null {
+  if (!validateSafeStorageKey(key).ok) return null;
+
+  const currentSection = parseCurrentSectionKey(key);
+  if (currentSection !== null) {
+    return {
+      kind: "section",
+      key,
+      contentType: "text/markdown; charset=utf-8",
+      section: currentSection,
+    };
+  }
+
+  const archive = parseArchiveKey(key);
+  if (archive !== null) {
+    return {
+      kind: "archive",
+      key,
+      contentType: "text/markdown; charset=utf-8",
+      section: archive.section,
+      yearMonth: archive.yearMonth,
+    };
+  }
+
+  if (key === SYSTEM_CONFIG_KEY) {
+    return {
+      kind: "config",
+      key,
+      contentType: "application/json; charset=utf-8",
+    };
+  }
+
+  const proposalSection = parseProposalKey(key);
+  if (proposalSection !== null) {
+    return {
+      kind: "proposal",
+      key,
+      contentType: "application/json; charset=utf-8",
+      section: proposalSection,
+    };
+  }
+
+  const headerHist = parseHeaderHistoryKey(key);
+  if (headerHist !== null) {
+    return {
+      kind: "header_history",
+      key,
+      contentType: "text/markdown; charset=utf-8",
+      section: headerHist.section,
+      operationId: headerHist.operationId,
+    };
+  }
+
+  const configHistOp = parseConfigHistoryKey(key);
+  if (configHistOp !== null) {
+    return {
+      kind: "config_history",
+      key,
+      contentType: "application/json; charset=utf-8",
+      operationId: configHistOp,
+    };
+  }
+
+  const oauthClientId = parseOAuthClientKey(key);
+  if (oauthClientId !== null) {
+    return {
+      kind: "oauth_client",
+      key,
+      contentType: "application/json; charset=utf-8",
+      clientId: oauthClientId,
+    };
+  }
+
+  if (key === SYSTEM_ONBOARDING_KEY) {
+    return {
+      kind: "onboarding",
+      key,
+      contentType: "application/json; charset=utf-8",
+    };
+  }
+
+  const agentId = parseAgentStatusKey(key);
+  if (agentId !== null) {
+    return {
+      kind: "agent_status",
+      key,
+      contentType: "application/json; charset=utf-8",
+      agentId,
+    };
+  }
+
+  if (key === SYSTEM_AUDIT_KEY) {
+    return {
+      kind: "audit",
+      key,
+      contentType: "application/json; charset=utf-8",
+    };
+  }
+
+  return null;
+}
+
+export function isAllowedBackupKey(key: string): boolean {
+  return classifyBackupKey(key) !== null;
+}
+
+/** True iff `key` is a strictly allowed record-only export/pull key (`spaces/` current or archive). */
+export function isAllowedRecordKey(key: string): boolean {
+  const cls = classifyBackupKey(key);
+  return cls !== null && (cls.kind === "section" || cls.kind === "archive");
 }

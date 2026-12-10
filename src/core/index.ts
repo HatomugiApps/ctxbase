@@ -12,3 +12,4 @@ export * from "./memory.js";
 export * from "./promotion.js";
 export * from "./migration.js";
 export * from "./onboarding.js";
+export * from "./backup.js";
