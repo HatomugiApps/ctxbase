@@ -610,6 +610,14 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
     await browser.evaluate(`(() => {
       const det = document.querySelector("#adm-proposals details.fold");
       det.open = true;
+      document.getElementById("prop-preview-btn").click();
+    })()`);
+    await browser.waitFor(
+      `document.getElementById("prop-scope-grid").textContent.includes("snap_")`,
+      "proposal snapshot preview completed before paste test",
+    );
+    await browser.evaluate(`(() => {
+      const det = document.querySelector("#adm-proposals details.fold");
       const ta = det.querySelector("textarea");
       ta.value = ${JSON.stringify(badDraftJson)};
       [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "下書きとして読み込む").click();
@@ -1548,5 +1556,228 @@ test("real browser (Headless Chrome): H OAuth consent screen POST 302 redirect t
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     await new Promise<void>((resolve, reject) => callbackServer.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): E manual proposal UI shows destination, section, count, API key, plaintext before send/copy, blocks unconfirmed send, and recovers corrupt proposals", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-e-owner-token";
+  await storage.put(
+    "_system/config.json",
+    JSON.stringify({
+      schemaVersion: 2,
+      onboarding: { status: "completed", completedAt: "2026-12-10T00:00:00.000Z" },
+      ownerSessionEpoch: 0,
+      agents: [
+        {
+          id: "alice",
+          label: "Alice CLI",
+          authKind: "bearer",
+          tokenSha256: await sha256Hex("alice-e-token"),
+          tokenEpoch: 0,
+          read: ["shared"],
+          write: ["shared", "inbox"],
+        },
+      ],
+      knownSections: ["shared", "inbox"],
+      archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
+      extraBlockLiterals: [],
+      rulesText: null,
+      maxEntryChars: 4000,
+    }),
+  );
+  await storage.put(
+    "spaces/shared.md",
+    renderFile("# shared\n\n元の固定まとめ", [
+      { id: "ent_e_1", at: "2026-12-10T01:00:00.000Z", via: "alice", body: "ブラウザE検証用の追記1" },
+      { id: "ent_e_2", at: "2026-12-10T02:00:00.000Z", via: "alice", body: "ブラウザE検証用の追記2" },
+    ]),
+  );
+  // Seed one corrupted proposal on another section (`work`) to verify proposalErrors UI + quarantine
+  await storage.put("_system/proposals/work.json", "{corrupted-proposal-json");
+
+  let externalFetchCalls = 0;
+  const configProvider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-e-oauth-secret-1234567890",
+    promotionEnv: {
+      GEMINI_API_KEY: "test-browser-gemini-key",
+      GEMINI_MODEL: "gemini-3.8-flash",
+      GEMINI_BASE_URL: "https://generativelanguage.googleapis.com/v1beta",
+    },
+    promotionFetch: (async () => {
+      externalFetchCalls++;
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    summary: "実ブラウザ手動生成の整理案",
+                    proposedHeader: "# shared\n\n- 実ブラウザ検証済み",
+                    promoted: [{ text: "実ブラウザ検証済み", reason: "via: alice" }],
+                    merged: [],
+                    dropped: [],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }) as typeof fetch,
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const browser = await launchHeadlessChrome(chromePath);
+  try {
+    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(
+      `!document.getElementById("admin").hidden && !document.getElementById("adm-proposals-top").hidden`,
+      "admin loaded with proposalErrors card visible",
+    );
+
+    // 1. Corrupted proposal error is visible (never silently dropped) and can be quarantined
+    const topErrText = await browser.evaluate<string>(`document.getElementById("adm-proposals-top").textContent`);
+    assert.ok(topErrText.includes("破損したまとめ案"));
+    assert.ok(topErrText.includes("_system/proposals/work.json"));
+    await browser.evaluate(`(() => {
+      window.confirm = () => true;
+      [...document.querySelectorAll("#adm-proposals-top button")].find((b) => b.textContent.trim() === "退避する").click();
+    })()`);
+    await browser.waitFor(`document.getElementById("adm-proposals-top").hidden`, "corrupted proposal quarantined");
+    assert.equal(await storage.get("_system/proposals/work.json"), null);
+
+    // 2. Open proposal creation fold: no auto-draft copy; before preview/confirm, send button is disabled
+    await browser.evaluate(`(() => {
+      document.querySelector("#adm-proposals details.fold").open = true;
+      document.getElementById("prop-ext-details").open = true;
+    })()`);
+    const beforePreview = await browser.evaluate<{
+      pageText: string;
+      scopeText: string;
+      extText: string;
+      genDisabled: boolean;
+      confirmDisabled: boolean;
+      promptDisabled: boolean;
+    }>(`(() => ({
+      pageText: document.body.textContent,
+      scopeText: document.getElementById("prop-scope-grid").textContent,
+      extText: document.getElementById("prop-ext-grid").textContent,
+      genDisabled: document.getElementById("prop-gen-btn").disabled,
+      confirmDisabled: document.getElementById("prop-gen-confirm").disabled,
+      promptDisabled: document.getElementById("prop-prompt-btn").disabled
+    }))()`);
+    assert.ok(!beforePreview.pageText.includes("自動下書き有効"));
+    assert.ok(!beforePreview.pageText.includes("自動で下書きできます"));
+    assert.ok(beforePreview.scopeText.includes("gemini / gemini-3.8-flash"));
+    assert.ok(beforePreview.scopeText.includes("https://generativelanguage.googleapis.com/v1beta"));
+    assert.ok(beforePreview.scopeText.includes("共有メモ"));
+    assert.ok(beforePreview.scopeText.includes("2 件"));
+    assert.ok(beforePreview.scopeText.includes("登録済みAPIキー"));
+    assert.ok(beforePreview.scopeText.includes("平文"));
+    assert.ok(beforePreview.extText.includes("平文"));
+    assert.ok(beforePreview.extText.includes("共有メモ"));
+    assert.ok(beforePreview.extText.includes("2 件"));
+    assert.equal(beforePreview.genDisabled, true, "cannot send before snapshot preview & confirmation");
+    assert.equal(beforePreview.confirmDisabled, true);
+    assert.equal(beforePreview.promptDisabled, true);
+    assert.equal(externalFetchCalls, 0);
+
+    // 3. Click preview -> snapshot ID + byte sizes appear; send button is STILL disabled until confirmation checkbox is checked
+    await browser.evaluate(`document.getElementById("prop-preview-btn").click()`);
+    await browser.waitFor(
+      `document.getElementById("prop-scope-grid").textContent.includes("snap_")`,
+      "snapshot preview populated",
+    );
+    const afterPreview = await browser.evaluate<{
+      scopeText: string;
+      extText: string;
+      genDisabled: boolean;
+      confirmDisabled: boolean;
+      promptDisabled: boolean;
+    }>(`(() => ({
+      scopeText: document.getElementById("prop-scope-grid").textContent,
+      extText: document.getElementById("prop-ext-grid").textContent,
+      genDisabled: document.getElementById("prop-gen-btn").disabled,
+      confirmDisabled: document.getElementById("prop-gen-confirm").disabled,
+      promptDisabled: document.getElementById("prop-prompt-btn").disabled
+    }))()`);
+    assert.ok(afterPreview.scopeText.includes("snap_"));
+    assert.ok(afterPreview.extText.includes("snap_"));
+    assert.ok(afterPreview.extText.includes("平文"));
+    assert.equal(afterPreview.confirmDisabled, false);
+    assert.equal(afterPreview.genDisabled, true, "cannot send without checking confirmation box");
+    assert.equal(afterPreview.promptDisabled, false);
+    assert.equal(externalFetchCalls, 0);
+
+    // 4. Check confirmation box -> send button enabled -> click triggers 1 external LLM call and shows generated draft
+    await browser.evaluate(`(() => {
+      const chk = document.getElementById("prop-gen-confirm");
+      chk.checked = true;
+      chk.dispatchEvent(new Event("change"));
+    })()`);
+    const genEnabledNow = await browser.evaluate<boolean>(`!document.getElementById("prop-gen-btn").disabled`);
+    assert.equal(genEnabledNow, true);
+
+    await browser.evaluate(`document.getElementById("prop-gen-btn").click()`);
+    await browser.waitFor(
+      `!document.getElementById("adm-proposals-top").hidden && document.getElementById("adm-proposals-top").textContent.includes("実ブラウザ手動生成の整理案")`,
+      "manual generation draft rendered in top card",
+    );
+    assert.equal(externalFetchCalls, 1);
+    const draftCardText = await browser.evaluate<string>(`document.getElementById("adm-proposals-top").textContent`);
+    assert.ok(draftCardText.includes("手動生成: gemini / gemini-3.8-flash"));
+    assert.ok(draftCardText.includes("https://generativelanguage.googleapis.com/v1beta"));
+    assert.ok(draftCardText.includes("snap_"));
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });

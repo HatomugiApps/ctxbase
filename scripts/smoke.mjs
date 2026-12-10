@@ -28,11 +28,14 @@ const worker = createWorker({
   config,
   oauthSecret: "smoke-oauth-secret",
   proposalGenerator: {
-    provider: "smoke-mock",
-    async generate({ section, entries }) {
+    provider: "gemini",
+    model: "smoke-mock-v1",
+    baseUrl: "https://smoke-mock.example.test/v1beta",
+    destinationFingerprint: sha256(JSON.stringify(["gemini", "smoke-mock-v1", "https://smoke-mock.example.test/v1beta"])),
+    async generateFromPrompt({ section }) {
       return {
-        model: "smoke-mock:v1",
-        summary: `${section} の ${entries.length} 件を整理`,
+        model: "gemini:smoke-mock-v1",
+        summary: `${section} の記憶を整理`,
         proposedHeader: `# ${section}\n\n- 昇格済み: スモークテストの記憶`,
         promoted: [{ text: "スモークテストの記憶", reason: "via: claude-code" }],
         merged: [],
@@ -290,7 +293,7 @@ check(
   setupJson.agents.some((a) => a.id === "claude-code" && a.connected === true && typeof a.lastSeenAt === "string"),
 );
 
-// stage 4: promotion proposal generate -> reject (no change) -> generate -> approve (header updated + archived)
+// stage 8 (E): promotion proposal preview -> generate -> reject (no change) -> preview -> generate -> approve
 const ownerPost = { authorization: "Bearer smoke-owner-token", "content-type": "application/json" };
 const propUnauth = await fetch(`${base}/setup/proposals/generate`, {
   method: "POST",
@@ -299,10 +302,28 @@ const propUnauth = await fetch(`${base}/setup/proposals/generate`, {
 });
 check("proposal generate refuses agent token (401)", propUnauth.status === 401);
 
-const gen1 = await fetch(`${base}/setup/proposals/generate`, {
+const pv1 = await fetch(`${base}/setup/proposals/preview`, {
   method: "POST",
   headers: ownerPost,
   body: JSON.stringify({ section: "shared" }),
+});
+const pv1Json = await pv1.json();
+check(
+  "proposal preview returns snapshotId, destinationFingerprint, and externalAiSent=false",
+  pv1.status === 200 &&
+    typeof pv1Json.snapshotId === "string" &&
+    typeof pv1Json.destinationFingerprint === "string" &&
+    pv1Json.externalAiSent === false,
+);
+
+const gen1 = await fetch(`${base}/setup/proposals/generate`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({
+    section: "shared",
+    snapshotId: pv1Json.snapshotId,
+    destinationFingerprint: pv1Json.destinationFingerprint,
+  }),
 });
 const gen1Json = await gen1.json();
 check("proposal generate creates draft without mutating header", gen1.status === 200 && gen1Json.proposals?.length === 1);
@@ -320,10 +341,20 @@ check(
     rejJson.sections?.find((s) => s.name === "shared")?.entryCount === 1,
 );
 
-const gen2 = await fetch(`${base}/setup/proposals/generate`, {
+const pv2 = await fetch(`${base}/setup/proposals/preview`, {
   method: "POST",
   headers: ownerPost,
   body: JSON.stringify({ section: "shared" }),
+});
+const pv2Json = await pv2.json();
+const gen2 = await fetch(`${base}/setup/proposals/generate`, {
+  method: "POST",
+  headers: ownerPost,
+  body: JSON.stringify({
+    section: "shared",
+    snapshotId: pv2Json.snapshotId,
+    destinationFingerprint: pv2Json.destinationFingerprint,
+  }),
 });
 const gen2Json = await gen2.json();
 const app = await fetch(`${base}/setup/proposals/approve`, {

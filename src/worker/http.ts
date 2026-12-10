@@ -43,6 +43,10 @@ export interface StructuredLogEntry {
   bindingName?: string;
   missingBinding?: boolean;
   errorName?: string;
+  provider?: string;
+  model?: string;
+  inputBytes?: number;
+  sent?: boolean;
 }
 
 export type StructuredLogger = (entry: StructuredLogEntry) => void;

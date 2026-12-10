@@ -109,6 +109,9 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 .chip:hover:not(:disabled){background:#f7f7f7}
 .chip[aria-pressed="true"]{background:var(--blue-pale);color:var(--blue);border:2px solid var(--blue);padding:7px 15px}
 .kv{margin:4px 0}
+.spec-grid{display:grid;grid-template-columns:minmax(110px,150px) 1fr;gap:6px 12px;margin:10px 0 14px;padding:12px 14px;background:#f7f7f7;border:1px solid var(--border);border-radius:8px;font-size:14px}
+.spec-grid dt{font-weight:700;color:var(--ink);margin:0}
+.spec-grid dd{margin:0;color:var(--ink);word-break:break-all}
 .chk-inline{display:inline-flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
 .chk-inline input{width:18px;height:18px}
 .spin{display:inline-block;width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:ctxspin .65s linear infinite;flex:none}
@@ -503,6 +506,7 @@ function ensureSectionEntries(target) {
   if (!target) return;
   if (!Array.isArray(target.sections)) target.sections = [];
   if (!Array.isArray(target.proposals)) target.proposals = [];
+  if (!Array.isArray(target.proposalErrors)) target.proposalErrors = [];
   var secByName = {};
   target.sections.forEach(function (s) { secByName[s.name] = s; });
   function ensureSec(name) {
@@ -1500,6 +1504,20 @@ function renderAdminMatrix() {
   c.appendChild(save);
 }
 var propSelected = "shared";
+var propPreviews = {};
+function fmtBytes(n) {
+  if (typeof n !== "number" || !isFinite(n)) return "0 B";
+  if (n >= 1024) return (Math.round((n / 1024) * 10) / 10) + " KiB (" + n + " B)";
+  return n + " B";
+}
+function scopeLabel(scope, readableAgents) {
+  if (scope === "agent") return "専用欄";
+  if (scope === "restricted") {
+    var who = Array.isArray(readableAgents) && readableAgents.length > 0 ? readableAgents.join(", ") : "閲覧AIなし";
+    return "制限欄（閲覧可: " + who + "）";
+  }
+  return "共有欄";
+}
 function renderAdminProposals() {
   var topCard = $("adm-proposals-top");
   var bottomCard = $("adm-proposals");
@@ -1518,6 +1536,7 @@ function renderAdminProposals() {
     return;
   }
   var proposals = S.proposals || [];
+  var proposalErrors = S.proposalErrors || [];
   var bySec = {};
   proposals.forEach(function (p) { bySec[p.section] = p; });
 
@@ -1532,85 +1551,146 @@ function renderAdminProposals() {
     parent.appendChild(ul);
   }
 
-  if (proposals.length > 0) {
+  if (proposals.length > 0 || proposalErrors.length > 0) {
     topCard.hidden = false;
-    topCard.appendChild(el("h2", null, "確認待ちのまとめ案（" + proposals.length + " 件）"));
-    proposals.forEach(function (p, idx) {
-      var title = sectionTitle(p.section);
-      var box = el("div");
-      if (idx > 0) { box.style.borderTop = "1px solid var(--divider)"; box.style.paddingTop = "16px"; box.style.marginTop = "16px"; }
-      var h = el("h3"); h.style.marginTop = "0";
-      h.appendChild(document.createTextNode(title));
-      h.appendChild(el("span", "tag", "対象の追記 " + p.sourceEntryCount + " 件"));
-      h.appendChild(el("span", "tag", p.model === "external-ai" ? "手元のAI" : p.model === "manual" ? "手動作成" : p.model));
-      h.appendChild(el("span", "tag", fmtTime(p.createdAt)));
-      box.appendChild(h);
-      box.appendChild(el("p", "kv", p.summary));
-      appendChangeList(box, "新しくまとめに加える内容", p.promoted);
-      appendChangeList(box, "既存のまとめを書き換える内容", p.merged);
-      appendChangeList(box, "まとめに載せず過去ログへ移す記録", p.dropped);
-
-      var baseDet = el("details", "agent");
-      baseDet.appendChild(el("summary", null, "現在のまとめを見る"));
-      var baseIn = el("div", "in");
-      baseIn.appendChild(el("pre", "entry", p.baseHeader || "（まだありません）"));
-      baseDet.appendChild(baseIn);
-      box.appendChild(baseDet);
-
-      var editField = el("div", "field");
-      editField.appendChild(el("label", "fl", "更新後のまとめ（反映前に手直しできます）"));
-      var ta = document.createElement("textarea"); ta.rows = 12; ta.value = p.proposedHeader || "";
-      editField.appendChild(ta);
-      var approveErr = el("p", "msg err prop-approve-err"); approveErr.setAttribute("role", "alert"); approveErr.hidden = true;
-      editField.appendChild(approveErr);
-      ta.addEventListener("input", function () { setFieldError(approveErr, ta, ""); });
-      box.appendChild(editField);
-
-      var row = el("div", "row-flex");
-      var okBtn = el("button", idx === 0 ? "btn-primary" : "btn-sub", "この内容でまとめを更新する"); okBtn.type = "button";
-      okBtn.addEventListener("click", function () {
-        if (!window.confirm(title + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
-        setFieldError(approveErr, ta, "");
-        function submitApprove(allowOverride) {
-          var payload = { section: p.section, proposalId: p.id, header: ta.value };
-          if (allowOverride) payload.allowBlockedOverride = true;
-          return api("/setup/proposals/approve", payload).then(function (r) {
-            if (!allowOverride && r.status === 400 && r.json && r.json.error === "blocked_content" && r.json.canOverride) {
-              var label = r.json.label || "共有禁止情報";
-              if (window.confirm("禁止パターン（" + label + "）に一致しました。秘密情報でなければ、このまま保存しますか？")) {
-                return submitApprove(true);
-              }
-            }
-            if (r.status !== 200 || !r.json) { setFieldError(approveErr, ta, errText(r, "まとめの更新に失敗しました。")); return; }
-            mergeStatus(r.json);
-            var arch = r.json.archivedCount || 0;
-            var kept = r.json.keptCount || 0;
-            var note = title + " のまとめを更新しました。もとになった " + arch + " 件の追記は過去ログへ移しました。";
-            if (kept > 0) note += "下書き作成後に届いた新しい " + kept + " 件はそのまま残しています。";
-            showMsg(note);
-            renderAllAdminSections();
+    if (proposalErrors.length > 0) {
+      topCard.appendChild(el("h2", null, "破損したまとめ案（" + proposalErrors.length + " 件）"));
+      proposalErrors.forEach(function (pe) {
+        var ebox = el("div", "msg err");
+        ebox.setAttribute("role", "alert");
+        var label = pe.section ? sectionTitle(pe.section) + "（" + pe.key + "）" : pe.key;
+        ebox.appendChild(el("p", "kv", label + ": " + (pe.message || pe.code)));
+        if (pe.section) {
+          var erow = el("div", "row-flex"); erow.style.marginTop = "8px";
+          var qBtn = el("button", "btn-sub", "退避する"); qBtn.type = "button";
+          qBtn.addEventListener("click", function () {
+            if (!window.confirm(sectionTitle(pe.section) + " の壊れたまとめ案を退避しますか？元のデータは _system/proposal-quarantine/ に保全されます。")) return;
+            withBusy(qBtn, "退避中…", function () {
+              return api("/setup/proposals/recover", { section: pe.section, action: "quarantine" }).then(function (r) {
+                if (r.status !== 200 || !r.json) { showMsg(errText(r, "退避に失敗しました。"), true); return; }
+                mergeStatus(r.json);
+                showMsg(sectionTitle(pe.section) + " の破損したまとめ案を退避しました。");
+                renderAllAdminSections();
+              });
+            });
           });
+          var dBtn = el("button", "btn-danger", "削除する"); dBtn.type = "button";
+          dBtn.addEventListener("click", function () {
+            if (!window.confirm(sectionTitle(pe.section) + " の壊れたまとめ案を削除しますか？記憶正本は変わりません。")) return;
+            withBusy(dBtn, "削除中…", function () {
+              return api("/setup/proposals/recover", { section: pe.section, action: "delete" }).then(function (r) {
+                if (r.status !== 200 || !r.json) { showMsg(errText(r, "削除に失敗しました。"), true); return; }
+                mergeStatus(r.json);
+                showMsg(sectionTitle(pe.section) + " の破損したまとめ案を削除しました。");
+                renderAllAdminSections();
+              });
+            });
+          });
+          erow.appendChild(qBtn); erow.appendChild(dBtn);
+          ebox.appendChild(erow);
         }
-        withBusy(okBtn, "反映中…", function () {
-          return submitApprove(false);
-        });
+        topCard.appendChild(ebox);
       });
-      var ngBtn = el("button", "btn-danger", "この案を破棄する"); ngBtn.type = "button";
-      ngBtn.addEventListener("click", function () {
-        if (!window.confirm(title + " のまとめ案を破棄しますか？現在の記憶は変わりません。")) return;
-        withBusy(ngBtn, "破棄中…", function () {
-          return api("/setup/proposals/reject", { section: p.section, proposalId: p.id }).then(function (r) {
-            if (r.status !== 200 || !r.json) { showMsg(errText(r, "破棄に失敗しました。"), true); return; }
-            mergeStatus(r.json);
-            showMsg(title + " のまとめ案を破棄しました。");
-            renderAllAdminSections();
+    }
+    if (proposals.length > 0) {
+      topCard.appendChild(el("h2", null, "確認待ちのまとめ案（" + proposals.length + " 件）"));
+      proposals.forEach(function (p, idx) {
+        var title = sectionTitle(p.section);
+        var isStale = p.status === "stale";
+        var box = el("div");
+        if (idx > 0) { box.style.borderTop = "1px solid var(--divider)"; box.style.paddingTop = "16px"; box.style.marginTop = "16px"; }
+        var h = el("h3"); h.style.marginTop = "0";
+        h.appendChild(document.createTextNode(title));
+        h.appendChild(el("span", "tag", "対象の追記 " + p.sourceEntryCount + " 件"));
+        if (p.generationMethod === "manual_generate" && p.destination) {
+          h.appendChild(el("span", "tag", "手動生成: " + p.destination.provider + " / " + p.destination.model));
+        } else if (p.generationMethod === "paste") {
+          h.appendChild(el("span", "tag", "貼り付け保存"));
+        } else {
+          h.appendChild(el("span", "tag", p.model === "external-ai" ? "貼り付け保存" : p.model === "manual" ? "手動作成" : p.model));
+        }
+        if (p.snapshotId) h.appendChild(el("span", "tag", "snapshot: " + p.snapshotId));
+        if (isStale) h.appendChild(el("span", "tag", "承認不可（stale）"));
+        h.appendChild(el("span", "tag", fmtTime(p.createdAt)));
+        box.appendChild(h);
+        if (p.generationMethod === "manual_generate" && p.destination && p.destination.baseUrl) {
+          box.appendChild(el("p", "kv muted", "送信先URL: " + p.destination.baseUrl));
+        }
+        if (isStale) {
+          var staleNote = el("p", "msg err", "対象エントリを ID へ一意に対応づけられないため承認できません。破棄して作り直してください。");
+          box.appendChild(staleNote);
+        }
+        box.appendChild(el("p", "kv", p.summary));
+        appendChangeList(box, "新しくまとめに加える内容", p.promoted);
+        appendChangeList(box, "既存のまとめを書き換える内容", p.merged);
+        appendChangeList(box, "まとめに載せず過去ログへ移す記録", p.dropped);
+
+        var baseDet = el("details", "agent");
+        baseDet.appendChild(el("summary", null, "現在のまとめを見る"));
+        var baseIn = el("div", "in");
+        baseIn.appendChild(el("pre", "entry", p.baseHeader || "（まだありません）"));
+        baseDet.appendChild(baseIn);
+        box.appendChild(baseDet);
+
+        var editField = el("div", "field");
+        editField.appendChild(el("label", "fl", "更新後のまとめ（反映前に手直しできます）"));
+        var ta = document.createElement("textarea"); ta.rows = 12; ta.value = p.proposedHeader || "";
+        if (isStale) ta.disabled = true;
+        editField.appendChild(ta);
+        var approveErr = el("p", "msg err prop-approve-err"); approveErr.setAttribute("role", "alert"); approveErr.hidden = true;
+        editField.appendChild(approveErr);
+        ta.addEventListener("input", function () { setFieldError(approveErr, ta, ""); });
+        box.appendChild(editField);
+
+        var row = el("div", "row-flex");
+        var okBtn = el("button", idx === 0 ? "btn-primary" : "btn-sub", "この内容でまとめを更新する"); okBtn.type = "button";
+        if (isStale) okBtn.disabled = true;
+        okBtn.addEventListener("click", function () {
+          if (isStale) return;
+          if (!window.confirm(title + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
+          setFieldError(approveErr, ta, "");
+          function submitApprove(allowOverride) {
+            var payload = { section: p.section, proposalId: p.id, header: ta.value };
+            if (allowOverride) payload.allowBlockedOverride = true;
+            return api("/setup/proposals/approve", payload).then(function (r) {
+              if (!allowOverride && r.status === 400 && r.json && r.json.error === "blocked_content" && r.json.canOverride) {
+                var label = r.json.label || "共有禁止情報";
+                if (window.confirm("禁止パターン（" + label + "）に一致しました。秘密情報でなければ、このまま保存しますか？")) {
+                  return submitApprove(true);
+                }
+              }
+              if (r.status !== 200 || !r.json) { setFieldError(approveErr, ta, errText(r, "まとめの更新に失敗しました。")); return; }
+              mergeStatus(r.json);
+              delete propPreviews[p.section];
+              var arch = r.json.archivedCount || 0;
+              var kept = r.json.keptCount || 0;
+              var note = title + " のまとめを更新しました。もとになった " + arch + " 件の追記は過去ログへ移しました。";
+              if (kept > 0) note += "スナップショット後に届いた新しい " + kept + " 件はそのまま残しています。";
+              showMsg(note);
+              renderAllAdminSections();
+            });
+          }
+          withBusy(okBtn, "反映中…", function () {
+            return submitApprove(false);
           });
         });
+        var ngBtn = el("button", "btn-danger", "この案を破棄する"); ngBtn.type = "button";
+        ngBtn.addEventListener("click", function () {
+          if (!window.confirm(title + " のまとめ案を破棄しますか？現在の記憶は変わりません。")) return;
+          withBusy(ngBtn, "破棄中…", function () {
+            return api("/setup/proposals/reject", { section: p.section, proposalId: p.id }).then(function (r) {
+              if (r.status !== 200 || !r.json) { showMsg(errText(r, "破棄に失敗しました。"), true); return; }
+              mergeStatus(r.json);
+              showMsg(title + " のまとめ案を破棄しました。");
+              renderAllAdminSections();
+            });
+          });
+        });
+        row.appendChild(okBtn); row.appendChild(ngBtn);
+        box.appendChild(row);
+        topCard.appendChild(box);
       });
-      row.appendChild(okBtn); row.appendChild(ngBtn);
-      box.appendChild(row);
-      topCard.appendChild(box);
-    });
+    }
   } else {
     topCard.hidden = true;
   }
@@ -1620,11 +1700,14 @@ function renderAdminProposals() {
   det.open = keepOpen;
   det.appendChild(el("summary", null, "記録のまとめ案を作る"));
   var body = el("div", "fold-in");
+
+  var eligibleSections = (S.sections || []).filter(function (s) { return s.name !== "inbox"; });
   var f1 = el("div", "field");
   var lab1 = el("label", "fl", "整理するメモ欄"); lab1.htmlFor = "prop-section"; f1.appendChild(lab1);
+  var selRow = el("div", "row-flex");
   var sel = document.createElement("select"); sel.id = "prop-section"; sel.style.maxWidth = "360px";
   var hasSelected = false;
-  S.sections.forEach(function (s) {
+  eligibleSections.forEach(function (s) {
     var op = document.createElement("option");
     op.value = s.name;
     op.textContent = sectionOptionText(s, !!bySec[s.name]);
@@ -1632,76 +1715,187 @@ function renderAdminProposals() {
     sel.appendChild(op);
   });
   if (hasSelected) sel.value = propSelected;
-  else if (S.sections.length > 0) propSelected = sel.value = S.sections[0].name;
-  f1.appendChild(sel); body.appendChild(f1);
+  else if (eligibleSections.length > 0) propSelected = sel.value = eligibleSections[0].name;
+  var previewBtn = el("button", "btn-sub", "対象を固定して確認する"); previewBtn.id = "prop-preview-btn"; previewBtn.type = "button";
+  selRow.appendChild(sel); selRow.appendChild(previewBtn);
+  f1.appendChild(selRow);
+  body.appendChild(f1);
+
+  var previewErr = el("p", "msg err"); previewErr.id = "prop-preview-err"; previewErr.setAttribute("role", "alert"); previewErr.hidden = true;
+  body.appendChild(previewErr);
 
   function currentSec() {
-    for (var i = 0; i < S.sections.length; i++) if (S.sections[i].name === sel.value) return S.sections[i];
+    for (var i = 0; i < eligibleSections.length; i++) if (eligibleSections[i].name === sel.value) return eligibleSections[i];
     return null;
   }
 
-  var llm = S.promotionLlm || { configured: false, provider: null };
-  var genRow = el("div", "row-flex");
-  var genBtn = el("button", "btn-sub", "AIでまとめ案を下書きする"); genBtn.type = "button";
-  if (llm.configured) {
-    genRow.appendChild(genBtn);
-    genRow.appendChild(el("span", "tag", "自動下書き有効: " + llm.provider));
-  } else {
-    genBtn.disabled = true;
-    genRow.appendChild(genBtn);
-    genRow.appendChild(el("span", "muted", "サーバーに GEMINI_API_KEY などを設定すると自動で下書きできます。未設定のときは下の手順で作れます。"));
-  }
-  body.appendChild(genRow);
+  var llm = S.promotionLlm || { configured: false, status: "unconfigured", hasApiKey: false, provider: null, model: null, baseUrl: null };
 
-  var extDet = el("details", "agent"); extDet.style.marginTop = "12px";
+  // Manual generation section with destination + scope layout directly above action controls
+  var manBox = el("div", "field"); manBox.id = "prop-manual-box";
+  manBox.appendChild(el("h3", null, "手動生成（外部AIへ1回送信）"));
+  var scopeDl = el("dl", "spec-grid"); scopeDl.id = "prop-scope-grid";
+  manBox.appendChild(scopeDl);
+
+  var confirmLab = el("label", "chk-inline");
+  var confirmChk = document.createElement("input"); confirmChk.type = "checkbox"; confirmChk.id = "prop-gen-confirm";
+  confirmLab.appendChild(confirmChk);
+  confirmLab.appendChild(document.createTextNode("上記の送信先・範囲（平文）とAPIキー使用を確認して1回だけ送信する"));
+  manBox.appendChild(confirmLab);
+
+  var genRow = el("div", "row-flex"); genRow.style.marginTop = "8px";
+  var genBtn = el("button", "btn-sub", "外部AIへ送信して下書きを作る"); genBtn.id = "prop-gen-btn"; genBtn.type = "button";
+  genRow.appendChild(genBtn);
+  manBox.appendChild(genRow);
+
+  var genErr = el("p", "msg err"); genErr.id = "prop-gen-err"; genErr.setAttribute("role", "alert"); genErr.hidden = true;
+  manBox.appendChild(genErr);
+  body.appendChild(manBox);
+
+  // External AI prompt copy & paste section
+  var extDet = el("details", "agent"); extDet.id = "prop-ext-details"; extDet.style.marginTop = "12px";
   if (!llm.configured) extDet.open = true;
-  extDet.appendChild(el("summary", null, "手元のAIでまとめ案を作る"));
+  extDet.appendChild(el("summary", null, "手元のAIでまとめ案を作る（依頼文コピー・貼り付け保存）"));
   var extIn = el("div", "in");
-  var promptBtn = el("button", "btn-sub", "AIへの依頼文をコピー"); promptBtn.type = "button"; promptBtn.style.marginTop = "8px";
+  var extDl = el("dl", "spec-grid"); extDl.id = "prop-ext-grid";
+  extIn.appendChild(extDl);
+  var promptBtn = el("button", "btn-sub", "AIへの依頼文をコピー"); promptBtn.id = "prop-prompt-btn"; promptBtn.type = "button";
   extIn.appendChild(promptBtn);
   var jsonField = el("div", "field"); jsonField.style.marginTop = "12px";
-  jsonField.appendChild(el("label", "fl", "AIが返したJSONを貼り付け"));
-  var jsonTa = document.createElement("textarea"); jsonTa.rows = 5; jsonTa.placeholder = '{"summary":"...","proposedHeader":"...","promoted":[],"merged":[],"dropped":[]}';
+  var jsonLab = el("label", "fl", "AIが返したJSONを貼り付け"); jsonLab.htmlFor = "prop-draft-ta";
+  jsonField.appendChild(jsonLab);
+  var jsonTa = document.createElement("textarea"); jsonTa.id = "prop-draft-ta"; jsonTa.rows = 5; jsonTa.placeholder = '{"summary":"...","proposedHeader":"...","promoted":[],"merged":[],"dropped":[]}';
   jsonField.appendChild(jsonTa);
   var draftErr = el("p", "msg err"); draftErr.id = "prop-draft-err"; draftErr.setAttribute("role", "alert"); draftErr.hidden = true;
   jsonField.appendChild(draftErr);
   jsonTa.addEventListener("input", function () { setFieldError(draftErr, jsonTa, ""); });
   extIn.appendChild(jsonField);
-  var saveDraftBtn = el("button", "btn-quiet", "下書きとして読み込む"); saveDraftBtn.type = "button";
+  var saveDraftBtn = el("button", "btn-quiet", "下書きとして読み込む"); saveDraftBtn.id = "prop-save-draft-btn"; saveDraftBtn.type = "button";
   extIn.appendChild(saveDraftBtn);
   extDet.appendChild(extIn);
   body.appendChild(extDet);
 
-  function syncControls() {
+  function addSpecRow(dl, k, v) {
+    dl.appendChild(el("dt", null, k));
+    dl.appendChild(el("dd", null, v));
+  }
+
+  function renderScopePanels() {
     propSelected = sel.value;
     var sec = currentSec();
     var hasEntries = !!(sec && sec.entryCount > 0);
-    if (genBtn.getAttribute("aria-busy") !== "true") genBtn.disabled = !llm.configured || !hasEntries;
-    if (promptBtn.getAttribute("aria-busy") !== "true") promptBtn.disabled = !hasEntries;
-    if (saveDraftBtn.getAttribute("aria-busy") !== "true") saveDraftBtn.disabled = !hasEntries;
+    var pv = sec ? propPreviews[sec.name] || null : null;
+    scopeDl.textContent = "";
+    extDl.textContent = "";
+
+    var secText = sec ? sectionTitle(sec.name) + "（" + sec.name + "）" : "未選択";
+    if (pv) secText += " / " + scopeLabel(pv.sectionScope, pv.readableAgents);
+    var rangeText = pv
+      ? "冒頭のまとめ " + fmtBytes(pv.headerBytes) + " ＋ 追記 " + pv.entryCount + " 件（" + fmtBytes(pv.entriesBytes) + "）"
+      : sec
+        ? "追記 " + sec.entryCount + " 件（対象未固定）"
+        : "—";
+    var dest = pv ? pv.destination : llm;
+    var destReady = !!(dest && (dest.status === "ready" || dest.configured));
+    var destText = destReady
+      ? dest.provider + " / " + dest.model + " / " + dest.baseUrl
+      : dest && dest.status === "ambiguous_provider"
+        ? "未確定（複数APIキー設定済み・PROMOTION_PROVIDER 未指定）"
+        : dest && dest.status === "invalid_config"
+          ? "設定不正（" + (dest.message || dest.error || "確認が必要") + "）"
+          : "未設定（APIキー未登録）";
+    var apiKeyText = destReady ? "登録済みAPIキーを使用（手動実行1回のみ）" : "使用しない";
+    var snapText = pv ? pv.snapshotId + "（期限: " + fmtTime(pv.expiresAt) + "）" : "未固定（「対象を固定して確認する」で作成）";
+
+    addSpecRow(scopeDl, "対象欄", secText);
+    addSpecRow(scopeDl, "送信範囲", rangeText);
+    addSpecRow(scopeDl, "送信形式", "平文");
+    addSpecRow(scopeDl, "送信先", destText);
+    addSpecRow(scopeDl, "APIキー", apiKeyText);
+    addSpecRow(scopeDl, "スナップショット", snapText);
+    if (pv && pv.inputTooLarge) {
+      addSpecRow(scopeDl, "入力サイズ", fmtBytes(pv.promptBytes) + "（上限 128 KiB 超過のため送信不可・依頼文コピーを利用）");
+    }
+
+    addSpecRow(extDl, "形式", "平文（選択した外部AIへ貼り付け）");
+    addSpecRow(extDl, "対象欄", secText);
+    addSpecRow(extDl, "対象件数", pv ? pv.entryCount + " 件（" + fmtBytes(pv.entriesBytes) + "）" : (sec ? sec.entryCount + " 件" : "0 件"));
+    addSpecRow(extDl, "スナップショットID", pv ? pv.snapshotId : "未固定");
+
+    var canGen = !!(pv && destReady && pv.destinationFingerprint && !pv.inputTooLarge && hasEntries);
+    confirmChk.disabled = !canGen;
+    if (!canGen) confirmChk.checked = false;
+    if (previewBtn.getAttribute("aria-busy") !== "true") previewBtn.disabled = !hasEntries;
+    if (genBtn.getAttribute("aria-busy") !== "true") genBtn.disabled = !canGen || !confirmChk.checked;
+    if (promptBtn.getAttribute("aria-busy") !== "true") promptBtn.disabled = !pv || !hasEntries;
+    if (saveDraftBtn.getAttribute("aria-busy") !== "true") saveDraftBtn.disabled = !pv || !hasEntries;
   }
-  sel.addEventListener("change", syncControls);
-  syncControls();
+
+  sel.addEventListener("change", function () {
+    confirmChk.checked = false;
+    setFieldError(previewErr, null, "");
+    setFieldError(genErr, null, "");
+    setFieldError(draftErr, jsonTa, "");
+    renderScopePanels();
+  });
+  confirmChk.addEventListener("change", renderScopePanels);
+  renderScopePanels();
+
+  previewBtn.addEventListener("click", function () {
+    var sec = currentSec(); if (!sec) return;
+    setFieldError(previewErr, null, "");
+    setFieldError(genErr, null, "");
+    withBusy(previewBtn, "確認中…", function () {
+      return api("/setup/proposals/preview", { section: sec.name }).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          setFieldError(previewErr, null, errText(r, "対象の固定に失敗しました。"));
+          return;
+        }
+        propPreviews[sec.name] = r.json;
+        confirmChk.checked = false;
+        renderScopePanels();
+      });
+    }).then(renderScopePanels, renderScopePanels);
+  });
 
   genBtn.addEventListener("click", function () {
     var sec = currentSec(); if (!sec) return;
+    var pv = propPreviews[sec.name];
+    if (!pv || !pv.snapshotId || !pv.destinationFingerprint || !confirmChk.checked) return;
     var title = sectionTitle(sec.name);
-    if (bySec[sec.name] && !window.confirm(title + " の既存の下書き案を作り直しますか？")) return;
-    withBusy(genBtn, "作成中…", function () {
-      return api("/setup/proposals/generate", { section: sec.name }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg(errText(r, "まとめ案の作成に失敗しました。"), true); return; }
+    if (bySec[sec.name] && !window.confirm(title + " の既存の下書き案を上書きしますか？")) return;
+    setFieldError(genErr, null, "");
+    withBusy(genBtn, "送信中…", function () {
+      return api("/setup/proposals/generate", {
+        section: sec.name,
+        snapshotId: pv.snapshotId,
+        destinationFingerprint: pv.destinationFingerprint
+      }).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          var sentFlag = r.json && typeof r.json.sent === "boolean" ? r.json.sent : null;
+          var prefix = sentFlag === false ? "【送信しませんでした】" : sentFlag === true ? "【送信後に失敗しました・自動再試行なし】" : "";
+          setFieldError(genErr, null, prefix + errText(r, "まとめ案の作成に失敗しました。"));
+          return;
+        }
         mergeStatus(r.json);
+        delete propPreviews[sec.name];
         showMsg(title + " のまとめ案を下書きしました。画面上部で内容を確認して反映できます。");
         renderAllAdminSections();
       });
-    }).then(syncControls, syncControls);
+    }).then(renderScopePanels, renderScopePanels);
   });
 
   promptBtn.addEventListener("click", function () {
     var sec = currentSec(); if (!sec) return;
+    var pv = propPreviews[sec.name];
+    if (!pv || !pv.snapshotId) {
+      setFieldError(previewErr, null, "先に「対象を固定して確認する」を押してスナップショットを作成してください。");
+      return;
+    }
+    setFieldError(previewErr, null, "");
     withBusy(promptBtn, "作成中…", function () {
-      return api("/setup/proposals/prompt", { section: sec.name }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg(errText(r, "依頼文の作成に失敗しました。"), true); return; }
+      return api("/setup/proposals/prompt", { section: sec.name, snapshotId: pv.snapshotId }).then(function (r) {
+        if (r.status !== 200 || !r.json) { setFieldError(previewErr, null, errText(r, "依頼文の作成に失敗しました。")); return; }
         copyText(r.json.prompt, promptBtn);
       });
     });
@@ -1709,14 +1903,20 @@ function renderAdminProposals() {
 
   saveDraftBtn.addEventListener("click", function () {
     var sec = currentSec(); if (!sec) return;
+    var pv = propPreviews[sec.name];
+    if (!pv || !pv.snapshotId) {
+      setFieldError(draftErr, jsonTa, "先に「対象を固定して確認する」を押してスナップショットを作成してください。");
+      return;
+    }
     var title = sectionTitle(sec.name);
     var raw = jsonTa.value.trim();
     if (!raw) { setFieldError(draftErr, jsonTa, "AIが返したJSONを貼り付けてください。"); return; }
     setFieldError(draftErr, jsonTa, "");
     withBusy(saveDraftBtn, "読み込み中…", function () {
-      return api("/setup/proposals", { section: sec.name, rawJson: raw }).then(function (r) {
+      return api("/setup/proposals", { section: sec.name, snapshotId: pv.snapshotId, rawJson: raw }).then(function (r) {
         if (r.status !== 200 || !r.json) { setFieldError(draftErr, jsonTa, errText(r, "下書きの読み込みに失敗しました。")); return; }
         mergeStatus(r.json);
+        delete propPreviews[sec.name];
         showMsg(title + " のまとめ案を下書きしました。画面上部で内容を確認して反映できます。");
         renderAllAdminSections();
       });

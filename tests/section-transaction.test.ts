@@ -537,13 +537,17 @@ test("proposal save inside DO re-checks header hash when header changed during e
   );
 
   let racedDuringGenerate = false;
+  const raceFp = await sha256Hex(JSON.stringify(["gemini", "race-mock-v1", "https://race-mock.example.test"]));
   const worker = createWorker({
     storage,
     config: await baseConfig(),
     oauthSecret: OAUTH_SECRET,
     proposalGenerator: {
-      provider: "race-mock",
-      async generate({ section }) {
+      provider: "gemini",
+      model: "race-mock-v1",
+      baseUrl: "https://race-mock.example.test",
+      destinationFingerprint: raceFp,
+      async generateFromPrompt({ section }) {
         // Simulate another owner tab updating the header while the external LLM is running!
         const curSha = await sha256Hex("# shared\n\n元のまとめ");
         const r = await worker.fetch(
@@ -560,7 +564,7 @@ test("proposal save inside DO re-checks header hash when header changed during e
         assert.equal(r.status, 200);
         racedDuringGenerate = true;
         return {
-          model: "race-mock:v1",
+          model: "gemini:race-mock-v1",
           summary: "競合するまとめ案",
           proposedHeader: "# shared\n\n古いベースからの提案",
           promoted: [],
@@ -571,11 +575,25 @@ test("proposal save inside DO re-checks header hash when header changed during e
     },
   });
 
+  const pvRes = await worker.fetch(
+    new Request(`${ORIGIN}/setup/proposals/preview`, {
+      method: "POST",
+      headers: ownerHeaders(),
+      body: JSON.stringify({ section: "shared" }),
+    }),
+  );
+  assert.equal(pvRes.status, 200);
+  const pv = (await pvRes.json()) as { snapshotId: string; destinationFingerprint: string };
+
   const genRes = await worker.fetch(
     new Request(`${ORIGIN}/setup/proposals/generate`, {
       method: "POST",
       headers: ownerHeaders(),
-      body: JSON.stringify({ section: "shared" }),
+      body: JSON.stringify({
+        section: "shared",
+        snapshotId: pv.snapshotId,
+        destinationFingerprint: pv.destinationFingerprint,
+      }),
     }),
   );
   assert.equal(racedDuringGenerate, true);

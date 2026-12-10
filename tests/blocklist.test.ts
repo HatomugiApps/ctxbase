@@ -330,12 +330,23 @@ test("blocklist enforcement across remember (no override), direct header (overri
       }),
     }),
   );
+  const pv1 = await worker.fetch(
+    new Request(`${ORIGIN}/setup/proposals/preview`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ section: "shared" }),
+    }),
+  );
+  assert.equal(pv1.status, 200);
+  const snapshotId1 = ((await pv1.json()) as any).snapshotId as string;
+
   const badPropSave = await worker.fetch(
     new Request(`${ORIGIN}/setup/proposals`, {
       method: "POST",
       headers: ownerHeaders,
       body: JSON.stringify({
         section: "shared",
+        snapshotId: snapshotId1,
         proposedHeader: `# shared\n\n${secretValue}`,
         summary: "秘密入り下書き",
       }),
@@ -356,6 +367,7 @@ test("blocklist enforcement across remember (no override), direct header (overri
       headers: ownerHeaders,
       body: JSON.stringify({
         section: "shared",
+        snapshotId: snapshotId1,
         proposedHeader: "# shared\n\nクリーンなまとめ案",
         summary: "クリーン案",
       }),
@@ -467,17 +479,28 @@ test("CLI scripts/admin.mjs supports --allow-blocked-override on header set and 
         }),
       }),
     );
-    await worker.fetch(
+    const pv2 = await worker.fetch(
+      new Request(`${ORIGIN}/setup/proposals/preview`, {
+        method: "POST",
+        headers: { authorization: "Bearer owner-token", "content-type": "application/json" },
+        body: JSON.stringify({ section: "shared" }),
+      }),
+    );
+    assert.equal(pv2.status, 200);
+    const snapshotId2 = ((await pv2.json()) as any).snapshotId as string;
+    const savedCliProp = await worker.fetch(
       new Request(`${ORIGIN}/setup/proposals`, {
         method: "POST",
         headers: { authorization: "Bearer owner-token", "content-type": "application/json" },
         body: JSON.stringify({
           section: "shared",
+          snapshotId: snapshotId2,
           proposedHeader: "# shared\n\nクリーン下書き",
           summary: "CLI承認用",
         }),
       }),
     );
+    assert.equal(savedCliProp.status, 200);
 
     let propFail: any = null;
     try {

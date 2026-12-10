@@ -1376,38 +1376,46 @@ test("GUI copy & proper-noun guardrails: no banned slop terms or hardcoded chara
   assert.ok(html.includes("agentLabel(sender)"));
 });
 
-test("zero-touch maintenance: remember auto-drafts a summary proposal in background without mutating spaces/*", async () => {
+test("Stage 8 (E): no automatic LLM transmission fires from remember (success, permission denied, blocked, reserved, over-threshold, or time elapsed) and no auto-draft API/state exists", async () => {
   const storage = new InMemoryStorage();
   await storage.put("spaces/shared.md", renderFile("# shared\n\n初期ヘッダー", []));
+  await storage.put(
+    "spaces/secret.md",
+    renderFile(
+      "# secret\n\n制限欄のヘッダー",
+      Array.from({ length: 15 }, (_, i) => ({
+        id: `ent_sec_${i + 1}`,
+        at: `2026-12-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+        via: "owner",
+        body: `制限欄の記録${i + 1}`,
+      })),
+    ),
+  );
   const cfg = await baseConfig();
-  cfg.archive = { thresholdBytes: 32768, maxEntries: 20, keepEntries: 5 }; // auto-draft threshold = max(10, 20*0.5) = 10
-  let genCalls = 0;
+  cfg.knownSections = ["shared", "secret", "inbox"];
+  cfg.archive = { thresholdBytes: 32768, maxEntries: 20, keepEntries: 5 };
+  let externalFetchCalls = 0;
+  let nowMs = Date.parse("2026-12-10T00:00:00.000Z");
   const bgTasks: Promise<unknown>[] = [];
   const worker = createWorker({
     storage,
     config: cfg,
     oauthSecret: OAUTH_SECRET,
+    now: () => nowMs,
     scheduleBackground: (p) => {
       bgTasks.push(p);
     },
-    proposalGenerator: {
-      provider: "auto-mock",
-      async generate({ section, entries }) {
-        genCalls++;
-        return {
-          model: "auto-mock:v1",
-          summary: `${section} の ${entries.length} 件を自動下書き`,
-          proposedHeader: `# ${section}\n\n- 自動下書きされたまとめ（${entries.length} 件反映）`,
-          promoted: [{ text: "自動下書きされたまとめ", reason: "via: alice" }],
-          merged: [],
-          dropped: [],
-        };
-      },
+    promotionEnv: {
+      GEMINI_API_KEY: "test-secret-gemini-key",
     },
+    promotionFetch: (async () => {
+      externalFetchCalls++;
+      return Response.json({});
+    }) as typeof fetch,
   });
 
-  // First 9 writes (below threshold 10): no LLM call, no proposal
-  for (let i = 1; i <= 9; i++) {
+  // 1. Successful writes well past the old auto-draft threshold (15 writes > maxEntries * 0.5)
+  for (let i = 1; i <= 15; i++) {
     const rem = await rpc(
       worker,
       "/mcp",
@@ -1418,72 +1426,99 @@ test("zero-touch maintenance: remember auto-drafts a summary proposal in backgro
     );
     assert.equal(rem.json.result.isError, false);
   }
-  await Promise.all(bgTasks.splice(0));
-  assert.equal(genCalls, 0);
+  // 2. Permission-denied remember targeting a restricted section with 15 entries
+  const denied = await rpc(
+    worker,
+    "/mcp",
+    100,
+    "tools/call",
+    { name: "remember", arguments: { section: "secret", text: "権限外からの試行" } },
+    "alice-token",
+  );
+  assert.equal(denied.json.result.isError, true);
 
-  // inbox writes never trigger auto-drafting even at >=10 entries
-  for (let i = 1; i <= 10; i++) {
-    await rpc(
-      worker,
-      "/mcp",
-      100 + i,
-      "tools/call",
-      { name: "remember", arguments: { section: "inbox", text: `一時メモ${i}` } },
-      "alice-token",
-    );
-  }
-  await Promise.all(bgTasks.splice(0));
-  assert.equal(genCalls, 0);
+  // 3. Blocked-content remember (secret pattern)
+  const blocked = await rpc(
+    worker,
+    "/mcp",
+    101,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "sk-" + "A".repeat(48) } },
+    "alice-token",
+  );
+  assert.equal(blocked.json.result.isError, true);
 
-  // 10th write to shared crosses threshold -> background draft is saved, spaces/shared.md stays untouched!
+  // 4. Reserved-structure remember
+  const reserved = await rpc(
+    worker,
+    "/mcp",
+    102,
+    "tools/call",
+    { name: "remember", arguments: { section: "shared", text: "<!-- ctxbase:entry=ent_fake -->" } },
+    "alice-token",
+  );
+  assert.equal(reserved.json.result.isError, true);
+
+  // 5. Advance virtual clock by 48 hours and perform another read/write
+  nowMs += 48 * 60 * 60 * 1000;
   await rpc(
     worker,
     "/mcp",
-    10,
+    103,
     "tools/call",
-    { name: "remember", arguments: { section: "shared", text: "前提メモ10" } },
+    { name: "read_context", arguments: {} },
     "alice-token",
   );
   await Promise.all(bgTasks.splice(0));
-  assert.equal(genCalls, 1);
 
-  const currentMd = parseFile((await storage.get("spaces/shared.md")) as string);
-  assert.equal(currentMd.header, "# shared\n\n初期ヘッダー");
-  assert.equal(currentMd.entries.length, 10);
+  assert.equal(externalFetchCalls, 0, "external LLM fetch must be called 0 times automatically");
+  assert.deepEqual(await storage.list("_system/proposals/"), [], "no proposal may be auto-created");
+  assert.deepEqual(await storage.list("_system/auto-draft/"), [], "no _system/auto-draft/ state keys may exist");
+
+  // 6. Auto-draft config APIs do not exist (404), and /setup/config rejects auto-draft fields (400 unknown_field)
+  const autoApi = await worker.fetch(
+    new Request(`${ORIGIN}/setup/auto-draft`, {
+      method: "POST",
+      headers: ownerHeaders(),
+      body: JSON.stringify({ enabled: true }),
+    }),
+  );
+  assert.equal(autoApi.status, 404);
 
   const stRes = await worker.fetch(new Request(`${ORIGIN}/setup/status`, { headers: ownerHeaders() }));
   const stJson = (await stRes.json()) as any;
-  assert.equal(stJson.proposals.length, 1);
-  assert.equal(stJson.proposals[0].section, "shared");
-  assert.equal(stJson.proposals[0].sourceEntryCount, 10);
-
-  // 11th write while pending proposal exists does NOT call LLM again
-  await rpc(
-    worker,
-    "/mcp",
-    11,
-    "tools/call",
-    { name: "remember", arguments: { section: "shared", text: "前提メモ11" } },
-    "alice-token",
+  assert.equal(stJson.proposals.length, 0);
+  const badAutoCfg = await worker.fetch(
+    new Request(`${ORIGIN}/setup/config`, {
+      method: "POST",
+      headers: { ...ownerHeaders(), "content-type": "application/json" },
+      body: JSON.stringify({ expectedConfigVersion: stJson.configVersion, autoDraft: { enabled: true } }),
+    }),
   );
-  await Promise.all(bgTasks.splice(0));
-  assert.equal(genCalls, 1);
+  assert.equal(badAutoCfg.status, 400);
+  assert.equal(((await badAutoCfg.json()) as any).error, "unknown_field");
 });
 
-test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and proposals without browser", async () => {
+test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and snapshot-bound proposals without browser", async () => {
   const storage = new InMemoryStorage();
   await storage.put("spaces/shared.md", renderFile("# shared\n\n初期まとめ", []));
   const provider = new StaticConfigProvider(await baseConfig(), storage);
+  let cliGenCalls = 0;
+  const cliFp = await sha256Hex(JSON.stringify(["gemini", "cli-mock-v1", "https://cli-mock.example.test"]));
   const worker = createWorker({
     storage,
     configProvider: provider,
     oauthSecret: OAUTH_SECRET,
     proposalGenerator: {
-      provider: "cli-mock",
-      async generate({ section, entries }) {
+      provider: "gemini",
+      model: "cli-mock-v1",
+      baseUrl: "https://cli-mock.example.test",
+      destinationFingerprint: cliFp,
+      async generateFromPrompt({ section }) {
+        cliGenCalls++;
         return {
-          model: "cli-mock:v1",
-          summary: `${section} の ${entries.length} 件を整理`,
+          model: "gemini:cli-mock-v1",
+          summary: `${section} の記憶を整理`,
           proposedHeader: `# ${section}\n\n- CLI承認済みのまとめ`,
           promoted: [{ text: "CLI承認済みのまとめ", reason: "via: cursor" }],
           merged: [],
@@ -1575,9 +1610,18 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     const recentOut = await runCli("recent", "shared");
     assert.ok(recentOut.includes("CLI経由で追加したAIからの記録"));
 
-    // Proposal prompt + save (external/local AI flow without Worker LLM key) + generate + approve via CLI
-    const promptOut = await runCli("proposal", "prompt", "shared");
+    // Proposal preview + prompt + save (external/local AI flow with snapshot ID) + generate (requires --yes in non-TTY) + approve via CLI
+    const previewOut = await runCli("proposal", "preview", "shared");
+    assert.ok(previewOut.includes("外部AIへは送信していません"));
+    assert.ok(previewOut.includes("送信先: gemini / cli-mock-v1 (https://cli-mock.example.test)"));
+    assert.ok(previewOut.includes("APIキー: 登録済みAPIキーを1回使用"));
+    const snapMatch = /スナップショットID:\s*(snap_[A-Za-z0-9_-]+)/.exec(previewOut);
+    assert.ok(snapMatch?.[1], `expected snapshotId in preview output: ${previewOut}`);
+    const snapId = snapMatch[1];
+
+    const promptOut = await runCli("proposal", "prompt", "shared", "--snapshot", snapId);
     assert.ok(promptOut.includes("CLI経由で追加したAIからの記録"));
+    assert.ok(promptOut.includes(snapId), "prompt must include snapshotId");
     const tmpDraftDir = mkdtempSync(join(tmpdir(), "ctxbase-cli-draft-"));
     try {
       const draftPath = join(tmpDraftDir, "draft.json");
@@ -1592,13 +1636,27 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
         }),
         "utf8",
       );
-      const savedOut = await runCli("proposal", "save", "shared", draftPath);
+      const savedOut = await runCli("proposal", "save", "shared", draftPath, "--snapshot", snapId);
       assert.ok(savedOut.includes("まとめ案を下書きしました"));
     } finally {
       rmSync(tmpDraftDir, { recursive: true, force: true });
     }
-    const genOut = await runCli("proposal", "generate", "shared");
+
+    // Without --yes in non-TTY, `proposal generate` refuses to send and makes 0 LLM calls
+    let genWithoutYesErr: any = null;
+    try {
+      await runCli("proposal", "generate", "shared");
+    } catch (err) {
+      genWithoutYesErr = err;
+    }
+    assert.ok(genWithoutYesErr !== null, "proposal generate without --yes in non-TTY must fail");
+    assert.equal(cliGenCalls, 0, "LLM must not be called without confirmation / --yes");
+    assert.ok(String(genWithoutYesErr.stdout ?? "").includes("送信先: gemini / cli-mock-v1"));
+    assert.ok(String(genWithoutYesErr.stderr ?? "").includes("--yes"));
+
+    const genOut = await runCli("proposal", "generate", "shared", "--yes");
     assert.ok(genOut.includes("まとめ案を下書きしました"));
+    assert.equal(cliGenCalls, 1);
     const appOut = await runCli("proposal", "approve", "shared");
     assert.ok(appOut.includes("まとめを更新しました"));
     assert.ok(((await storage.get("spaces/shared.md")) ?? "").includes("CLI承認済みのまとめ"));

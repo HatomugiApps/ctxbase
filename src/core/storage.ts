@@ -42,6 +42,8 @@ export const SYSTEM_CONFIG_HISTORY_PREFIX = "_system/config-history/";
 export const SYSTEM_CONFIG_QUARANTINE_PREFIX = "_system/config-quarantine/";
 export const SYSTEM_STATUS_KEY = "_system/status.json";
 export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
+export const SYSTEM_PROPOSAL_SNAPSHOTS_PREFIX = "_system/proposal-snapshots/";
+export const SYSTEM_PROPOSAL_QUARANTINE_PREFIX = "_system/proposal-quarantine/";
 export const SYSTEM_TRANSACTIONS_PREFIX = "_system/transactions/";
 export const SYSTEM_HEADER_HISTORY_PREFIX = "_system/header-history/";
 export const SYSTEM_OAUTH_CLIENTS_PREFIX = "_system/oauth/clients/";
@@ -68,6 +70,33 @@ export function configQuarantineKey(operationId: string): string {
 export function proposalKey(section: string): string {
   validateSectionName(section);
   return `${SYSTEM_PROPOSALS_PREFIX}${section}.json`;
+}
+
+export function parseProposalKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_PROPOSALS_PREFIX) || !key.endsWith(".json")) return null;
+  const section = key.slice(SYSTEM_PROPOSALS_PREFIX.length, -".json".length);
+  if (section.includes("/") || !isValidSectionName(section)) return null;
+  return section;
+}
+
+export function proposalSnapshotKey(section: string): string {
+  validateSectionName(section);
+  return `${SYSTEM_PROPOSAL_SNAPSHOTS_PREFIX}${section}.json`;
+}
+
+export function parseProposalSnapshotKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_PROPOSAL_SNAPSHOTS_PREFIX) || !key.endsWith(".json")) return null;
+  const section = key.slice(SYSTEM_PROPOSAL_SNAPSHOTS_PREFIX.length, -".json".length);
+  if (section.includes("/") || !isValidSectionName(section)) return null;
+  return section;
+}
+
+export function proposalQuarantineKey(section: string, operationId: string): string {
+  validateSectionName(section);
+  if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) {
+    throw new ValidationError(`まとめ案退避の operationId が不正です: ${operationId}`);
+  }
+  return `${SYSTEM_PROPOSAL_QUARANTINE_PREFIX}${section}-${operationId}.json`;
 }
 
 export function transactionKey(section: string): string {

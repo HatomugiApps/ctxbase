@@ -19,6 +19,8 @@ import {
   type FormatVersion,
 } from "./markdown.js";
 import {
+  computeEntriesSha256,
+  isValidProposalSnapshot,
   isValidStoredProposal,
   isV2Proposal,
   validateProposedHeader,
@@ -41,6 +43,8 @@ import {
   parseCurrentSectionKey,
   parseTransactionKey,
   proposalKey,
+  proposalQuarantineKey,
+  proposalSnapshotKey,
   scanArchiveKeys,
   sectionKey,
   transactionKey,
@@ -59,6 +63,7 @@ import {
   MAX_SEARCH_SINGLE_HIT_BODY_BYTES,
   MigrationRequiredError,
   NotFoundError,
+  ProposalSnapshotError,
   ProposalStaleError,
   StorageUnavailableError,
   TransactionConflictError,
@@ -94,8 +99,10 @@ export interface HeaderUpdateSummary {
 export interface ProposalSaveOptions {
   /** Verify current section header SHA-256 matches before saving (e.g. after external LLM generation). */
   expectedHeaderSha256?: string;
-  /** If true and a valid pending proposal already exists, leave it unchanged and return it. */
-  onlyIfAbsent?: boolean;
+  /** Verify the section's current proposal snapshot still matches this snapshot ID and has not expired. */
+  expectedSnapshotId?: string;
+  /** Clock override (epoch ms) for deterministic snapshot expiry checks. */
+  nowMs?: number;
 }
 
 export interface ProposalApproveResult extends HeaderUpdateSummary {
@@ -105,6 +112,15 @@ export interface ProposalApproveResult extends HeaderUpdateSummary {
 export interface ProposalRejectResult {
   rejected: boolean;
   proposalId: string;
+}
+
+export type ProposalRecoveryAction = "quarantine" | "delete";
+
+export interface ProposalRecoverResult {
+  action: ProposalRecoveryAction;
+  section: string;
+  quarantineKey?: string;
+  operationId?: string;
 }
 
 /** Performs all storage mutations for a section (append, header update,
@@ -121,6 +137,7 @@ export interface AppendExecutor {
   ): Promise<PromotionProposal>;
   approveProposal(section: string, proposalId: string, finalHeader?: string): Promise<ProposalApproveResult>;
   rejectProposal(section: string, proposalId?: string): Promise<ProposalRejectResult>;
+  recoverProposal(section: string, action: ProposalRecoveryAction): Promise<ProposalRecoverResult>;
   recover(section: string): Promise<RecoverTransactionResult>;
   ping?(section: string): Promise<{ ok: true; section: string }>;
 }
@@ -282,24 +299,49 @@ export class StorageAppendExecutor implements AppendExecutor {
       // Ensure any pending section transaction finishes before validating snapshot/header.
       await recoverSectionTransaction(this.storage, section);
 
-      const pKey = proposalKey(section);
-      if (opts?.onlyIfAbsent) {
-        const existingRaw = await storageCall(() => this.storage.get(pKey), {
+      let snapshotEntriesSha: string | null = null;
+      if (opts?.expectedSnapshotId !== undefined) {
+        const sKey = proposalSnapshotKey(section);
+        const snapRaw = await storageCall(() => this.storage.get(sKey), {
           hasPendingJournal: false,
           section,
         });
-        if (existingRaw !== null) {
+        let snapParsed: unknown = null;
+        if (snapRaw !== null) {
           try {
-            const existingParsed = JSON.parse(existingRaw) as unknown;
-            if (isValidStoredProposal(existingParsed)) {
-              return existingParsed;
-            }
+            snapParsed = JSON.parse(snapRaw) as unknown;
           } catch {
-            // fall through if unparseable
+            snapParsed = null;
           }
         }
+        if (
+          !isValidProposalSnapshot(snapParsed) ||
+          snapParsed.section !== section ||
+          snapParsed.id !== opts.expectedSnapshotId
+        ) {
+          throw new ProposalSnapshotError("snapshot_mismatch");
+        }
+        const nowMs = opts.nowMs ?? Date.now();
+        if (nowMs >= Date.parse(snapParsed.expiresAt)) {
+          throw new ProposalSnapshotError("snapshot_expired");
+        }
+        if (snapParsed.baseHeaderSha256 !== proposal.baseHeaderSha256) {
+          throw new ConflictError(
+            "スナップショットのベースヘッダーとまとめ案が一致しません。最新の状態で作り直してください。",
+          );
+        }
+        if (
+          snapParsed.sourceEntryIds.length !== sourceEntryIds.length ||
+          snapParsed.sourceEntryIds.some((id, idx) => id !== sourceEntryIds[idx])
+        ) {
+          throw new ConflictError(
+            "スナップショットの対象エントリとまとめ案が一致しません。最新の状態で作り直してください。",
+          );
+        }
+        snapshotEntriesSha = snapParsed.entriesSha256;
       }
 
+      const pKey = proposalKey(section);
       const curKey = sectionKey(section);
       const currentVersioned = await storageCall(() => this.storage.getVersioned(curKey), {
         hasPendingJournal: false,
@@ -321,11 +363,25 @@ export class StorageAppendExecutor implements AppendExecutor {
         );
       }
 
-      const currentIds = new Set(parsed.entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id)));
+      const byId = new Map<string, Entry>();
+      for (const e of parsed.entries) {
+        if (isValidEntryId(e.id)) byId.set(e.id, e);
+      }
+      const selectedEntries: Entry[] = [];
       for (const id of sourceEntryIds) {
-        if (!currentIds.has(id)) {
+        const found = byId.get(id);
+        if (!found) {
           throw new ConflictError(
             "まとめ案の対象エントリが既に移動または変更されています。最新の状態で作り直してください。",
+          );
+        }
+        selectedEntries.push(found);
+      }
+      if (snapshotEntriesSha !== null) {
+        const actualEntriesSha = await computeEntriesSha256(selectedEntries);
+        if (actualEntriesSha !== snapshotEntriesSha) {
+          throw new ConflictError(
+            "まとめ案の対象エントリ内容が変更されています。最新の状態で作り直してください。",
           );
         }
       }
@@ -480,6 +536,50 @@ export class StorageAppendExecutor implements AppendExecutor {
         section,
       });
       return { rejected: true, proposalId: proposal.id };
+    });
+  }
+
+  async recoverProposal(
+    section: string,
+    action: ProposalRecoveryAction,
+  ): Promise<ProposalRecoverResult> {
+    validateSectionName(section);
+    if (action !== "quarantine" && action !== "delete") {
+      throw new ValidationError('action は "quarantine" または "delete" を指定してください。');
+    }
+    return this.mutex.runExclusive(section, async () => {
+      await recoverSectionTransaction(this.storage, section);
+
+      const pKey = proposalKey(section);
+      const raw = await storageCall(() => this.storage.get(pKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      if (raw === null) {
+        throw new NotFoundError(`欄「${section}」のまとめ案ファイルが見つかりません。`);
+      }
+
+      if (action === "quarantine") {
+        const operationId = crypto.randomUUID();
+        const qKey = proposalQuarantineKey(section, operationId);
+        await storageCall(() => this.storage.put(qKey, raw), {
+          hasPendingJournal: false,
+          section,
+          operationId,
+        });
+        await storageCall(() => this.storage.delete(pKey), {
+          hasPendingJournal: false,
+          section,
+          operationId,
+        });
+        return { action: "quarantine", section, quarantineKey: qKey, operationId };
+      }
+
+      await storageCall(() => this.storage.delete(pKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      return { action: "delete", section };
     });
   }
 }

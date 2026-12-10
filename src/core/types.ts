@@ -154,6 +154,10 @@ export const MAX_SEARCH_HITS = 50;
 export const MAX_SEARCH_RESPONSE_BYTES = 128 * 1024;
 export const MAX_SEARCH_FETCH_CONCURRENCY = 8;
 export const MAX_SEARCH_SINGLE_HIT_BODY_BYTES = 8 * 1024;
+export const MAX_PROPOSAL_INPUT_BYTES = 128 * 1024;
+export const MAX_PROPOSAL_RESPONSE_BYTES = 1024 * 1024;
+export const PROPOSAL_LLM_TIMEOUT_MS = 30_000;
+export const PROPOSAL_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
 
 export class CtxbaseError extends Error {
   readonly code: string;
@@ -202,6 +206,22 @@ export class ProposalStaleError extends CtxbaseError {
       "proposal_stale",
       message ?? "このまとめ案は対象エントリを特定できないため承認できません。破棄して作り直してください。",
     );
+  }
+}
+
+export type ProposalSnapshotErrorCode = "snapshot_expired" | "snapshot_mismatch";
+
+export class ProposalSnapshotError extends CtxbaseError {
+  readonly snapshotCode: ProposalSnapshotErrorCode;
+  constructor(code: ProposalSnapshotErrorCode, message?: string) {
+    super(
+      code,
+      message ??
+        (code === "snapshot_expired"
+          ? "まとめ案の対象スナップショットの有効期限（24時間）が切れています。再度プレビューを実行して新しいスナップショットを作成してください。"
+          : "指定されたスナップショットIDが現在の対象と一致しません。最新のプレビューを実行し直してください。"),
+    );
+    this.snapshotCode = code;
   }
 }
 

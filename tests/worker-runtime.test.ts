@@ -129,7 +129,7 @@ async function seedAgentAndEntry(
 }
 
 test(
-  "real workerd runtime: default Gemini promotion generate -> approve succeeds over R2, DO, and native fetch",
+  "real workerd runtime: HTTPS-only base URL enforcement, snapshot-bound preview/prompt/paste/approve over R2 & DO, and MCP archive search",
   { timeout: 60_000 },
   async () => {
     const mock = await startMockLlmServer();
@@ -147,6 +147,7 @@ test(
         CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
         CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
         GEMINI_API_KEY: "test-gemini-key",
+        // Non-HTTPS base URL must be rejected cleanly before sending (spec §3.E).
         GEMINI_BASE_URL: `${mock.baseUrl}/v1beta`,
       },
     });
@@ -158,11 +159,17 @@ test(
       const statusRes = await worker.fetch("/setup/status", { headers: ownerHeaders });
       assert.equal(statusRes.status, 200);
       const statusJson = (await statusRes.json()) as {
-        promotionLlm?: { configured?: boolean; provider?: string | null };
+        promotionLlm?: { configured?: boolean; hasApiKey?: boolean; canResolveDestination?: boolean; status?: string; error?: string };
       };
-      assert.deepEqual(statusJson.promotionLlm, { configured: true, provider: "gemini" });
+      assert.equal(statusJson.promotionLlm?.configured, false);
+      assert.equal(statusJson.promotionLlm?.hasApiKey, true);
+      assert.equal(statusJson.promotionLlm?.canResolveDestination, false);
+      assert.equal(statusJson.promotionLlm?.status, "invalid_config");
+      assert.equal(statusJson.promotionLlm?.error, "invalid_base_url");
 
       await seedAgentAndEntry(worker, ownerHeaders);
+      // No automatic LLM calls ever fired on remember.
+      assert.equal(mock.requests.length, 0);
 
       // Unauthenticated and agent tokens must still be refused in workerd
       const unauthGen = await worker.fetch("/setup/proposals/generate", {
@@ -172,34 +179,86 @@ test(
       });
       assert.equal(unauthGen.status, 401);
 
-      // Generate proposal via real Worker entrypoint + real workerd globalThis.fetch
-      const genRes = await worker.fetch("/setup/proposals/generate", {
+      // Preview succeeds (creating snapshot) and surfaces invalid_base_url without sending
+      const pvRes = await worker.fetch("/setup/proposals/preview", {
         method: "POST",
         headers: ownerHeaders,
         body: JSON.stringify({ section: "shared" }),
       });
-      const genBody = (await genRes.json()) as {
-        error?: string;
-        proposal?: { id: string; model: string; summary: string; proposedHeader: string };
+      assert.equal(pvRes.status, 200);
+      const pvBody = (await pvRes.json()) as {
+        snapshotId: string;
+        entryCount: number;
+        externalAiSent: boolean;
+        destination: { status: string; error?: string };
+      };
+      assert.ok(pvBody.snapshotId.startsWith("snap_"));
+      assert.equal(pvBody.entryCount, 1);
+      assert.equal(pvBody.externalAiSent, false);
+      assert.equal(pvBody.destination.status, "invalid_config");
+      assert.equal(pvBody.destination.error, "invalid_base_url");
+
+      // Manual generate with non-HTTPS base URL fails with 400 invalid_base_url & sent: false (0 upstream requests)
+      const genRes = await worker.fetch("/setup/proposals/generate", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          section: "shared",
+          snapshotId: pvBody.snapshotId,
+          destinationFingerprint: "a".repeat(64),
+        }),
+      });
+      assert.equal(genRes.status, 400);
+      const genErr = (await genRes.json()) as { error?: string; sent?: boolean };
+      assert.equal(genErr.error, "invalid_base_url");
+      assert.equal(genErr.sent, false);
+      assert.equal(mock.requests.length, 0);
+
+      // External AI prompt copy + paste save using the snapshot ID
+      const promptRes = await worker.fetch("/setup/proposals/prompt", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "shared", snapshotId: pvBody.snapshotId }),
+      });
+      assert.equal(promptRes.status, 200);
+      const promptJson = (await promptRes.json()) as { prompt: string; snapshotId: string };
+      assert.equal(promptJson.snapshotId, pvBody.snapshotId);
+      assert.ok(promptJson.prompt.includes(pvBody.snapshotId));
+
+      const saveRes = await worker.fetch("/setup/proposals", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          section: "shared",
+          snapshotId: pvBody.snapshotId,
+          rawJson: JSON.stringify({
+            summary: "workerd 実ランタイムでの整理案テスト",
+            proposedHeader: "# shared\n\n## 整理済みの前提\n- 好み: エスプレッソ（workerd 検証済み）",
+            promoted: [{ text: "好み: エスプレッソ", reason: "via: alice" }],
+            merged: [],
+            dropped: [],
+          }),
+        }),
+      });
+      const saveBody = (await saveRes.json()) as {
+        proposal?: { id: string; snapshotId: string; generationMethod: string };
         proposals?: unknown[];
         sections?: { name: string; header: string; entryCount: number }[];
       };
-      assert.equal(genRes.status, 200, `unexpected generate failure: ${JSON.stringify(genBody)}`);
-      assert.equal(genBody.proposal?.model, "gemini:gemini-3.5-flash-lite");
-      assert.equal(genBody.proposals?.length, 1);
+      assert.equal(saveRes.status, 200, `unexpected paste save failure: ${JSON.stringify(saveBody)}`);
+      assert.equal(saveBody.proposal?.snapshotId, pvBody.snapshotId);
+      assert.equal(saveBody.proposal?.generationMethod, "paste");
+      assert.equal(saveBody.proposals?.length, 1);
       // Safety valve: section header and entry remain untouched until approval
-      const sharedBeforeApprove = genBody.sections?.find((s) => s.name === "shared");
+      const sharedBeforeApprove = saveBody.sections?.find((s) => s.name === "shared");
       assert.equal(sharedBeforeApprove?.entryCount, 1);
       assert.ok(!(sharedBeforeApprove?.header ?? "").includes("workerd 検証済み"));
-      // Verify Gemini API received x-goog-api-key and performed 404 -> 200 fallback
-      assert.equal(mock.requests.length, 2);
-      assert.equal(mock.requests[0]?.headers["x-goog-api-key"], "test-gemini-key");
 
       // Approve proposal -> SectionAppender DO updates header & archives entry in R2
       const appRes = await worker.fetch("/setup/proposals/approve", {
         method: "POST",
         headers: ownerHeaders,
-        body: JSON.stringify({ section: "shared", proposalId: genBody.proposal?.id }),
+        body: JSON.stringify({ section: "shared", proposalId: saveBody.proposal?.id }),
       });
       assert.equal(appRes.status, 200);
       const appJson = (await appRes.json()) as {
@@ -273,75 +332,63 @@ test(
 );
 
 test(
-  "real workerd runtime: OpenAI and Anthropic promotion generate succeed over native fetch",
+  "real workerd runtime: multiple LLM API keys without PROMOTION_PROVIDER report ambiguous_provider and refuse generate",
   { timeout: 60_000 },
   async () => {
-    const mock = await startMockLlmServer();
     const ownerHeaders = {
       authorization: `Bearer ${OWNER_TOKEN}`,
       "content-type": "application/json",
     };
-    const cases: {
-      provider: string;
-      vars: Record<string, string>;
-      expectedModelPrefix: string;
-    }[] = [
-      {
-        provider: "openai",
-        vars: {
-          PROMOTION_PROVIDER: "openai",
-          OPENAI_API_KEY: "test-openai-key",
-          OPENAI_BASE_URL: `${mock.baseUrl}/v1`,
-        },
-        expectedModelPrefix: "openai:",
+    const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-ambig-"));
+    const worker = await unstable_dev("src/worker/index.ts", {
+      config: "wrangler.toml",
+      experimental: { disableExperimentalWarning: true },
+      logLevel: "error",
+      persistTo: stateDir,
+      vars: {
+        CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
+        CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
+        GEMINI_API_KEY: "test-gemini-key",
+        OPENAI_API_KEY: "test-openai-key",
       },
-      {
-        provider: "anthropic",
-        vars: {
-          PROMOTION_PROVIDER: "anthropic",
-          ANTHROPIC_API_KEY: "test-anthropic-key",
-          ANTHROPIC_BASE_URL: `${mock.baseUrl}/v1`,
-        },
-        expectedModelPrefix: "anthropic:",
-      },
-    ];
+    });
     try {
-      for (const c of cases) {
-        const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-"));
-        const worker = await unstable_dev("src/worker/index.ts", {
-          config: "wrangler.toml",
-          experimental: { disableExperimentalWarning: true },
-          logLevel: "error",
-          persistTo: stateDir,
-          vars: {
-            CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
-            CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
-            ...c.vars,
-          },
-        });
-        try {
-          await seedAgentAndEntry(worker, ownerHeaders);
-          const genRes = await worker.fetch("/setup/proposals/generate", {
-            method: "POST",
-            headers: ownerHeaders,
-            body: JSON.stringify({ section: "shared" }),
-          });
-          const genBody = (await genRes.json()) as {
-            error?: string;
-            proposal?: { model: string };
-          };
-          assert.equal(genRes.status, 200, `${c.provider} generate failed: ${JSON.stringify(genBody)}`);
-          assert.ok(
-            genBody.proposal?.model.startsWith(c.expectedModelPrefix),
-            `expected ${c.expectedModelPrefix}*, got ${genBody.proposal?.model}`,
-          );
-        } finally {
-          await worker.stop();
-          rmSync(stateDir, { recursive: true, force: true });
-        }
-      }
+      await seedAgentAndEntry(worker, ownerHeaders);
+      const diagRes = await worker.fetch("/setup/diagnostics", { headers: ownerHeaders });
+      assert.equal(diagRes.status, 200);
+      const diagJson = (await diagRes.json()) as {
+        promotionLlm?: { hasApiKey: boolean; canResolveDestination: boolean; status: string; error?: string };
+      };
+      assert.equal(diagJson.promotionLlm?.hasApiKey, true);
+      assert.equal(diagJson.promotionLlm?.canResolveDestination, false);
+      assert.equal(diagJson.promotionLlm?.status, "ambiguous_provider");
+      assert.equal(diagJson.promotionLlm?.error, "ambiguous_provider");
+
+      const pvRes = await worker.fetch("/setup/proposals/preview", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "shared" }),
+      });
+      assert.equal(pvRes.status, 200);
+      const pvJson = (await pvRes.json()) as { snapshotId: string; destination: { status: string } };
+      assert.equal(pvJson.destination.status, "ambiguous_provider");
+
+      const genRes = await worker.fetch("/setup/proposals/generate", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          section: "shared",
+          snapshotId: pvJson.snapshotId,
+          destinationFingerprint: "b".repeat(64),
+        }),
+      });
+      assert.equal(genRes.status, 409);
+      const genJson = (await genRes.json()) as { error?: string; sent?: boolean };
+      assert.equal(genJson.error, "ambiguous_provider");
+      assert.equal(genJson.sent, false);
     } finally {
-      await mock.close();
+      await worker.stop();
+      rmSync(stateDir, { recursive: true, force: true });
     }
   },
 );

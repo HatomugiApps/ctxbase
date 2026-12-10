@@ -16,6 +16,7 @@ import {
   KeyedMutex,
   MigrationRequiredError,
   NotFoundError,
+  ProposalSnapshotError,
   ProposalStaleError,
   ReservedStructureError,
   StorageAppendExecutor,
@@ -26,6 +27,7 @@ import {
   type CtxbaseConfig,
   type Entry,
   type PromotionProposal,
+  type ProposalRecoveryAction,
 } from "../core/index.js";
 import { R2Storage } from "./r2-storage.js";
 
@@ -55,7 +57,8 @@ type AppendDoJob =
       section: string;
       proposal: PromotionProposal;
       expectedHeaderSha256?: string;
-      onlyIfAbsent?: boolean;
+      expectedSnapshotId?: string;
+      nowMs?: number;
     }
   | {
       op: "approveProposal";
@@ -69,6 +72,11 @@ type AppendDoJob =
       proposalId?: string;
     }
   | {
+      op: "recoverProposal";
+      section: string;
+      action: ProposalRecoveryAction;
+    }
+  | {
       op: "recover";
       section: string;
     }
@@ -80,6 +88,9 @@ type AppendDoJob =
 function mapDoError(err: unknown): Response | null {
   if (err instanceof NotFoundError) {
     return Response.json({ error: "not_found", message: err.message }, { status: 404 });
+  }
+  if (err instanceof ProposalSnapshotError) {
+    return Response.json({ error: err.code, message: err.message }, { status: 409 });
   }
   if (err instanceof ProposalStaleError) {
     return Response.json({ error: "proposal_stale", message: err.message }, { status: 409 });
@@ -207,7 +218,8 @@ export class SectionAppender {
         const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
         const saved = await executor.saveProposal(job.section, job.proposal, {
           expectedHeaderSha256: job.expectedHeaderSha256,
-          onlyIfAbsent: job.onlyIfAbsent,
+          expectedSnapshotId: job.expectedSnapshotId,
+          nowMs: job.nowMs,
         });
         return Response.json(saved);
       }
@@ -219,6 +231,11 @@ export class SectionAppender {
       if (job.op === "rejectProposal") {
         const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
         const result = await executor.rejectProposal(job.section, job.proposalId);
+        return Response.json(result);
+      }
+      if (job.op === "recoverProposal") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+        const result = await executor.recoverProposal(job.section, job.action);
         return Response.json(result);
       }
       // Default op: "append". Archive settings are operator-editable at runtime,

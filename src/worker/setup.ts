@@ -12,11 +12,13 @@
 //                       Bearer hash removal in one action)
 // POST /setup/blocktest test a text against the effective blocklist
 // POST /setup/header    owner-only header update + archive old entries (via DO)
-// POST /setup/proposals/prompt    owner-only prompt preview for external AI drafting
-// POST /setup/proposals/generate  owner-only AI draft generation (never mutates header)
-// POST /setup/proposals           owner-only save draft from external AI / manual input
+// POST /setup/proposals/preview   owner-only snapshot + destination preview (never sends to external LLM)
+// POST /setup/proposals/prompt    owner-only prompt text bound to a snapshot ID (never sends to external LLM)
+// POST /setup/proposals/generate  owner-only manual LLM draft generation bound to snapshot ID + destination fingerprint
+// POST /setup/proposals           owner-only save draft from external AI / manual paste bound to snapshot ID
 // POST /setup/proposals/approve   owner-only approve draft -> DO header update + archive
 // POST /setup/proposals/reject    owner-only discard draft (never mutates header)
+// POST /setup/proposals/recover   owner-only quarantine or delete a corrupted draft (DO-serialized)
 // GET  /setup/export    full export (same payload as /export, cookie-friendly)
 //
 // Authentication: the owner token (Authorization header) or the signed
@@ -45,6 +47,7 @@ import {
   MAX_BLOCK_LITERAL_CHARS,
   MAX_ENTRY_CHARS,
   MAX_HEADER_BYTES,
+  MAX_PROPOSAL_INPUT_BYTES,
   MIN_ARCHIVE_KEEP_ENTRIES,
   MIN_ARCHIVE_MAX_ENTRIES,
   MIN_ARCHIVE_THRESHOLD_BYTES,
@@ -52,6 +55,8 @@ import {
   MIN_ENTRY_CHARS,
   MigrationRequiredError,
   NotFoundError,
+  ProposalSnapshotError,
+  ProposalSnapshotStore,
   ProposalStaleError,
   ProposalStore,
   ReservedStructureError,
@@ -65,7 +70,10 @@ import {
   ValidationError,
   agentSectionOwner,
   buildPromotionPrompt,
+  byteLength,
+  canRead,
   classifyArchiveKeys,
+  createProposalSnapshot,
   deriveSessionCsrfToken,
   emptySystemConfigV2,
   hasDisallowedControlChars,
@@ -75,11 +83,13 @@ import {
   isReservedAgentId,
   isValidAgentId,
   isValidEntryId,
+  isValidSnapshotId,
   normalizeRulesText,
   parseCurrentSectionKey,
   parseFile,
   parseProposalOutput,
   parseTransactionKey,
+  resolveSnapshotEntries,
   sectionKey,
   sha256Hex,
   transactionKey,
@@ -95,6 +105,8 @@ import {
   type OnboardingConfigV2,
   type OwnerSessionPayload,
   type PromotionProposal,
+  type ProposalLoadError,
+  type ProposalRecoveryAction,
   type StoragePort,
   type SystemConfig,
   type SystemConfigV2,
@@ -110,10 +122,12 @@ import {
   BODY_LIMITS,
   HttpRequestError,
   apiError,
+  emitLog,
   httpRequestErrorResponse,
   parseMediaType,
   readLimitedFormUrlEncoded,
   readLimitedJsonObject,
+  type StructuredLogger,
 } from "./http.js";
 import {
   CSRF_HEADER_NAME,
@@ -121,7 +135,12 @@ import {
   verifySameOrigin,
   verifySessionCsrfHeader,
 } from "./http-security.js";
-import type { ProposalGenerator } from "./promotion-llm.js";
+import {
+  PromotionLlmError,
+  destinationResolutionToError,
+  type ManualProposalGenerator,
+  type PromotionDestinationResolution,
+} from "./promotion-llm.js";
 import { inspectRateLimitBindings, type RateLimiterBindings } from "./rate-limit.js";
 import { OAuthStore } from "./oauth-store.js";
 import {
@@ -139,6 +158,11 @@ export type OwnerAuthResult =
   | { kind: "expired"; newerEpoch: boolean }
   | { kind: "unauthenticated" };
 
+export interface PromotionLlmBinding {
+  resolution: PromotionDestinationResolution;
+  client: ManualProposalGenerator | null;
+}
+
 export interface SetupContext {
   deps: WorkerDeps;
   provider: ConfigProvider;
@@ -147,9 +171,12 @@ export interface SetupContext {
   appends: AppendExecutor;
   storage: StoragePort;
   proposals: ProposalStore;
-  proposalGenerator?: ProposalGenerator | null;
+  snapshots: ProposalSnapshotStore;
+  resolvePromotionLlm: () => Promise<PromotionLlmBinding>;
   requestId?: string;
   auth?: OwnerAuthResult;
+  now?: () => number;
+  logger?: StructuredLogger;
 }
 
 /**
@@ -368,6 +395,61 @@ function statusConfigMeta(snapshot: ConfigSnapshot) {
   };
 }
 
+function buildPromotionLlmStatus(resolution: PromotionDestinationResolution): Record<string, unknown> {
+  const hasApiKey = resolution.configuredProviders.length > 0;
+  if (resolution.status === "ready") {
+    return {
+      configured: true,
+      hasApiKey: true,
+      canResolveDestination: true,
+      status: "ready",
+      provider: resolution.provider,
+      model: resolution.model,
+      baseUrl: resolution.baseUrl,
+      destinationFingerprint: resolution.fingerprint,
+    };
+  }
+  if (resolution.status === "ambiguous_provider") {
+    return {
+      configured: false,
+      hasApiKey,
+      canResolveDestination: false,
+      status: "ambiguous_provider",
+      provider: null,
+      model: null,
+      baseUrl: null,
+      destinationFingerprint: null,
+      configuredProviders: resolution.configuredProviders,
+      error: "ambiguous_provider",
+      message: resolution.message,
+    };
+  }
+  if (resolution.status === "invalid_config") {
+    return {
+      configured: false,
+      hasApiKey,
+      canResolveDestination: false,
+      status: "invalid_config",
+      provider: null,
+      model: null,
+      baseUrl: null,
+      destinationFingerprint: null,
+      error: resolution.code,
+      message: resolution.message,
+    };
+  }
+  return {
+    configured: false,
+    hasApiKey,
+    canResolveDestination: false,
+    status: "unconfigured",
+    provider: null,
+    model: null,
+    baseUrl: null,
+    destinationFingerprint: null,
+  };
+}
+
 export async function buildLiteStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig | SystemConfigV2,
@@ -375,9 +457,10 @@ export async function buildLiteStatus(
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
-  const [system, status] = await Promise.all([
+  const [system, status, llmBinding] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
+    ctx.resolvePromotionLlm(),
   ]);
   const isV1OrLegacy = snap.state === "v1" || snap.state === "legacy";
   return {
@@ -389,10 +472,7 @@ export async function buildLiteStatus(
     ownerSessionEpoch: "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0,
     agents: buildAgentsSummary(system, status),
     knownSections: system.knownSections,
-    promotionLlm: {
-      configured: Boolean(ctx.proposalGenerator),
-      provider: ctx.proposalGenerator?.provider ?? null,
-    },
+    promotionLlm: buildPromotionLlmStatus(llmBinding.resolution),
     archive: system.archive,
     maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
     rulesText: normalizedStatusRules(system),
@@ -420,8 +500,15 @@ function formatErrorPayload(err: DataFormatError) {
 function mapSetupError(
   err: unknown,
   requestId = "",
-  opts: { allowBlockedOverrideHint?: boolean } = {},
+  opts: { allowBlockedOverrideHint?: boolean; sent?: boolean } = {},
 ): Response | null {
+  const sentExtra = opts.sent !== undefined ? { sent: opts.sent } : {};
+  if (err instanceof PromotionLlmError) {
+    return apiError(err.httpStatus, err.code, err.message, requestId, { sent: err.sent });
+  }
+  if (err instanceof ProposalSnapshotError) {
+    return apiError(409, err.code, err.message, requestId, sentExtra);
+  }
   if (err instanceof BlockedError) {
     const msg = opts.allowBlockedOverrideHint
       ? `共有禁止情報のパターン（${err.label}）に一致したため、保存を止めました。内容を確認し、誤検知であれば明示的に再確認（allowBlockedOverride: true）して保存してください。`
@@ -429,34 +516,38 @@ function mapSetupError(
     return apiError(400, err.code, msg, requestId, {
       label: err.label,
       ...(opts.allowBlockedOverrideHint ? { canOverride: true } : {}),
+      ...sentExtra,
     });
   }
   if (err instanceof NotFoundError) {
-    return apiError(404, err.code, err.message, requestId);
+    return apiError(404, err.code, err.message, requestId, sentExtra);
   }
   if (err instanceof ProposalStaleError) {
-    return apiError(409, err.code, err.message, requestId);
+    return apiError(409, err.code, err.message, requestId, sentExtra);
   }
   if (err instanceof ReservedStructureError) {
-    return apiError(400, err.code, err.message, requestId, { reason: err.reason });
+    return apiError(400, err.code, err.message, requestId, { reason: err.reason, ...sentExtra });
   }
   if (err instanceof ValidationError) {
-    return apiError(400, err.code, err.message, requestId);
+    return apiError(400, err.code, err.message, requestId, sentExtra);
   }
   if (err instanceof MigrationRequiredError) {
     return apiError(409, err.code, err.message, requestId, {
       section: err.section ?? null,
       key: err.key ?? null,
+      ...sentExtra,
     });
   }
   if (err instanceof ConfigConflictError) {
     return apiError(409, err.code, err.message, requestId, {
       currentConfigVersion: err.currentVersion,
+      ...sentExtra,
     });
   }
   if (err instanceof ConfigInvalidError) {
     return apiError(err.source === "input" ? 400 : 503, err.code, err.message, requestId, {
       issues: err.issues,
+      ...sentExtra,
     });
   }
   if (err instanceof TransactionConflictError) {
@@ -465,6 +556,7 @@ function mapSetupError(
       operationId: err.operationId,
       conflictKey: err.conflictKey,
       reason: err.reason ?? null,
+      ...sentExtra,
     });
   }
   if (err instanceof TransactionInvalidError) {
@@ -472,6 +564,7 @@ function mapSetupError(
       section: err.section,
       key: err.key,
       reason: err.reason ?? null,
+      ...sentExtra,
     });
   }
   if (err instanceof StorageUnavailableError) {
@@ -479,13 +572,14 @@ function mapSetupError(
       hasPendingJournal: err.hasPendingJournal,
       section: err.section ?? null,
       operationId: err.operationId ?? null,
+      ...sentExtra,
     });
   }
   if (err instanceof ConflictError) {
-    return apiError(409, err.code, err.message, requestId);
+    return apiError(409, err.code, err.message, requestId, sentExtra);
   }
   if (err instanceof DataFormatError) {
-    return apiError(422, err.code, err.message, requestId, formatErrorPayload(err));
+    return apiError(422, err.code, err.message, requestId, { ...formatErrorPayload(err), ...sentExtra });
   }
   return null;
 }
@@ -523,17 +617,20 @@ export async function buildStatus(
   preloadedSystem?: SystemConfig | SystemConfigV2,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
   preloadedSpaceKeys?: string[],
-  preloadedProposals?: PromotionProposal[],
+  preloadedProposals?: { proposals: PromotionProposal[]; errors: ProposalLoadError[] },
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
-  const [system, status, spaceKeys, proposals, txKeys] = await Promise.all([
+  const [system, status, spaceKeys, proposalScan, txKeys, llmBinding] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     preloadedSpaceKeys ? Promise.resolve(preloadedSpaceKeys) : ctx.service.listSpaceKeys(),
-    preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.list(),
+    preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.listWithErrors(),
     ctx.storage.list(SYSTEM_TRANSACTIONS_PREFIX),
+    ctx.resolvePromotionLlm(),
   ]);
+  const proposals = proposalScan.proposals;
+  const proposalErrors = proposalScan.errors;
 
   const pendingSections = new Set<string>();
   for (const k of txKeys) {
@@ -674,10 +771,8 @@ export async function buildStatus(
     knownSections: system.knownSections,
     recentShared,
     proposals,
-    promotionLlm: {
-      configured: Boolean(ctx.proposalGenerator),
-      provider: ctx.proposalGenerator?.provider ?? null,
-    },
+    proposalErrors,
+    promotionLlm: buildPromotionLlmStatus(llmBinding.resolution),
     archive: system.archive,
     maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
     rulesText: normalizedStatusRules(system),
@@ -1066,9 +1161,12 @@ const REVOKE_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId"]);
 
 const BLOCKTEST_ALLOWED_KEYS = new Set(["text"]);
 const HEADER_ALLOWED_KEYS = new Set(["section", "header", "expectedHeaderSha256", "allowBlockedOverride"]);
-const PROPOSAL_SECTION_ONLY_KEYS = new Set(["section"]);
+const PROPOSAL_PREVIEW_ALLOWED_KEYS = new Set(["section"]);
+const PROPOSAL_PROMPT_ALLOWED_KEYS = new Set(["section", "snapshotId"]);
+const PROPOSAL_GENERATE_ALLOWED_KEYS = new Set(["section", "snapshotId", "destinationFingerprint"]);
 const PROPOSAL_SAVE_ALLOWED_KEYS = new Set([
   "section",
+  "snapshotId",
   "rawJson",
   "model",
   "summary",
@@ -1079,6 +1177,7 @@ const PROPOSAL_SAVE_ALLOWED_KEYS = new Set([
 ]);
 const PROPOSAL_APPROVE_ALLOWED_KEYS = new Set(["section", "proposalId", "header", "allowBlockedOverride"]);
 const PROPOSAL_REJECT_ALLOWED_KEYS = new Set(["section", "proposalId"]);
+const PROPOSAL_RECOVER_ALLOWED_KEYS = new Set(["section", "action"]);
 const RECOVERY_CONFIG_ALLOWED_KEYS = new Set([
   "expectedConfigVersion",
   "action",
@@ -1637,11 +1736,16 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
   return Response.json({ ...status, updatedSection: body.section, archivedCount, operationId });
 }
 
-// --- Promotion proposals (stage 4: AI draft -> owner approve/reject) -------
+// --- Promotion proposals (Stage 8 / E: snapshot-bound manual generate & external AI copy/paste) ---
 
-function parseSectionField(body: Record<string, unknown> | null, requestId = ""): string | Response {
+function parseSectionField(
+  body: Record<string, unknown> | null,
+  requestId = "",
+  opts: { sent?: boolean } = {},
+): string | Response {
+  const extra = opts.sent !== undefined ? { sent: opts.sent } : undefined;
   if (!body || typeof body.section !== "string") {
-    return apiError(400, "invalid_argument", "section（文字列）を指定してください。", requestId);
+    return apiError(400, "invalid_argument", "section（文字列）を指定してください。", requestId, extra);
   }
   try {
     validateSectionName(body.section);
@@ -1651,66 +1755,90 @@ function parseSectionField(body: Record<string, unknown> | null, requestId = "")
       "invalid_argument",
       "メモ欄の名前は英小文字・数字・ハイフンで入力してください。",
       requestId,
+      extra,
     );
   }
   return body.section;
 }
 
-export async function handleSetupProposalPrompt(
-  request: Request,
-  ctx: SetupContext,
-): Promise<Response> {
-  const requestId = reqIdOf(ctx);
-  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
-  if (!gate.ok) return gate.response;
-  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
-  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
-  if (unknown) return unknown;
-  const section = parseSectionField(read.body, requestId);
-  if (section instanceof Response) return section;
-  let header: string;
-  let entries: Entry[];
-  try {
-    const file = await ctx.service.sectionFile(section);
-    header = file.header;
-    entries = file.entries;
-  } catch (err) {
-    const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
-    throw err;
-  }
-  if (entries.length === 0) {
-    return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
-  }
-  return Response.json({
-    section,
-    entryCount: entries.length,
-    prompt: buildPromotionPrompt(section, header, entries),
-  });
-}
-
-export async function handleSetupProposalGenerate(
-  request: Request,
-  ctx: SetupContext,
-): Promise<Response> {
-  const requestId = reqIdOf(ctx);
-  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
-  if (!gate.ok) return gate.response;
-  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
-  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
-  if (unknown) return unknown;
-  const section = parseSectionField(read.body, requestId);
-  if (section instanceof Response) return section;
-  if (!ctx.proposalGenerator) {
+function rejectIneligibleProposalSection(
+  section: string,
+  requestId: string,
+  opts: { sent?: boolean } = {},
+): Response | null {
+  if (isInbox(section)) {
     return apiError(
-      503,
-      "llm_not_configured",
-      "サーバーにAPIキーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY を設定するか、依頼文をコピーして手元のAIで作成してください。",
+      400,
+      "section_not_eligible",
+      "一時預かり（inbox）は AI へ配布する固定ヘッダーを持たないため、まとめ案の生成対象外です。",
       requestId,
+      opts.sent !== undefined ? { sent: opts.sent } : undefined,
     );
   }
+  return null;
+}
+
+function parseRequiredSnapshotId(
+  body: Record<string, unknown>,
+  requestId: string,
+  opts: { sent?: boolean } = {},
+): string | Response {
+  const extra = opts.sent !== undefined ? { sent: opts.sent } : undefined;
+  if (typeof body.snapshotId !== "string" || !isValidSnapshotId(body.snapshotId)) {
+    return apiError(
+      400,
+      "invalid_argument",
+      "有効な snapshotId を指定してください（先にプレビューを実行して対象を固定してください）。",
+      requestId,
+      extra,
+    );
+  }
+  return body.snapshotId;
+}
+
+function classifySectionScope(
+  system: SystemConfig | SystemConfigV2,
+  section: string,
+): {
+  sectionKind: "normal" | "agent" | "inbox";
+  sectionScope: "shared" | "restricted" | "agent" | "inbox";
+  readableAgents: string[];
+} {
+  if (isInbox(section)) {
+    return { sectionKind: "inbox", sectionScope: "inbox", readableAgents: [] };
+  }
+  const ownerAgent = agentSectionOwner(section);
+  const readableAgents = system.agents
+    .filter((a) => canRead({ id: a.id, role: "agent" }, a, section))
+    .map((a) => a.id);
+  if (ownerAgent !== null) {
+    return { sectionKind: "agent", sectionScope: "agent", readableAgents };
+  }
+  const allAgentsCanRead =
+    system.agents.length > 0 && readableAgents.length === system.agents.length;
+  return {
+    sectionKind: "normal",
+    sectionScope: allAgentsCanRead ? "shared" : "restricted",
+    readableAgents,
+  };
+}
+
+export async function handleSetupProposalPreview(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_PREVIEW_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(read.body, requestId);
+  if (section instanceof Response) return section;
+  const ineligible = rejectIneligibleProposalSection(section, requestId);
+  if (ineligible) return ineligible;
+
   let formatVersion: FormatVersion;
   let header: string;
   let entries: Entry[];
@@ -1730,48 +1858,343 @@ export async function handleSetupProposalGenerate(
   if (entries.length === 0) {
     return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
   }
-  const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
-  if (sourceEntryIds.length !== entries.length) {
+  if (!entries.every((e) => isValidEntryId(e.id))) {
     return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
-  let draft;
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  const [snapshot, system, llmBinding] = await Promise.all([
+    createProposalSnapshot({ section, header, entries, now: new Date(nowMs) }),
+    ctx.provider.getSystem(),
+    ctx.resolvePromotionLlm(),
+  ]);
+  await ctx.snapshots.save(snapshot);
+
+  const prompt = buildPromotionPrompt(section, snapshot.baseHeader, entries, {
+    snapshotId: snapshot.id,
+  });
+  const promptBytes = byteLength(prompt);
+  const inputTooLarge = promptBytes > MAX_PROPOSAL_INPUT_BYTES;
+  const scopeInfo = classifySectionScope(system, section);
+  const res = llmBinding.resolution;
+  const destination =
+    res.status === "ready"
+      ? {
+          status: "ready" as const,
+          provider: res.provider,
+          model: res.model,
+          baseUrl: res.baseUrl,
+          fingerprint: res.fingerprint,
+        }
+      : res.status === "ambiguous_provider"
+        ? {
+            status: "ambiguous_provider" as const,
+            configuredProviders: res.configuredProviders,
+            error: "ambiguous_provider" as const,
+            message: res.message,
+          }
+        : res.status === "invalid_config"
+          ? {
+              status: "invalid_config" as const,
+              error: res.code,
+              message: res.message,
+            }
+          : {
+              status: "unconfigured" as const,
+            };
+
+  return Response.json({
+    section,
+    ...scopeInfo,
+    snapshotId: snapshot.id,
+    createdAt: snapshot.createdAt,
+    expiresAt: snapshot.expiresAt,
+    headerBytes: snapshot.headerBytes,
+    entryCount: snapshot.entryCount,
+    entriesBytes: snapshot.entriesBytes,
+    promptBytes,
+    maxInputBytes: MAX_PROPOSAL_INPUT_BYTES,
+    inputTooLarge,
+    isPlaintext: true,
+    usesApiKey: res.status === "ready",
+    externalAiSent: false,
+    destination,
+    provider: res.status === "ready" ? res.provider : null,
+    model: res.status === "ready" ? res.model : null,
+    baseUrl: res.status === "ready" ? res.baseUrl : null,
+    destinationFingerprint: res.status === "ready" ? res.fingerprint : null,
+  });
+}
+
+export async function handleSetupProposalPrompt(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_PROMPT_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(read.body, requestId);
+  if (section instanceof Response) return section;
+  const ineligible = rejectIneligibleProposalSection(section, requestId);
+  if (ineligible) return ineligible;
+  const snapshotId = parseRequiredSnapshotId(read.body, requestId);
+  if (snapshotId instanceof Response) return snapshotId;
+
+  const snapshot = await ctx.snapshots.get(section);
+  if (!snapshot || snapshot.id !== snapshotId) {
+    return mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId) as Response;
+  }
+
+  let formatVersion: FormatVersion;
+  let header: string;
+  let entries: Entry[];
   try {
-    draft = await ctx.proposalGenerator.generate({ section, header, entries });
-    draft = { ...draft, proposedHeader: validateProposedHeader(draft.proposedHeader) };
+    const file = await ctx.service.sectionFile(section);
+    formatVersion = file.formatVersion;
+    header = file.header;
+    entries = file.entries;
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
-    // Never echo raw external API error bodies or internal exception details.
-    return apiError(502, "proposal_generation_failed", "まとめ案の作成に失敗しました。", requestId);
+    throw err;
   }
-  const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
-  if (blockedLabel !== null) {
-    return mapSetupError(new BlockedError(blockedLabel), requestId) as Response;
+  if (formatVersion !== 2) {
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
-  const proposal: PromotionProposal = {
-    schemaVersion: 2,
-    status: "pending",
-    id: crypto.randomUUID(),
-    section,
-    createdAt: new Date().toISOString(),
-    ...draft,
-    baseHeader: header,
-    baseHeaderSha256: await sha256Hex(header),
-    sourceEntryCount: entries.length,
-    sourceEntryIds,
-  };
-  let savedProposal: PromotionProposal;
+
+  let snapshotEntries: Entry[];
   try {
-    // External LLM call ran outside the DO; final persistence runs inside the section DO
-    // so header hash and covered entries are re-verified and serialized with approvals/rejects.
-    savedProposal = await ctx.appends.saveProposal(section, proposal, {
-      expectedHeaderSha256: proposal.baseHeaderSha256,
+    snapshotEntries = await resolveSnapshotEntries({
+      snapshot,
+      currentHeader: header,
+      currentEntries: entries,
+      nowMs: ctx.now ? ctx.now() : Date.now(),
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
+
+  return Response.json({
+    section,
+    snapshotId: snapshot.id,
+    expiresAt: snapshot.expiresAt,
+    entryCount: snapshot.entryCount,
+    headerBytes: snapshot.headerBytes,
+    entriesBytes: snapshot.entriesBytes,
+    isPlaintext: true,
+    prompt: buildPromotionPrompt(section, snapshot.baseHeader, snapshotEntries, {
+      snapshotId: snapshot.id,
+    }),
+  });
+}
+
+export async function handleSetupProposalGenerate(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const startedAt = Date.now();
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_GENERATE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(read.body, requestId, { sent: false });
+  if (section instanceof Response) return section;
+  const ineligible = rejectIneligibleProposalSection(section, requestId, { sent: false });
+  if (ineligible) return ineligible;
+  const snapshotId = parseRequiredSnapshotId(read.body, requestId, { sent: false });
+  if (snapshotId instanceof Response) return snapshotId;
+  const requestedFingerprint =
+    typeof read.body.destinationFingerprint === "string" ? read.body.destinationFingerprint.trim() : "";
+  if (!/^[0-9a-f]{64}$/.test(requestedFingerprint)) {
+    return apiError(
+      400,
+      "invalid_argument",
+      "destinationFingerprint（プレビューで確認した送信先フィンガープリント）を指定してください。",
+      requestId,
+      { sent: false },
+    );
+  }
+
+  // Always resolve destination fresh on every generate call (spec §3.E).
+  const llmBinding = await ctx.resolvePromotionLlm();
+  if (llmBinding.resolution.status !== "ready" || !llmBinding.client) {
+    const err = destinationResolutionToError(
+      llmBinding.resolution as Exclude<PromotionDestinationResolution, { status: "ready" }>,
+    );
+    return mapSetupError(err, requestId) as Response;
+  }
+  const dest = llmBinding.resolution;
+  if (dest.fingerprint !== requestedFingerprint) {
+    return mapSetupError(
+      new PromotionLlmError(
+        "destination_changed",
+        409,
+        false,
+        "プレビュー後に送信先設定（provider / model / base URL）が変更されたため送信を中止しました。再度プレビューで確認してから実行してください。",
+      ),
+      requestId,
+    ) as Response;
+  }
+
+  const snapshot = await ctx.snapshots.get(section);
+  if (!snapshot || snapshot.id !== snapshotId) {
+    return mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId, {
+      sent: false,
+    }) as Response;
+  }
+
+  let formatVersion: FormatVersion;
+  let header: string;
+  let entries: Entry[];
+  try {
+    const file = await ctx.service.sectionFile(section);
+    formatVersion = file.formatVersion;
+    header = file.header;
+    entries = file.entries;
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId, { sent: false });
+    if (mapped) return mapped;
+    throw err;
+  }
+  if (formatVersion !== 2) {
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId, {
+      sent: false,
+    }) as Response;
+  }
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  let snapshotEntries: Entry[];
+  try {
+    snapshotEntries = await resolveSnapshotEntries({
+      snapshot,
+      currentHeader: header,
+      currentEntries: entries,
+      nowMs,
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId, { sent: false });
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  const prompt = buildPromotionPrompt(section, snapshot.baseHeader, snapshotEntries, {
+    snapshotId: snapshot.id,
+  });
+  const inputBytes = byteLength(prompt);
+  if (inputBytes > MAX_PROPOSAL_INPUT_BYTES) {
+    return mapSetupError(
+      new PromotionLlmError(
+        "input_too_large",
+        400,
+        false,
+        "送信対象のサイズが上限（128KiB）を超えているため外部AIへ送信しませんでした。対象を絞るか、外部AI用依頼文コピーをご利用ください。",
+      ),
+      requestId,
+    ) as Response;
+  }
+
+  let draft;
+  try {
+    draft = await llmBinding.client.generateFromPrompt({
+      section,
+      prompt,
+      snapshotId: snapshot.id,
+    });
+    draft = { ...draft, proposedHeader: validateProposedHeader(draft.proposedHeader) };
+  } catch (err) {
+    const llmErr =
+      err instanceof PromotionLlmError
+        ? err
+        : new PromotionLlmError(
+            "invalid_response",
+            502,
+            true,
+            "外部AIが返したまとめ案の内容が不正です。自動再試行は行っていません。",
+          );
+    emitLog(ctx.logger, {
+      level: "warn",
+      event: "proposal_generate_failed",
+      requestId,
+      routeKind: "setup_proposal_generate",
+      method: request.method,
+      status: llmErr.httpStatus,
+      errorCode: llmErr.code,
+      durationMs: Date.now() - startedAt,
+      actor: "owner",
+      section,
+      provider: dest.provider,
+      model: dest.model,
+      inputBytes,
+      sent: llmErr.sent,
+    });
+    return mapSetupError(llmErr, requestId) as Response;
+  }
+
+  const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
+  if (blockedLabel !== null) {
+    return mapSetupError(new BlockedError(blockedLabel), requestId, { sent: true }) as Response;
+  }
+
+  const proposal: PromotionProposal = {
+    schemaVersion: 2,
+    status: "pending",
+    id: crypto.randomUUID(),
+    section,
+    snapshotId: snapshot.id,
+    generationMethod: "manual_generate",
+    destination: {
+      provider: dest.provider,
+      model: dest.model,
+      baseUrl: dest.baseUrl,
+    },
+    createdAt: new Date(ctx.now ? ctx.now() : Date.now()).toISOString(),
+    ...draft,
+    baseHeader: snapshot.baseHeader,
+    baseHeaderSha256: snapshot.baseHeaderSha256,
+    sourceEntryCount: snapshot.entryCount,
+    sourceEntryIds: [...snapshot.sourceEntryIds],
+  };
+
+  let savedProposal: PromotionProposal;
+  try {
+    // External LLM call ran outside the DO; final persistence runs inside the section DO
+    // so snapshot ID, header hash, and covered entries are re-verified and serialized with approvals/rejects.
+    savedProposal = await ctx.appends.saveProposal(section, proposal, {
+      expectedHeaderSha256: snapshot.baseHeaderSha256,
+      expectedSnapshotId: snapshot.id,
+      nowMs: ctx.now ? ctx.now() : Date.now(),
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId, { sent: true });
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  emitLog(ctx.logger, {
+    level: "info",
+    event: "proposal_generate_succeeded",
+    requestId,
+    routeKind: "setup_proposal_generate",
+    method: request.method,
+    status: 200,
+    durationMs: Date.now() - startedAt,
+    actor: "owner",
+    section,
+    provider: dest.provider,
+    model: dest.model,
+    inputBytes,
+    sent: true,
+  });
+
   const status = await buildStatus(ctx);
   return Response.json({ ...status, proposal: savedProposal });
 }
@@ -1790,6 +2213,16 @@ export async function handleSetupProposalSave(
   if (unknown) return unknown;
   const section = parseSectionField(body, requestId);
   if (section instanceof Response) return section;
+  const ineligible = rejectIneligibleProposalSection(section, requestId);
+  if (ineligible) return ineligible;
+  const snapshotId = parseRequiredSnapshotId(body, requestId);
+  if (snapshotId instanceof Response) return snapshotId;
+
+  const snapshot = await ctx.snapshots.get(section);
+  if (!snapshot || snapshot.id !== snapshotId) {
+    return mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId) as Response;
+  }
+
   let formatVersion: FormatVersion;
   let header: string;
   let entries: Entry[];
@@ -1806,13 +2239,21 @@ export async function handleSetupProposalSave(
   if (formatVersion !== 2) {
     return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
-  if (entries.length === 0) {
-    return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
+
+  const nowMs = ctx.now ? ctx.now() : Date.now();
+  try {
+    await resolveSnapshotEntries({
+      snapshot,
+      currentHeader: header,
+      currentEntries: entries,
+      nowMs,
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
   }
-  const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
-  if (sourceEntryIds.length !== entries.length) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
-  }
+
   if (body.model !== undefined && typeof body.model !== "string") {
     return apiError(400, "invalid_argument", "model は文字列で指定してください。", requestId);
   }
@@ -1845,17 +2286,21 @@ export async function handleSetupProposalSave(
     status: "pending",
     id: crypto.randomUUID(),
     section,
-    createdAt: new Date().toISOString(),
+    snapshotId: snapshot.id,
+    generationMethod: "paste",
+    createdAt: new Date(nowMs).toISOString(),
     ...draft,
-    baseHeader: header,
-    baseHeaderSha256: await sha256Hex(header),
-    sourceEntryCount: entries.length,
-    sourceEntryIds,
+    baseHeader: snapshot.baseHeader,
+    baseHeaderSha256: snapshot.baseHeaderSha256,
+    sourceEntryCount: snapshot.entryCount,
+    sourceEntryIds: [...snapshot.sourceEntryIds],
   };
   let savedProposal: PromotionProposal;
   try {
     savedProposal = await ctx.appends.saveProposal(section, proposal, {
-      expectedHeaderSha256: proposal.baseHeaderSha256,
+      expectedHeaderSha256: snapshot.baseHeaderSha256,
+      expectedSnapshotId: snapshot.id,
+      nowMs,
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
@@ -1864,6 +2309,46 @@ export async function handleSetupProposalSave(
   }
   const status = await buildStatus(ctx);
   return Response.json({ ...status, proposal: savedProposal });
+}
+
+export async function handleSetupProposalRecover(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, PROPOSAL_RECOVER_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(body, requestId);
+  if (section instanceof Response) return section;
+  if (body.action !== "quarantine" && body.action !== "delete") {
+    return apiError(
+      400,
+      "invalid_argument",
+      'action は "quarantine"（退避）または "delete"（削除）を指定してください。',
+      requestId,
+    );
+  }
+  let res;
+  try {
+    res = await ctx.appends.recoverProposal(section, body.action as ProposalRecoveryAction);
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
+  const status = await buildStatus(ctx);
+  return Response.json({
+    ...status,
+    recoveredSection: section,
+    action: res.action,
+    ...(res.quarantineKey ? { quarantineKey: res.quarantineKey } : {}),
+    ...(res.operationId ? { operationId: res.operationId } : {}),
+  });
 }
 
 export async function handleSetupProposalApprove(
@@ -2029,7 +2514,7 @@ export async function handleSetupDiagnostics(
   request: Request,
   provider: ConfigProvider,
   storage: StoragePort,
-  proposalGenerator?: ProposalGenerator | null,
+  resolvePromotionLlm: () => Promise<PromotionLlmBinding>,
   rateLimiters?: RateLimiterBindings,
   requestId = "",
   oauthStore?: OAuthStore,
@@ -2048,15 +2533,26 @@ export async function handleSetupDiagnostics(
   }
 
   const effectiveOAuthStore = oauthStore ?? new OAuthStore(storage);
-  const [snapshot, configHistory, spaceKeys, pendingTransactions, headerHistoryKeys, oauthSummary] =
-    await Promise.all([
-      provider.getSnapshot(true),
-      provider.store.listConfigHistory(),
-      storage.list("spaces/"),
-      inspectPendingTransactions(storage),
-      storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
-      effectiveOAuthStore.inspectDiagnostics(),
-    ]);
+  const proposalStore = new ProposalStore(storage);
+  const [
+    snapshot,
+    configHistory,
+    spaceKeys,
+    pendingTransactions,
+    headerHistoryKeys,
+    oauthSummary,
+    proposalScan,
+    llmBinding,
+  ] = await Promise.all([
+    provider.getSnapshot(true),
+    provider.store.listConfigHistory(),
+    storage.list("spaces/"),
+    inspectPendingTransactions(storage),
+    storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
+    effectiveOAuthStore.inspectDiagnostics(),
+    proposalStore.listWithErrors(),
+    resolvePromotionLlm(),
+  ]);
 
   const rateLimitBindings = inspectRateLimitBindings(rateLimiters);
 
@@ -2119,6 +2615,11 @@ export async function handleSetupDiagnostics(
       `破損したトランザクションジャーナル（${inv.key}）があります。自動削除は行っていません。バックアップを取得した上で手作業で確認してください。`,
     );
   }
+  if (proposalScan.errors.length > 0) {
+    recoverySteps.push(
+      `破損または不正形式のまとめ案が ${proposalScan.errors.length} 件あります（自動削除していません）。POST /setup/proposals/recover に section と action: "quarantine" または "delete" を指定して退避・削除してください。`,
+    );
+  }
 
   return Response.json({
     version: VERSION,
@@ -2131,6 +2632,8 @@ export async function handleSetupDiagnostics(
     configHistory,
     pendingTransactionCount: pendingTransactions.length,
     pendingTransactions,
+    proposalErrorCount: proposalScan.errors.length,
+    proposalErrors: proposalScan.errors,
     rateLimitBindings,
     storageSummary: {
       currentSectionCount: currentSections.length,
@@ -2140,10 +2643,7 @@ export async function handleSetupDiagnostics(
       invalidArchiveKeys: archiveScan.invalid,
       headerHistoryCount: headerHistoryKeys.length,
     },
-    promotionLlm: {
-      configured: Boolean(proposalGenerator),
-      provider: proposalGenerator?.provider ?? null,
-    },
+    promotionLlm: buildPromotionLlmStatus(llmBinding.resolution),
     oauth: oauthSummary,
     recoverySteps,
   });

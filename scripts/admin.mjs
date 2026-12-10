@@ -14,6 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 
 const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作を実行）
 
@@ -42,11 +43,13 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- block test <判定したい文字列>
   npm run admin -- proposal list
   npm run admin -- proposal show <欄名>
-  npm run admin -- proposal prompt <欄名>
-  npm run admin -- proposal save <欄名> <JSONファイルパス>
-  npm run admin -- proposal generate <欄名>
+  npm run admin -- proposal preview <欄名>
+  npm run admin -- proposal prompt <欄名> [--snapshot <snapshotId>]
+  npm run admin -- proposal save <欄名> <JSONファイルパス> --snapshot <snapshotId>
+  npm run admin -- proposal generate <欄名> [--yes]
   npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override]
   npm run admin -- proposal reject <欄名>
+  npm run admin -- proposal recover <欄名> <--quarantine|--delete>
   npm run admin -- header show <欄名>
   npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override]
   npm run admin -- rules show
@@ -132,7 +135,13 @@ async function callSetup(path, method = "GET", body = undefined) {
   if (!res.ok) {
     const reqId = (json && json.requestId) || res.headers.get("x-request-id") || "";
     const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
-    console.error(`失敗 (${path}, HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ""}): ${msg}`);
+    const sentNote =
+      json && typeof json.sent === "boolean"
+        ? json.sent
+          ? " [外部AIへ送信後に失敗・自動再試行なし]"
+          : " [外部AIへ送信していません]"
+        : "";
+    console.error(`失敗 (${path}, HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ""})${sentNote}: ${msg}`);
     if (res.status === 409 && json?.error === "config_conflict") {
       console.error("再実行する前に `npm run admin -- status` で最新の設定を確認してください。");
     } else if (res.status === 503 && json?.error === "config_invalid") {
@@ -214,7 +223,15 @@ if (cmd === "status") {
   const props = st.proposals || [];
   console.log(`\n[確認待ちのまとめ案] ${props.length} 件`);
   for (const p of props) {
-    console.log(`  - ${p.section}: 対象 ${p.sourceEntryCount} 件 (${p.model}) — ${p.summary}`);
+    const statusTag = p.status === "stale" ? " [stale/承認不可]" : "";
+    console.log(`  - ${p.section}${statusTag}: 対象 ${p.sourceEntryCount} 件 (${p.model}) — ${p.summary}`);
+  }
+  const propErrs = st.proposalErrors || [];
+  if (propErrs.length > 0) {
+    console.log(`\n[破損したまとめ案] ${propErrs.length} 件（自動削除していません）`);
+    for (const pe of propErrs) {
+      console.log(`  - ${pe.section ?? pe.key} [${pe.code}]: ${pe.message}`);
+    }
   }
 } else if (cmd === "diagnostics") {
   const diag = await callSetup("/setup/diagnostics");
@@ -243,6 +260,22 @@ if (cmd === "status") {
       } else {
         console.log(`  - ${tx.key} [破損]: ${tx.error ?? "解析不可"}`);
       }
+    }
+  }
+  if (Array.isArray(diag.proposalErrors) && diag.proposalErrors.length > 0) {
+    console.log(`\n[破損したまとめ案] ${diag.proposalErrors.length} 件`);
+    for (const pe of diag.proposalErrors) {
+      console.log(`  - ${pe.section ?? pe.key} [${pe.code}]: ${pe.message}`);
+    }
+  }
+  if (diag.promotionLlm) {
+    const llm = diag.promotionLlm;
+    console.log("\n[まとめ案の手動生成（外部LLM）]");
+    console.log(`  APIキー: ${llm.hasApiKey ? "あり" : "なし"} / 送信先確定: ${llm.canResolveDestination ? "可能" : "不可"}`);
+    if (llm.canResolveDestination) {
+      console.log(`  送信先: ${llm.provider} / ${llm.model} (${llm.baseUrl})`);
+    } else if (llm.message) {
+      console.log(`  理由: ${llm.message}`);
     }
   }
   if (diag.rateLimitBindings) {
@@ -521,6 +554,29 @@ if (cmd === "status") {
   }
 } else if (cmd === "proposal") {
   const sub = args.shift();
+  const printPreviewSummary = (pv, out = console.log) => {
+    out(`対象欄: ${pv.section} (${pv.sectionScope ?? pv.sectionKind ?? "normal"})`);
+    out(`対象範囲: 冒頭のまとめ ${pv.headerBytes} B ＋ 追記 ${pv.entryCount} 件 (${pv.entriesBytes} B)`);
+    out(`送信形式: 平文`);
+    out(`スナップショットID: ${pv.snapshotId}`);
+    out(`有効期限: ${pv.expiresAt}`);
+    if (pv.destination?.status === "ready") {
+      out(`送信先: ${pv.destination.provider} / ${pv.destination.model} (${pv.destination.baseUrl})`);
+      out(`APIキー: 登録済みAPIキーを1回使用`);
+    } else if (pv.destination?.status === "ambiguous_provider") {
+      out(`送信先: 未確定（${pv.destination.message}）`);
+      out(`APIキー: 複数設定済み（PROMOTION_PROVIDER 未指定）`);
+    } else if (pv.destination?.status === "invalid_config") {
+      out(`送信先: 設定不正（${pv.destination.message}）`);
+    } else {
+      out(`送信先: 未設定（APIキー未登録）`);
+      out(`APIキー: 使用しない`);
+    }
+    if (pv.inputTooLarge) {
+      out(`注意: 入力サイズ（${pv.promptBytes} B）が上限 ${pv.maxInputBytes} B を超えています。対象を絞るか依頼文コピーをご利用ください。`);
+    }
+  };
+
   if (sub === "list") {
     const st = await callSetup("/setup/status");
     const props = st.proposals || [];
@@ -528,7 +584,15 @@ if (cmd === "status") {
       console.log("確認待ちのまとめ案はありません。");
     } else {
       for (const p of props) {
-        console.log(`- ${p.section} (id=${p.id}, 対象 ${p.sourceEntryCount} 件, model=${p.model})\n  ${p.summary}`);
+        const stTag = p.status === "stale" ? " [stale/承認不可]" : "";
+        console.log(`- ${p.section}${stTag} (id=${p.id}, 対象 ${p.sourceEntryCount} 件, model=${p.model})\n  ${p.summary}`);
+      }
+    }
+    const errs = st.proposalErrors || [];
+    if (errs.length > 0) {
+      console.log(`\n破損したまとめ案 (${errs.length} 件):`);
+      for (const pe of errs) {
+        console.log(`- ${pe.section ?? pe.key} [${pe.code}]: ${pe.message}`);
       }
     }
   } else if (sub === "show") {
@@ -543,37 +607,93 @@ if (cmd === "status") {
       console.error(`${section} に確認待ちのまとめ案はありません。`);
       process.exit(1);
     }
-    console.log(`=== ${p.section} (${p.model} / 対象 ${p.sourceEntryCount} 件) ===`);
+    console.log(`=== ${p.section} (${p.model} / 対象 ${p.sourceEntryCount} 件${p.snapshotId ? ` / snapshot=${p.snapshotId}` : ""}) ===`);
+    if (p.generationMethod === "manual_generate" && p.destination) {
+      console.log(`生成方法: 手動生成 (${p.destination.provider} / ${p.destination.model} / ${p.destination.baseUrl})`);
+    } else if (p.generationMethod === "paste") {
+      console.log("生成方法: 貼り付け保存");
+    }
+    if (p.status === "stale") console.log("状態: stale（承認不可・破棄して作り直してください）");
     console.log(`概要: ${p.summary}\n`);
     console.log("--- 更新後のまとめ ---");
     console.log(p.proposedHeader);
-  } else if (sub === "prompt") {
+  } else if (sub === "preview") {
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal prompt <欄名>");
+      console.error("使い方: npm run admin -- proposal preview <欄名>");
       process.exit(1);
     }
-    const res = await callSetup("/setup/proposals/prompt", "POST", { section });
+    const pv = await callSetup("/setup/proposals/preview", "POST", { section });
+    console.log("=== まとめ案プレビュー（外部AIへは送信していません）===");
+    printPreviewSummary(pv);
+  } else if (sub === "prompt") {
+    const snapshotOpt = takeOption(args, "--snapshot");
+    const section = args.shift();
+    if (!section) {
+      console.error("使い方: npm run admin -- proposal prompt <欄名> [--snapshot <snapshotId>]");
+      process.exit(1);
+    }
+    let snapshotId = snapshotOpt;
+    if (!snapshotId) {
+      const pv = await callSetup("/setup/proposals/preview", "POST", { section });
+      snapshotId = pv.snapshotId;
+      console.error(`[外部AI用依頼文・平文] 対象欄=${pv.section}, 件数=${pv.entryCount}件 (${pv.entriesBytes} B), snapshotId=${pv.snapshotId}, 期限=${pv.expiresAt}`);
+    }
+    const res = await callSetup("/setup/proposals/prompt", "POST", { section, snapshotId });
     console.log(res.prompt);
   } else if (sub === "save") {
+    const snapshotOpt = takeOption(args, "--snapshot");
     const section = args.shift();
     const jsonPath = args.shift();
-    if (!section || !jsonPath) {
-      console.error("使い方: npm run admin -- proposal save <欄名> <JSONファイルパス>");
+    if (!section || !jsonPath || !snapshotOpt) {
+      console.error("使い方: npm run admin -- proposal save <欄名> <JSONファイルパス> --snapshot <snapshotId>");
       process.exit(1);
     }
     const rawJson = readFileSync(jsonPath, "utf8");
-    const res = await callSetup("/setup/proposals", "POST", { section, rawJson });
-    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, 対象 ${res.proposal.sourceEntryCount} 件)`);
+    const res = await callSetup("/setup/proposals", "POST", { section, snapshotId: snapshotOpt, rawJson });
+    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, snapshot=${res.proposal.snapshotId}, 対象 ${res.proposal.sourceEntryCount} 件)`);
     console.log(`概要: ${res.proposal.summary}`);
   } else if (sub === "generate") {
+    const yes = takeBool(args, "--yes") || takeBool(args, "-y");
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal generate <欄名>");
+      console.error("使い方: npm run admin -- proposal generate <欄名> [--yes]");
       process.exit(1);
     }
-    const res = await callSetup("/setup/proposals/generate", "POST", { section });
-    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, 対象 ${res.proposal.sourceEntryCount} 件)`);
+    const pv = await callSetup("/setup/proposals/preview", "POST", { section });
+    console.log("=== 手動生成の送信前確認 ===");
+    printPreviewSummary(pv);
+    if (pv.destination?.status !== "ready" || !pv.destinationFingerprint) {
+      console.error("エラー: 送信先が確定できないため外部AIへ送信しませんでした。");
+      process.exit(1);
+    }
+    if (pv.inputTooLarge) {
+      console.error("エラー: 入力サイズが上限（128KiB）を超えているため外部AIへ送信しませんでした。対象を絞るか依頼文コピーをご利用ください。");
+      process.exit(1);
+    }
+    if (!yes) {
+      if (!process.stdin.isTTY) {
+        console.error("確認なしでは外部AIへ送信しません。対話端末で確認するか --yes を指定してください。");
+        process.exit(1);
+      }
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      let answer = "";
+      try {
+        answer = (await rl.question("上記の送信先へ平文を送り、登録済みAPIキーで1回だけ生成しますか？ [y/N]: ")).trim().toLowerCase();
+      } finally {
+        rl.close();
+      }
+      if (answer !== "y" && answer !== "yes") {
+        console.log("中止しました（外部AIへは送信していません）。");
+        process.exit(0);
+      }
+    }
+    const res = await callSetup("/setup/proposals/generate", "POST", {
+      section,
+      snapshotId: pv.snapshotId,
+      destinationFingerprint: pv.destinationFingerprint,
+    });
+    console.log(`${section} のまとめ案を下書きしました (id=${res.proposal.id}, snapshot=${res.proposal.snapshotId}, 対象 ${res.proposal.sourceEntryCount} 件)`);
     console.log(`概要: ${res.proposal.summary}`);
   } else if (sub === "approve") {
     const fileOpt = takeOption(args, "--file");
@@ -610,6 +730,21 @@ if (cmd === "status") {
     }
     await callSetup("/setup/proposals/reject", "POST", { section, proposalId: p.id });
     console.log(`${section} のまとめ案を破棄しました。`);
+  } else if (sub === "recover") {
+    const doQuarantine = takeBool(args, "--quarantine");
+    const doDelete = takeBool(args, "--delete");
+    const section = args.shift();
+    if (!section || doQuarantine === doDelete) {
+      console.error("使い方: npm run admin -- proposal recover <欄名> <--quarantine|--delete>");
+      process.exit(1);
+    }
+    const action = doQuarantine ? "quarantine" : "delete";
+    const res = await callSetup("/setup/proposals/recover", "POST", { section, action });
+    if (action === "quarantine") {
+      console.log(`${section} の破損したまとめ案を退避しました（${res.quarantineKey}）。`);
+    } else {
+      console.log(`${section} の破損したまとめ案を削除しました。`);
+    }
   } else {
     console.error(`不明な proposal サブコマンドです: ${sub ?? ""}`);
     process.exit(1);

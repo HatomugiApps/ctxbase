@@ -8,7 +8,7 @@
 //   GET  /setup , GET /setup/status            owner setup screen + status JSON (v0.1.1, GUI in v0.2)
 //   POST /setup/login | /setup/logout          owner browser session (v0.2)
 //   POST /setup/agents | /setup/token-hash | /setup/config | /setup/revoke | /setup/blocktest | /setup/header
-//   POST /setup/proposals | /setup/proposals/prompt | /setup/proposals/generate | /setup/proposals/approve | /setup/proposals/reject
+//   POST /setup/proposals/preview | /setup/proposals/prompt | /setup/proposals/generate | /setup/proposals | /setup/proposals/approve | /setup/proposals/reject | /setup/proposals/recover
 //   GET  /setup/export                         owner-only export for the GUI (v0.2)
 //   GET  /setup/diagnostics | /setup/recovery/config/history
 //   POST /setup/recovery/config | /setup/recovery/transactions
@@ -29,6 +29,8 @@ import {
   MemoryService,
   MigrationRequiredError,
   NotFoundError,
+  ProposalSnapshotError,
+  ProposalSnapshotStore,
   ProposalStaleError,
   ProposalStore,
   ReservedStructureError,
@@ -38,10 +40,6 @@ import {
   TransactionInvalidError,
   VERSION,
   ValidationError,
-  isValidEntryId,
-  sha256Hex,
-  validateProposedHeader,
-  validateSectionName,
   type AppendExecutor,
   type AppendResultSummary,
   type ArchiveOptions,
@@ -51,6 +49,8 @@ import {
   type HeaderUpdateSummary,
   type PromotionProposal,
   type ProposalApproveResult,
+  type ProposalRecoverResult,
+  type ProposalRecoveryAction,
   type ProposalRejectResult,
   type ProposalSaveOptions,
   type RecoverTransactionResult,
@@ -99,9 +99,10 @@ import {
 } from "./oauth.js";
 import { OAuthStore } from "./oauth-store.js";
 import {
-  resolveProposalGenerator,
+  resolveManualProposalClient,
+  type ManualProposalGenerator,
   type PromotionLlmEnv,
-  type ProposalGenerator,
+  type PromotionProvider,
 } from "./promotion-llm.js";
 import {
   checkRateLimit,
@@ -126,7 +127,9 @@ import {
   handleSetupPage,
   handleSetupProposalApprove,
   handleSetupProposalGenerate,
+  handleSetupProposalPreview,
   handleSetupProposalPrompt,
+  handleSetupProposalRecover,
   handleSetupProposalReject,
   handleSetupProposalSave,
   handleSetupRecoveryConfig,
@@ -137,6 +140,7 @@ import {
   handleSetupTokenHash,
   renderSetupPageResponse,
   sessionExpiredResponse,
+  type PromotionLlmBinding,
   type SetupContext,
 } from "./setup.js";
 import { R2Storage } from "./r2-storage.js";
@@ -190,6 +194,9 @@ async function rethrowDoError(res: Response): Promise<never> {
   } | null;
   if (data?.error === "not_found") {
     throw new NotFoundError(data.message ?? "対象が見つかりません。");
+  }
+  if (data?.error === "snapshot_expired" || data?.error === "snapshot_mismatch") {
+    throw new ProposalSnapshotError(data.error, data.message);
   }
   if (data?.error === "proposal_stale") {
     throw new ProposalStaleError(data.message);
@@ -302,7 +309,8 @@ class DoAppendExecutor implements AppendExecutor {
       section,
       proposal,
       expectedHeaderSha256: opts?.expectedHeaderSha256,
-      onlyIfAbsent: opts?.onlyIfAbsent,
+      expectedSnapshotId: opts?.expectedSnapshotId,
+      nowMs: opts?.nowMs,
     });
     return (await res.json()) as PromotionProposal;
   }
@@ -328,6 +336,15 @@ class DoAppendExecutor implements AppendExecutor {
       ...(proposalId !== undefined ? { proposalId } : {}),
     });
     return (await res.json()) as ProposalRejectResult;
+  }
+
+  async recoverProposal(section: string, action: ProposalRecoveryAction): Promise<ProposalRecoverResult> {
+    const res = await this.post(section, {
+      op: "recoverProposal",
+      section,
+      action,
+    });
+    return (await res.json()) as ProposalRecoverResult;
   }
 
   async recover(section: string): Promise<RecoverTransactionResult> {
@@ -373,7 +390,9 @@ function routeKindForPath(pathname: string): string {
   if (pathname === "/setup/logout") return "setup_logout";
   if (pathname === "/setup/session/revoke-all") return "setup_session_revoke_all";
   if (pathname === "/setup/diagnostics") return "setup_diagnostics";
+  if (pathname === "/setup/proposals/preview") return "setup_proposal_preview";
   if (pathname === "/setup/proposals/generate") return "setup_proposal_generate";
+  if (pathname === "/setup/proposals/recover") return "setup_proposal_recover";
   if (isOwnerTransferPath(pathname)) return "owner_transfer";
   if (pathname === "/setup" || pathname.startsWith("/setup/")) return "setup_admin";
   return "unknown";
@@ -385,8 +404,19 @@ export function createWorker(deps: {
   configProvider?: ConfigProvider;
   oauthSecret: string;
   appends?: AppendExecutor;
-  proposalGenerator?: ProposalGenerator | null;
-  /** Optional background runner (Cloudflare ExecutionContext.waitUntil in production). */
+  /** Worker env secrets/vars for owner-initiated manual proposal generation (resolved per call). */
+  promotionEnv?: PromotionLlmEnv;
+  /** Optional custom fetch implementation for manual proposal generation (tests). */
+  promotionFetch?: typeof globalThis.fetch;
+  /** Optional timeout override in ms for manual proposal generation (default 30s). */
+  promotionTimeoutMs?: number;
+  /** Optional input byte cap override for manual proposal generation (default 128KiB). */
+  promotionMaxInputBytes?: number;
+  /** Optional response byte cap override for manual proposal generation (default 1MiB). */
+  promotionMaxResponseBytes?: number;
+  /** Optional pre-built manual proposal generator (tests / smoke harness). */
+  proposalGenerator?: ManualProposalGenerator | null;
+  /** Optional background runner (used only for expired OAuth auth-code cleanup; NEVER for external LLM calls). */
   scheduleBackground?: (task: Promise<unknown>) => void;
   /** Cloudflare Workers Rate Limiting bindings (spec §3.J). */
   rateLimiters?: RateLimiterBindings;
@@ -405,9 +435,39 @@ export function createWorker(deps: {
     deps.appends ??
     new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
   const proposals = new ProposalStore(deps.storage);
+  const snapshots = new ProposalSnapshotStore(deps.storage);
   const nowFn = deps.now ?? (() => Date.now());
   const oauthStore = deps.oauthStore ?? new OAuthStore(deps.storage, { now: nowFn });
   const warnedMissingBindings = new Set<string>();
+
+  const resolvePromotionLlm = async (): Promise<PromotionLlmBinding> => {
+    if (deps.promotionEnv) {
+      return resolveManualProposalClient(deps.promotionEnv, {
+        fetchImpl: deps.promotionFetch,
+        timeoutMs: deps.promotionTimeoutMs,
+        maxInputBytes: deps.promotionMaxInputBytes,
+        maxResponseBytes: deps.promotionMaxResponseBytes,
+      });
+    }
+    if (deps.proposalGenerator) {
+      const gen = deps.proposalGenerator;
+      return {
+        resolution: {
+          status: "ready",
+          provider: gen.provider as PromotionProvider,
+          model: gen.model,
+          baseUrl: gen.baseUrl,
+          fingerprint: gen.destinationFingerprint,
+          configuredProviders: [gen.provider as PromotionProvider],
+        },
+        client: gen,
+      };
+    }
+    return {
+      resolution: { status: "unconfigured", configuredProviders: [] },
+      client: null,
+    };
+  };
 
   const scopedLogger: StructuredLogger = (entry) => {
     if (entry.event === "rate_limit_binding_missing" && entry.bindingName) {
@@ -456,8 +516,11 @@ export function createWorker(deps: {
         appends,
         storage: deps.storage,
         proposals,
-        proposalGenerator: deps.proposalGenerator ?? null,
+        snapshots,
+        resolvePromotionLlm,
         requestId,
+        now: nowFn,
+        logger: scopedLogger,
       },
     };
   }
@@ -694,22 +757,14 @@ export function createWorker(deps: {
 
     let method: string | null = null;
     let toolName: string | null = null;
-    let toolSection: string | null = null;
     if (typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody)) {
       const probe = parsedBody as {
         method?: unknown;
-        params?: { name?: unknown; arguments?: { section?: unknown } };
+        params?: { name?: unknown };
       };
       if (typeof probe.method === "string") method = probe.method;
       if (method === "tools/call" && probe.params && typeof probe.params === "object") {
         if (typeof probe.params.name === "string") toolName = probe.params.name;
-        if (
-          probe.params.arguments &&
-          typeof probe.params.arguments === "object" &&
-          typeof probe.params.arguments.section === "string"
-        ) {
-          toolSection = probe.params.arguments.section;
-        }
       }
     }
 
@@ -735,57 +790,7 @@ export function createWorker(deps: {
     ) {
       await provider.status.recordSeen(identity.id);
     }
-    // Existing legacy background draft path (scheduled for removal in Stage 8 / E;
-    // kept untouched in scope here except enforcing blocklist on drafted headers).
-    if (
-      res.status === 200 &&
-      method === "tools/call" &&
-      toolName === "remember" &&
-      toolSection &&
-      toolSection !== "inbox" &&
-      deps.proposalGenerator &&
-      deps.scheduleBackground
-    ) {
-      const section = toolSection;
-      const generator = deps.proposalGenerator;
-      deps.scheduleBackground(
-        (async () => {
-          try {
-            validateSectionName(section);
-            const threshold = Math.max(10, Math.floor(ctx.config.archive.maxEntries * 0.5));
-            const { formatVersion, header, entries } = await ctx.service.sectionFile(section);
-            if (formatVersion !== 2) return;
-            if (entries.length < threshold) return;
-            if (await proposals.get(section)) return;
-            const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
-            if (sourceEntryIds.length !== entries.length) return;
-            const draft = await generator.generate({ section, header, entries });
-            const validatedHeader = validateProposedHeader(draft.proposedHeader);
-            ctx.service.assertCleanText(validatedHeader);
-            if (await proposals.get(section)) return;
-            const proposal: PromotionProposal = {
-              schemaVersion: 2,
-              status: "pending",
-              id: crypto.randomUUID(),
-              section,
-              createdAt: new Date().toISOString(),
-              ...draft,
-              proposedHeader: validatedHeader,
-              baseHeader: header,
-              baseHeaderSha256: await sha256Hex(header),
-              sourceEntryCount: entries.length,
-              sourceEntryIds,
-            };
-            await appends.saveProposal(section, proposal, {
-              expectedHeaderSha256: proposal.baseHeaderSha256,
-              onlyIfAbsent: true,
-            });
-          } catch {
-            // best-effort background draft; never impacts MCP callers
-          }
-        })(),
-      );
-    }
+    // Spec §3.E: No automatic external LLM calls are ever triggered from MCP traffic.
     return res;
   }
 
@@ -992,7 +997,7 @@ export function createWorker(deps: {
         request,
         provider,
         deps.storage,
-        deps.proposalGenerator,
+        resolvePromotionLlm,
         deps.rateLimiters,
         requestId,
         oauthStore,
@@ -1310,11 +1315,13 @@ export function createWorker(deps: {
       "/setup/revoke": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/blocktest": { method: "POST", maxBytes: BODY_LIMITS.blocktest, bucket: "mcp" },
       "/setup/header": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
+      "/setup/proposals/preview": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/proposals/prompt": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/proposals/generate": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "expensive" },
       "/setup/proposals": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
       "/setup/proposals/approve": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
       "/setup/proposals/reject": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/proposals/recover": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/export": { method: "GET", bucket: "expensive" },
       "/export": { method: "GET", bucket: "expensive" },
     };
@@ -1398,6 +1405,8 @@ export function createWorker(deps: {
           return await handleSetupBlocktest(request, setupCtx);
         case "/setup/header":
           return await handleSetupHeader(request, setupCtx);
+        case "/setup/proposals/preview":
+          return await handleSetupProposalPreview(request, setupCtx);
         case "/setup/proposals/prompt":
           return await handleSetupProposalPrompt(request, setupCtx);
         case "/setup/proposals/generate":
@@ -1408,6 +1417,8 @@ export function createWorker(deps: {
           return await handleSetupProposalApprove(request, setupCtx);
         case "/setup/proposals/reject":
           return await handleSetupProposalReject(request, setupCtx);
+        case "/setup/proposals/recover":
+          return await handleSetupProposalRecover(request, setupCtx);
         case "/setup/export":
           return await handleSetupExport(request, setupCtx);
       }
@@ -1497,7 +1508,7 @@ export default {
       configProvider: provider,
       oauthSecret: env.CTXBASE_OAUTH_SECRET,
       appends,
-      proposalGenerator: resolveProposalGenerator(env),
+      promotionEnv: env,
       scheduleBackground: execCtx ? (task) => execCtx.waitUntil(task) : undefined,
       rateLimiters: {
         PUBLIC_RATE_LIMITER: env.PUBLIC_RATE_LIMITER,
