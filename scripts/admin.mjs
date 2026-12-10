@@ -24,6 +24,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 コマンド:
   npm run admin -- status
   npm run admin -- diagnostics
+  npm run admin -- recovery transactions [<欄名>]
   npm run admin -- inbox
   npm run admin -- recent [<欄名>]
   npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
@@ -224,11 +225,48 @@ if (cmd === "status") {
       console.log(`  - ${h.operationId} (${h.savedAt ?? "日時不明"})`);
     }
   }
+  if (Array.isArray(diag.pendingTransactions) && diag.pendingTransactions.length > 0) {
+    console.log(`\n[未完了のトランザクション] ${diag.pendingTransactions.length} 件`);
+    for (const tx of diag.pendingTransactions) {
+      if (tx.valid) {
+        console.log(
+          `  - ${tx.section}: ${tx.type} (op=${tx.operationId}, archives=${tx.archiveMoveCount}, createdAt=${tx.createdAt})`,
+        );
+      } else {
+        console.log(`  - ${tx.key} [破損]: ${tx.error ?? "解析不可"}`);
+      }
+    }
+  }
   if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
     console.log("\n[復旧手順]");
     for (const step of diag.recoverySteps) {
       console.log(`  - ${step}`);
     }
+  }
+} else if (cmd === "recovery") {
+  const sub = args.shift();
+  if (sub === "transactions") {
+    const section = args.shift();
+    const res = await callSetup(
+      "/setup/recovery/transactions",
+      "POST",
+      section ? { section } : {},
+    );
+    const items = res.results || [];
+    if (items.length === 0) {
+      console.log("未完了のトランザクションはありませんでした。");
+    } else {
+      for (const item of items) {
+        const label = item.section ?? item.key;
+        console.log(
+          `  - ${label}: ${item.status}${item.operationId ? ` (op=${item.operationId})` : ""}${item.message ? ` — ${item.message}` : ""}`,
+        );
+      }
+    }
+    console.log(`残存トランザクション: ${res.remainingCount ?? 0} 件`);
+  } else {
+    console.error("使い方: npm run admin -- recovery transactions [<欄名>]");
+    process.exit(1);
   }
 } else if (cmd === "inbox") {
   const exp = await callSetup("/export");
@@ -569,8 +607,18 @@ if (cmd === "status") {
       process.exit(1);
     }
     const header = readFileSync(filePath, "utf8");
-    const res = await callSetup("/setup/header", "POST", { section, header });
-    console.log(`${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount || 0} 件）。`);
+    const st = await callSetup("/setup/status");
+    const sec = (st.sections || []).find((s) => s.name === section);
+    const expectedHeaderSha256 =
+      sec && typeof sec.headerSha256 === "string" ? sec.headerSha256 : sha256Hex("");
+    const res = await callSetup("/setup/header", "POST", {
+      section,
+      header,
+      expectedHeaderSha256,
+    });
+    console.log(
+      `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount || 0} 件${res.operationId ? `, op=${res.operationId}` : ""}）。`,
+    );
   } else {
     console.error(`不明な header サブコマンドです: ${sub ?? ""}`);
     process.exit(1);

@@ -345,3 +345,148 @@ test(
     }
   },
 );
+
+test(
+  "real workerd runtime: SectionAppender DO serializes concurrent remembers with rotation, enforces expectedHeaderSha256, records header history, and exposes transaction diagnostics/recovery",
+  { timeout: 60_000 },
+  async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-tx-"));
+    const ownerHeaders = {
+      authorization: `Bearer ${OWNER_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const mcpHeaders = {
+      authorization: `Bearer ${ALICE_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const worker = await unstable_dev("src/worker/index.ts", {
+      config: "wrangler.toml",
+      experimental: { disableExperimentalWarning: true },
+      logLevel: "error",
+      persistTo: stateDir,
+      vars: {
+        CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
+        CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
+      },
+    });
+    try {
+      await seedAgentAndEntry(worker, ownerHeaders);
+
+      // Lower archive threshold (maxEntries: 10, keepEntries: 3) via /setup/config so 12 remembers force rotation in real DO + R2
+      const stRes = await worker.fetch("/setup/status?lite=1", { headers: ownerHeaders });
+      const stJson = (await stRes.json()) as { configVersion: string | null };
+      const cfgRes = await worker.fetch("/setup/config?lite=1", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          expectedConfigVersion: stJson.configVersion,
+          archive: { thresholdBytes: 16 * 1024, maxEntries: 10, keepEntries: 3 },
+        }),
+      });
+      assert.equal(cfgRes.status, 200);
+
+      // Fire 12 concurrent remembers to the same section through real SectionAppender DO
+      const rememberResults = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          worker
+            .fetch("/mcp/alice", {
+              method: "POST",
+              headers: mcpHeaders,
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 100 + i,
+                method: "tools/call",
+                params: {
+                  name: "remember",
+                  arguments: { section: "shared", text: `workerd同時追記マーカー_${String(i).padStart(2, "0")}` },
+                },
+              }),
+            })
+            .then((r) => r.json() as Promise<{ result?: { isError?: boolean; content?: { text: string }[] } }>),
+        ),
+      );
+      for (const r of rememberResults) {
+        assert.equal(r.result?.isError, false);
+        assert.ok((r.result?.content?.[0]?.text ?? "").includes("op: "), "remember must include operationId");
+      }
+
+      // Search must find all 12 concurrent entries (current + archive) with zero loss and zero duplication
+      const searchRes = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 200,
+          method: "tools/call",
+          params: { name: "search", arguments: { query: "workerd同時追記マーカー_" } },
+        }),
+      });
+      assert.equal(searchRes.status, 200);
+      const searchJson = (await searchRes.json()) as { result?: { isError?: boolean; content?: { text: string }[] } };
+      const searchText = searchJson.result?.content?.[0]?.text ?? "";
+      assert.ok(searchText.startsWith("読める範囲で12件中12件を表示しています。"), searchText);
+
+      // Direct header update without expectedHeaderSha256 -> 400; with wrong hash -> 409; with current hash -> 200
+      const noHash = await worker.fetch("/setup/header", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "shared", header: "# shared\n\nハッシュ無し" }),
+      });
+      assert.equal(noHash.status, 400);
+
+      const badHash = await worker.fetch("/setup/header", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          section: "shared",
+          header: "# shared\n\n古いハッシュ",
+          expectedHeaderSha256: "0".repeat(64),
+        }),
+      });
+      assert.equal(badHash.status, 409);
+
+      const fullStatus = (await (await worker.fetch("/setup/status", { headers: ownerHeaders })).json()) as {
+        sections: Array<{ name: string; headerSha256: string }>;
+      };
+      const sharedSha = fullStatus.sections.find((s) => s.name === "shared")?.headerSha256;
+      assert.ok(typeof sharedSha === "string" && sharedSha.length === 64);
+
+      const okHeader = await worker.fetch("/setup/header", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          section: "shared",
+          header: "# shared\n\nworkerd検証済みヘッダー",
+          expectedHeaderSha256: sharedSha,
+        }),
+      });
+      assert.equal(okHeader.status, 200);
+      const okHeaderJson = (await okHeader.json()) as { operationId?: string };
+      assert.ok(typeof okHeaderJson.operationId === "string" && okHeaderJson.operationId.length > 0);
+
+      // Diagnostics shows 0 pending journals and >=1 header history entry
+      const diagRes = await worker.fetch("/setup/diagnostics", { headers: ownerHeaders });
+      assert.equal(diagRes.status, 200);
+      const diagJson = (await diagRes.json()) as {
+        pendingTransactionCount: number;
+        storageSummary: { headerHistoryCount: number };
+      };
+      assert.equal(diagJson.pendingTransactionCount, 0);
+      assert.ok(diagJson.storageSummary.headerHistoryCount >= 1);
+
+      // Recovery transactions endpoint works cleanly via real DO
+      const recRes = await worker.fetch("/setup/recovery/transactions", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ section: "shared" }),
+      });
+      assert.equal(recRes.status, 200);
+      const recJson = (await recRes.json()) as { ok: boolean; results: Array<{ status: string }> };
+      assert.equal(recJson.ok, true);
+      assert.equal(recJson.results[0]?.status, "noop");
+    } finally {
+      await worker.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  },
+);

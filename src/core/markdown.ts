@@ -414,6 +414,8 @@ export function byteLength(text: string): number {
 
 export interface AppendResult {
   nextCurrent: string;
+  /** Fixed header text of the section (default header when creating a new file). */
+  header: string;
   /** v2 Markdown chunk of moved entries, or null when no rotation happened. */
   archiveChunk: string | null;
   /** Entries moved out of the current file to archive, oldest first. */
@@ -462,6 +464,7 @@ export function applyAppend(
   if (!overBytes && !overCount) {
     return {
       nextCurrent: content,
+      header: parsed.header,
       archiveChunk: null,
       movedEntries: [],
       keptEntries: entries,
@@ -471,6 +474,7 @@ export function applyAppend(
   if (entries.length <= opts.keepEntries) {
     return {
       nextCurrent: content,
+      header: parsed.header,
       archiveChunk: null,
       movedEntries: [],
       keptEntries: entries,
@@ -483,6 +487,7 @@ export function applyAppend(
   const archiveChunk = renderFile("", moved);
   return {
     nextCurrent: content,
+    header: parsed.header,
     archiveChunk,
     movedEntries: moved,
     keptEntries: kept,
@@ -497,7 +502,11 @@ export interface EntryFingerprint {
 
 export interface HeaderUpdateResult {
   nextCurrent: string;
+  /** Fixed header text before this update (empty string when the file did not exist). */
+  previousHeader: string;
   /** Entries moved out of the current file to archive, oldest first. */
+  movedEntries: Entry[];
+  /** Entries moved out of the current file to archive (alias of movedEntries). */
   archivedEntries: Entry[];
   /** Newer entries preserved in the current file (empty unless coveredEntryIds was specified). */
   keptEntries: Entry[];
@@ -536,6 +545,8 @@ export function applyHeaderUpdate(
   if (!opts?.coveredEntryIds) {
     return {
       nextCurrent: renderFile(normalizedHeader, []),
+      previousHeader: parsed.header,
+      movedEntries: parsed.entries,
       archivedEntries: parsed.entries,
       keptEntries: [],
     };
@@ -552,6 +563,8 @@ export function applyHeaderUpdate(
   }
   return {
     nextCurrent: renderFile(normalizedHeader, keptEntries),
+    previousHeader: parsed.header,
+    movedEntries: archivedEntries,
     archivedEntries,
     keptEntries,
   };

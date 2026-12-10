@@ -322,6 +322,9 @@ test("search bounds concurrent storage.get calls to at most 8 in flight", async 
     put: (k, v) => inner.put(k, v),
     delete: (k) => inner.delete(k),
     list: (p) => inner.list(p),
+    listDetailed: (p) => inner.listDetailed(p),
+    getVersioned: (k) => inner.getVersioned(k),
+    putVersioned: (k, v, ver) => inner.putVersioned(k, v, ver),
   };
 
   const sectionNames = Array.from({ length: 15 }, (_, i) => `sec-${String(i).padStart(2, "0")}`);

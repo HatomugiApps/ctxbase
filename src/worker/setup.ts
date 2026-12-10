@@ -49,19 +49,26 @@ import {
   MIN_BLOCK_LITERAL_CHARS,
   MIN_ENTRY_CHARS,
   MigrationRequiredError,
+  NotFoundError,
+  ProposalStaleError,
   ProposalStore,
   ReservedStructureError,
   SYSTEM_CONFIG_KEY,
+  SYSTEM_HEADER_HISTORY_PREFIX,
+  SYSTEM_TRANSACTIONS_PREFIX,
+  StorageUnavailableError,
+  TransactionConflictError,
+  TransactionInvalidError,
   VERSION,
   ValidationError,
   agentSectionOwner,
   buildPromotionPrompt,
   classifyArchiveKeys,
   emptySystemConfigV2,
+  inspectPendingTransactions,
   isInbox,
   isOnboardingCompleted,
   isReservedAgentId,
-  isV2Proposal,
   isValidAgentId,
   isValidEntryId,
   literalPattern,
@@ -69,13 +76,16 @@ import {
   parseCurrentSectionKey,
   parseFile,
   parseProposalOutput,
+  parseTransactionKey,
   sectionKey,
   sha256Hex,
+  transactionKey,
   validateHeaderText,
   validateProposedHeader,
   validateProposalDraftObject,
   validateSectionName,
   validateSystemConfigV2,
+  type AppendExecutor,
   type Entry,
   type FormatVersion,
   type MemoryService,
@@ -105,6 +115,8 @@ export interface SetupContext {
   provider: ConfigProvider;
   snapshot: ConfigSnapshot;
   service: MemoryService;
+  appends: AppendExecutor;
+  storage: StoragePort;
   proposals: ProposalStore;
   proposalGenerator?: ProposalGenerator | null;
 }
@@ -234,6 +246,12 @@ function formatErrorPayload(err: DataFormatError) {
 }
 
 function mapSetupError(err: unknown): Response | null {
+  if (err instanceof NotFoundError) {
+    return Response.json({ error: err.code, message: err.message }, { status: 404 });
+  }
+  if (err instanceof ProposalStaleError) {
+    return Response.json({ error: err.code, message: err.message }, { status: 409 });
+  }
   if (err instanceof ReservedStructureError) {
     return Response.json(
       { error: err.code, reason: err.reason, message: err.message },
@@ -269,6 +287,43 @@ function mapSetupError(err: unknown): Response | null {
       { status: err.source === "input" ? 400 : 503 },
     );
   }
+  if (err instanceof TransactionConflictError) {
+    return Response.json(
+      {
+        error: err.code,
+        message: err.message,
+        section: err.section,
+        operationId: err.operationId,
+        conflictKey: err.conflictKey,
+        reason: err.reason ?? null,
+      },
+      { status: 409 },
+    );
+  }
+  if (err instanceof TransactionInvalidError) {
+    return Response.json(
+      {
+        error: err.code,
+        message: err.message,
+        section: err.section,
+        key: err.key,
+        reason: err.reason ?? null,
+      },
+      { status: 503 },
+    );
+  }
+  if (err instanceof StorageUnavailableError) {
+    return Response.json(
+      {
+        error: err.code,
+        message: err.message,
+        hasPendingJournal: err.hasPendingJournal,
+        section: err.section ?? null,
+        operationId: err.operationId ?? null,
+      },
+      { status: 503 },
+    );
+  }
   if (err instanceof ConflictError) {
     return Response.json({ error: err.code, message: err.message }, { status: 409 });
   }
@@ -281,6 +336,34 @@ function mapSetupError(err: unknown): Response | null {
   return null;
 }
 
+function transactionErrorPayload(
+  err: TransactionConflictError | TransactionInvalidError | StorageUnavailableError,
+) {
+  if (err instanceof TransactionConflictError) {
+    return {
+      code: err.code,
+      operationId: err.operationId,
+      conflictKey: err.conflictKey,
+      reason: err.reason ?? null,
+      message: err.message,
+    };
+  }
+  if (err instanceof TransactionInvalidError) {
+    return {
+      code: err.code,
+      key: err.key,
+      reason: err.reason ?? null,
+      message: err.message,
+    };
+  }
+  return {
+    code: err.code,
+    hasPendingJournal: err.hasPendingJournal,
+    operationId: err.operationId ?? null,
+    message: err.message,
+  };
+}
+
 export async function buildStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig | SystemConfigV2,
@@ -290,12 +373,19 @@ export async function buildStatus(
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
-  const [system, status, spaceKeys, proposals] = await Promise.all([
+  const [system, status, spaceKeys, proposals, txKeys] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     preloadedSpaceKeys ? Promise.resolve(preloadedSpaceKeys) : ctx.service.listSpaceKeys(),
     preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.list(),
+    ctx.storage.list(SYSTEM_TRANSACTIONS_PREFIX),
   ]);
+
+  const pendingSections = new Set<string>();
+  for (const k of txKeys) {
+    const sec = parseTransactionKey(k);
+    if (sec !== null) pendingSections.add(sec);
+  }
 
   const currentSections: string[] = [];
   for (const k of spaceKeys) {
@@ -311,11 +401,21 @@ export async function buildStatus(
     archiveCountBySection.set(arch.section, (archiveCountBySection.get(arch.section) ?? 0) + 1);
   }
 
+  const sectionsToRead = new Set<string>([...currentSections, ...pendingSections]);
   const fileEntries = await Promise.all(
-    currentSections.map(async (name) => {
+    [...sectionsToRead].sort().map(async (name) => {
       try {
-        const parsed = await ctx.service.sectionFile(name);
-        return [name, { ...parsed, formatError: null as ReturnType<typeof formatErrorPayload> | null }] as const;
+        const parsed = await ctx.service.sectionFile(name, {
+          skipPendingCheck: !pendingSections.has(name),
+        });
+        return [
+          name,
+          {
+            ...parsed,
+            formatError: null as ReturnType<typeof formatErrorPayload> | null,
+            transactionError: null as ReturnType<typeof transactionErrorPayload> | null,
+          },
+        ] as const;
       } catch (err) {
         if (err instanceof DataFormatError) {
           return [
@@ -325,6 +425,23 @@ export async function buildStatus(
               header: "",
               entries: [] as Entry[],
               formatError: formatErrorPayload(err),
+              transactionError: null as ReturnType<typeof transactionErrorPayload> | null,
+            },
+          ] as const;
+        }
+        if (
+          err instanceof TransactionConflictError ||
+          err instanceof TransactionInvalidError ||
+          err instanceof StorageUnavailableError
+        ) {
+          return [
+            name,
+            {
+              formatVersion: 2 as FormatVersion,
+              header: "",
+              entries: [] as Entry[],
+              formatError: null as ReturnType<typeof formatErrorPayload> | null,
+              transactionError: transactionErrorPayload(err),
             },
           ] as const;
         }
@@ -340,9 +457,11 @@ export async function buildStatus(
     ...system.knownSections,
     ...currentSections,
     ...archiveCountBySection.keys(),
+    ...pendingSections,
   ]);
   for (const a of system.agents) sectionNames.add(`agent-${a.id}`);
 
+  const emptyHeaderSha = await sha256Hex("");
   const sections = [];
   for (const name of [...sectionNames].sort()) {
     const file = fileByName.get(name) ?? {
@@ -350,11 +469,13 @@ export async function buildStatus(
       header: "",
       entries: [] as Entry[],
       formatError: null,
+      transactionError: null,
     };
-    const { header, entries, formatVersion, formatError } = file;
+    const { header, entries, formatVersion, formatError, transactionError } = file;
+    const headerSha256 = header.length === 0 ? emptyHeaderSha : await sha256Hex(header);
     const kind = name === "inbox" ? "inbox" : name.startsWith("agent-") ? "agent" : "normal";
     const archiveCount = archiveCountBySection.get(name) ?? 0;
-    const hasCurrent = currentSet.has(name);
+    const hasCurrent = currentSet.has(name) || (pendingSections.has(name) && !transactionError && (header.length > 0 || entries.length > 0));
     sections.push({
       name,
       kind,
@@ -362,7 +483,9 @@ export async function buildStatus(
       exists: hasCurrent || archiveCount > 0,
       formatVersion: hasCurrent ? formatVersion : 2,
       ...(formatError ? { formatError } : {}),
+      ...(transactionError ? { transactionError } : {}),
       header,
+      headerSha256,
       entryCount: entries.length,
       archiveCount,
       recent: entries
@@ -414,11 +537,43 @@ export async function buildStatus(
   };
 }
 
-export async function buildPreviewResponse(storage: StoragePort, preview: string): Promise<Response> {
+export async function buildPreviewResponse(
+  storage: StoragePort,
+  preview: string,
+  appends?: AppendExecutor,
+): Promise<Response> {
   try {
     validateSectionName(preview);
   } catch {
     return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
+  }
+  if (appends) {
+    const pendingRaw = await storage.get(transactionKey(preview));
+    if (pendingRaw !== null) {
+      try {
+        await appends.recover(preview);
+      } catch (err) {
+        if (
+          err instanceof TransactionConflictError ||
+          err instanceof TransactionInvalidError ||
+          err instanceof StorageUnavailableError
+        ) {
+          return Response.json(
+            {
+              error: err.code,
+              message: err.message,
+              ...(err instanceof TransactionConflictError
+                ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+                : {}),
+              ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+              ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+            },
+            { status: 503 },
+          );
+        }
+        throw err;
+      }
+    }
   }
   const key = sectionKey(preview);
   const raw = await storage.get(key);
@@ -435,6 +590,7 @@ export async function buildPreviewResponse(storage: StoragePort, preview: string
       throw err;
     }
   }
+  const headerSha256 = await sha256Hex(header);
   const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
   return Response.json({
     preview: {
@@ -443,6 +599,7 @@ export async function buildPreviewResponse(storage: StoragePort, preview: string
       ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
       exists: raw !== null,
       header,
+      headerSha256,
       entryCount: entries.length,
       recent: entries
         .slice(-10)
@@ -473,11 +630,30 @@ export async function handleSetupStatus(
       header = parsed.header;
       entries = parsed.entries;
     } catch (err) {
+      if (
+        err instanceof TransactionConflictError ||
+        err instanceof TransactionInvalidError ||
+        err instanceof StorageUnavailableError
+      ) {
+        return Response.json(
+          {
+            error: err.code,
+            message: err.message,
+            ...(err instanceof TransactionConflictError
+              ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+              : {}),
+            ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+            ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+          },
+          { status: 503 },
+        );
+      }
       if (err instanceof DataFormatError) {
         return mapSetupError(err) as Response;
       }
       return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
     }
+    const headerSha256 = await sha256Hex(header);
     const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
     return Response.json({
       preview: {
@@ -486,6 +662,7 @@ export async function handleSetupStatus(
         ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
         exists: header.length > 0 || entries.length > 0,
         header,
+        headerSha256,
         entryCount: entries.length,
         recent: entries
           .slice(-10)
@@ -1030,11 +1207,23 @@ export async function handleSetupBlocktest(request: Request, ctx: SetupContext):
   return Response.json({ matched: blocklist.check(body.text) });
 }
 
+const HEADER_SHA256_RE = /^[0-9a-f]{64}$/;
+
 export async function handleSetupHeader(request: Request, ctx: SetupContext): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const body = await readJsonBody(request);
   if (!body || typeof body.section !== "string" || typeof body.header !== "string") {
     return Response.json({ error: "invalid_argument", message: "section と header（文字列）を指定してください。" }, { status: 400 });
+  }
+  if (typeof body.expectedHeaderSha256 !== "string" || !HEADER_SHA256_RE.test(body.expectedHeaderSha256)) {
+    return Response.json(
+      {
+        error: "invalid_argument",
+        message:
+          "expectedHeaderSha256（現在の冒頭のまとめの SHA-256 16進数64文字）を指定してください。",
+      },
+      { status: 400 },
+    );
   }
   try {
     validateSectionName(body.section);
@@ -1057,16 +1246,20 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
     throw err;
   }
   let archivedCount: number;
+  let operationId: string;
   try {
-    const res = await ctx.service.updateSectionHeader(body.section, normalizedHeader);
+    const res = await ctx.service.updateSectionHeader(body.section, normalizedHeader, {
+      expectedHeaderSha256: body.expectedHeaderSha256,
+    });
     archivedCount = res.archivedCount;
+    operationId = res.operationId;
   } catch (err) {
     const mapped = mapSetupError(err);
     if (mapped) return mapped;
     throw err;
   }
   const status = await buildStatus(ctx);
-  return Response.json({ ...status, updatedSection: body.section, archivedCount });
+  return Response.json({ ...status, updatedSection: body.section, archivedCount, operationId });
 }
 
 // --- Promotion proposals (stage 4: AI draft -> owner approve/reject) -------
@@ -1172,9 +1365,20 @@ export async function handleSetupProposalGenerate(
     sourceEntryCount: entries.length,
     sourceEntryIds,
   };
-  await ctx.proposals.save(proposal);
+  let savedProposal: PromotionProposal;
+  try {
+    // External LLM call ran outside the DO; final persistence runs inside the section DO
+    // so header hash and covered entries are re-verified and serialized with approvals/rejects.
+    savedProposal = await ctx.appends.saveProposal(section, proposal, {
+      expectedHeaderSha256: proposal.baseHeaderSha256,
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
+  }
   const status = await buildStatus(ctx);
-  return Response.json({ ...status, proposal });
+  return Response.json({ ...status, proposal: savedProposal });
 }
 
 export async function handleSetupProposalSave(
@@ -1237,9 +1441,18 @@ export async function handleSetupProposalSave(
     sourceEntryCount: entries.length,
     sourceEntryIds,
   };
-  await ctx.proposals.save(proposal);
+  let savedProposal: PromotionProposal;
+  try {
+    savedProposal = await ctx.appends.saveProposal(section, proposal, {
+      expectedHeaderSha256: proposal.baseHeaderSha256,
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
+  }
   const status = await buildStatus(ctx);
-  return Response.json({ ...status, proposal });
+  return Response.json({ ...status, proposal: savedProposal });
 }
 
 export async function handleSetupProposalApprove(
@@ -1254,65 +1467,33 @@ export async function handleSetupProposalApprove(
   if (!proposalId) {
     return Response.json({ error: "invalid_argument", message: "proposalId を指定してください。" }, { status: 400 });
   }
-  const proposal = await ctx.proposals.get(section);
-  if (!proposal) {
-    return Response.json({ error: "not_found", message: "確認待ちのまとめ案が見つかりません。" }, { status: 404 });
+  const finalHeaderOpt = typeof body?.header === "string" ? body.header : undefined;
+  let validatedHeaderOpt: string | undefined;
+  if (finalHeaderOpt !== undefined) {
+    try {
+      validatedHeaderOpt = validateProposedHeader(finalHeaderOpt);
+    } catch (err) {
+      const mapped = mapSetupError(err);
+      if (mapped) return mapped;
+      return Response.json({ error: "invalid_argument", message: "header が不正です。" }, { status: 400 });
+    }
   }
-  if (proposal.id !== proposalId) {
-    return Response.json(
-      { error: "conflict", message: "まとめ案が更新されています。画面を更新して最新の案を確認してください。" },
-      { status: 409 },
-    );
-  }
-  if (proposal.status === "stale") {
-    return Response.json(
-      {
-        error: "proposal_stale",
-        message: "このまとめ案は対象エントリを特定できないため承認できません。破棄して作り直してください。",
-      },
-      { status: 409 },
-    );
-  }
-  if (!isV2Proposal(proposal)) {
-    return mapSetupError(
-      new MigrationRequiredError(
-        section,
-        undefined,
-        "旧形式のまとめ案はデータ移行が完了するまで承認できません。",
-      ),
-    ) as Response;
-  }
-  const finalHeaderRaw = typeof body?.header === "string" ? body.header : proposal.proposedHeader;
-  let finalHeader: string;
+  let res;
   try {
-    finalHeader = validateProposedHeader(finalHeaderRaw);
-  } catch (err) {
-    const mapped = mapSetupError(err);
-    if (mapped) return mapped;
-    return Response.json({ error: "invalid_argument", message: "header が不正です。" }, { status: 400 });
-  }
-  let archivedCount: number;
-  let keptCount: number;
-  try {
-    const res = await ctx.service.updateSectionHeader(section, finalHeader, {
-      expectedHeaderSha256: proposal.baseHeaderSha256,
-      coveredEntryIds: proposal.sourceEntryIds,
-    });
-    archivedCount = res.archivedCount;
-    keptCount = res.keptCount;
+    res = await ctx.appends.approveProposal(section, proposalId, validatedHeaderOpt);
   } catch (err) {
     const mapped = mapSetupError(err);
     if (mapped) return mapped;
     throw err;
   }
-  await ctx.proposals.delete(section);
   const status = await buildStatus(ctx);
   return Response.json({
     ...status,
     approvedSection: section,
-    proposalId: proposal.id,
-    archivedCount,
-    keptCount,
+    proposalId: res.proposalId,
+    archivedCount: res.archivedCount,
+    keptCount: res.keptCount,
+    operationId: res.operationId,
   });
 }
 
@@ -1324,19 +1505,18 @@ export async function handleSetupProposalReject(
   const body = await readJsonBody(request);
   const section = parseSectionField(body);
   if (section instanceof Response) return section;
-  const proposal = await ctx.proposals.get(section);
-  if (!proposal) {
-    return Response.json({ error: "破棄するまとめ案が見つかりません。" }, { status: 404 });
+  const proposalId =
+    typeof body?.proposalId === "string" && body.proposalId.trim() ? body.proposalId.trim() : undefined;
+  let res;
+  try {
+    res = await ctx.appends.rejectProposal(section, proposalId);
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
   }
-  if (typeof body?.proposalId === "string" && body.proposalId.trim() && proposal.id !== body.proposalId.trim()) {
-    return Response.json(
-      { error: "まとめ案が更新されています。画面を更新して最新の案を確認してください。" },
-      { status: 409 },
-    );
-  }
-  await ctx.proposals.delete(section);
   const status = await buildStatus(ctx);
-  return Response.json({ ...status, rejectedSection: section, proposalId: proposal.id });
+  return Response.json({ ...status, rejectedSection: section, proposalId: res.proposalId });
 }
 
 export async function handleSetupExport(request: Request, ctx: SetupContext): Promise<Response> {
@@ -1403,10 +1583,12 @@ export async function handleSetupDiagnostics(
     return unauthorized();
   }
 
-  const [snapshot, configHistory, spaceKeys] = await Promise.all([
+  const [snapshot, configHistory, spaceKeys, pendingTransactions, headerHistoryKeys] = await Promise.all([
     provider.getSnapshot(true),
     provider.store.listConfigHistory(),
     storage.list("spaces/"),
+    inspectPendingTransactions(storage),
+    storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
   ]);
 
   const currentSections: string[] = [];
@@ -1451,6 +1633,19 @@ export async function handleSetupDiagnostics(
     );
   }
 
+  const validPending = pendingTransactions.filter((t) => t.valid);
+  const invalidPending = pendingTransactions.filter((t) => !t.valid);
+  if (validPending.length > 0) {
+    recoverySteps.push(
+      `未完了のトランザクションジャーナルが ${validPending.length} 件あります（対象欄: ${validPending.map((t) => t.section).join(", ")}）。POST /setup/recovery/transactions（または npm run admin -- recovery transactions）で roll-forward 復旧を実行してください。`,
+    );
+  }
+  for (const inv of invalidPending) {
+    recoverySteps.push(
+      `破損したトランザクションジャーナル（${inv.key}）があります。自動削除は行っていません。バックアップを取得した上で手作業で確認してください。`,
+    );
+  }
+
   return Response.json({
     version: VERSION,
     configState: snapshot.state,
@@ -1460,12 +1655,15 @@ export async function handleSetupDiagnostics(
     configTarget,
     configIssues: snapshot.error?.issues ?? [],
     configHistory,
+    pendingTransactionCount: pendingTransactions.length,
+    pendingTransactions,
     storageSummary: {
       currentSectionCount: currentSections.length,
       currentSections: currentSections.sort(),
       archiveFileCount,
       invalidArchiveKeyCount: archiveScan.invalid.length,
       invalidArchiveKeys: archiveScan.invalid,
+      headerHistoryCount: headerHistoryKeys.length,
     },
     promotionLlm: {
       configured: Boolean(proposalGenerator),
@@ -1473,6 +1671,173 @@ export async function handleSetupDiagnostics(
     },
     recoverySteps,
   });
+}
+
+export async function handleSetupRecoveryTransactions(
+  request: Request,
+  provider: ConfigProvider,
+  storage: StoragePort,
+  appends: AppendExecutor,
+): Promise<Response> {
+  const ownerHash = provider.ownerTokenSha256();
+  if (!ownerHash) {
+    return Response.json(
+      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
+      { status: 503 },
+    );
+  }
+  if (!(await isOwnerTokenHash(request, ownerHash))) {
+    return unauthorized();
+  }
+
+  const rawText = await request.text();
+  let targetSection: string | null = null;
+  if (rawText.trim().length > 0) {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+    }
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return Response.json({ error: "invalid_argument", message: "JSONオブジェクトを指定してください。" }, { status: 400 });
+    }
+    const obj = body as Record<string, unknown>;
+    for (const k of Object.keys(obj)) {
+      if (k !== "section") {
+        return Response.json(
+          {
+            error: "unknown_field",
+            message: `未知のフィールド "${k}" は許可されていません（journal のロールフォワードのみ実行できます）。`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+    if (obj.section !== undefined) {
+      if (typeof obj.section !== "string") {
+        return Response.json({ error: "invalid_argument", message: "section は文字列で指定してください。" }, { status: 400 });
+      }
+      try {
+        validateSectionName(obj.section);
+      } catch {
+        return Response.json(
+          { error: "invalid_argument", message: "メモ欄の名前が不正です。" },
+          { status: 400 },
+        );
+      }
+      targetSection = obj.section;
+    }
+  }
+
+  interface TransactionRecoveryItem {
+    section: string | null;
+    key: string;
+    status: "recovered" | "noop" | "conflict" | "invalid" | "unavailable";
+    operationId?: string;
+    type?: "append" | "header";
+    conflictKey?: string;
+    error?: string;
+    message?: string;
+  }
+
+  const targets: Array<{ section: string | null; key: string }> = [];
+  if (targetSection !== null) {
+    targets.push({ section: targetSection, key: transactionKey(targetSection) });
+  } else {
+    const keys = await storage.list(SYSTEM_TRANSACTIONS_PREFIX);
+    for (const key of keys) {
+      targets.push({ section: parseTransactionKey(key), key });
+    }
+  }
+
+  const results: TransactionRecoveryItem[] = [];
+  for (const t of targets) {
+    if (t.section === null) {
+      results.push({
+        section: null,
+        key: t.key,
+        status: "invalid",
+        error: "transaction_invalid",
+        message: "欄名形式が不正なトランザクションキーです。自動削除は行っていません。バックアップを取得した上で手作業で確認してください。",
+      });
+      continue;
+    }
+    try {
+      const r = await appends.recover(t.section);
+      results.push({
+        section: r.section,
+        key: t.key,
+        status: r.status,
+        ...(r.operationId ? { operationId: r.operationId } : {}),
+        ...(r.type ? { type: r.type } : {}),
+      });
+    } catch (err) {
+      if (err instanceof TransactionConflictError) {
+        results.push({
+          section: t.section,
+          key: t.key,
+          status: "conflict",
+          operationId: err.operationId,
+          conflictKey: err.conflictKey,
+          error: err.code,
+          message: err.message,
+        });
+      } else if (err instanceof TransactionInvalidError) {
+        results.push({
+          section: t.section,
+          key: t.key,
+          status: "invalid",
+          error: err.code,
+          message: err.message,
+        });
+      } else if (err instanceof StorageUnavailableError) {
+        results.push({
+          section: t.section,
+          key: t.key,
+          status: "unavailable",
+          ...(err.operationId ? { operationId: err.operationId } : {}),
+          error: err.code,
+          message: err.message,
+        });
+      } else {
+        results.push({
+          section: t.section,
+          key: t.key,
+          status: "unavailable",
+          error: "storage_unavailable",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  const remaining = await storage.list(SYSTEM_TRANSACTIONS_PREFIX);
+  const hasInvalid = results.some((r) => r.status === "invalid");
+  const hasUnavailable = results.some((r) => r.status === "unavailable");
+  const hasConflict = results.some((r) => r.status === "conflict");
+  if (!hasInvalid && !hasUnavailable && !hasConflict) {
+    return Response.json({
+      ok: true,
+      results,
+      remainingCount: remaining.length,
+    });
+  }
+  const error = hasInvalid
+    ? "transaction_invalid"
+    : hasUnavailable
+      ? "storage_unavailable"
+      : "transaction_conflict";
+  const status = hasInvalid || hasUnavailable ? 503 : 409;
+  return Response.json(
+    {
+      ok: false,
+      error,
+      results,
+      remainingCount: remaining.length,
+    },
+    { status },
+  );
 }
 
 export async function handleSetupConfigHistory(

@@ -48,6 +48,11 @@ class TrackingStorage implements StoragePort {
     return this.inner.list(prefix);
   }
 
+  async listDetailed(prefix: string) {
+    this.lists.push(prefix);
+    return this.inner.listDetailed(prefix);
+  }
+
   async getVersioned(key: string) {
     return this.inner.getVersioned(key);
   }

@@ -7,6 +7,7 @@ export * from "./blocklist.js";
 export * from "./rules.js";
 export * from "./auth.js";
 export * from "./mutex.js";
+export * from "./section-transaction.js";
 export * from "./memory.js";
 export * from "./promotion.js";
 export * from "./migration.js";

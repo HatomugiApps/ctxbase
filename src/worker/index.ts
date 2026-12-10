@@ -26,9 +26,14 @@ import {
   DataFormatError,
   MemoryService,
   MigrationRequiredError,
+  NotFoundError,
+  ProposalStaleError,
   ProposalStore,
   ReservedStructureError,
   StorageAppendExecutor,
+  StorageUnavailableError,
+  TransactionConflictError,
+  TransactionInvalidError,
   VERSION,
   ValidationError,
   isValidEntryId,
@@ -36,12 +41,17 @@ import {
   validateProposedHeader,
   validateSectionName,
   type AppendExecutor,
+  type AppendResultSummary,
   type ArchiveOptions,
   type CtxbaseConfig,
   type Entry,
   type HeaderUpdateOptions,
   type HeaderUpdateSummary,
   type PromotionProposal,
+  type ProposalApproveResult,
+  type ProposalRejectResult,
+  type ProposalSaveOptions,
+  type RecoverTransactionResult,
   type ReservedStructureReason,
   type StoragePort,
 } from "../core/index.js";
@@ -90,6 +100,7 @@ import {
   handleSetupProposalReject,
   handleSetupProposalSave,
   handleSetupRecoveryConfig,
+  handleSetupRecoveryTransactions,
   handleSetupRevoke,
   handleSetupStatus,
   handleSetupTokenHash,
@@ -125,10 +136,19 @@ async function rethrowDoError(res: Response): Promise<never> {
     key?: string;
     line?: number;
     repairHint?: string;
+    operationId?: string;
+    conflictKey?: string;
+    hasPendingJournal?: boolean;
   } | null;
+  if (data?.error === "not_found") {
+    throw new NotFoundError(data.message ?? "対象が見つかりません。");
+  }
+  if (data?.error === "proposal_stale") {
+    throw new ProposalStaleError(data.message);
+  }
   if (data?.error === "conflict") {
     throw new ConflictError(
-      data.message ?? "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
+      data.message ?? "読み込み後に冒頭のまとめが更新されています。最新の状態を読み直してからもう一度お試しください。",
     );
   }
   if (data?.error === "migration_required") {
@@ -152,28 +172,61 @@ async function rethrowDoError(res: Response): Promise<never> {
       repairHint: data.repairHint,
     });
   }
-  throw new Error(`append DO failed: ${res.status}`);
+  if (data?.error === "transaction_conflict") {
+    throw new TransactionConflictError(
+      {
+        section: data.section ?? "",
+        operationId: data.operationId ?? "",
+        conflictKey: data.conflictKey ?? "",
+        reason: data.reason,
+      },
+      data.message,
+    );
+  }
+  if (data?.error === "transaction_invalid") {
+    throw new TransactionInvalidError(
+      {
+        section: data.section ?? "",
+        key: data.key ?? "",
+        reason: data.reason,
+      },
+      data.message,
+    );
+  }
+  if (data?.error === "storage_unavailable") {
+    throw new StorageUnavailableError(data.message, {
+      hasPendingJournal: data.hasPendingJournal,
+      section: data.section,
+      operationId: data.operationId,
+    });
+  }
+  throw new StorageUnavailableError(`append DO failed: ${res.status}`, { hasPendingJournal: false });
 }
 
-/** Routes appends through the per-section Durable Object (see append-do.ts).
- *  The current archive settings travel with each append job (v0.2), so GUI
- *  edits apply to the DO path immediately as well. */
+/** Routes all section mutations through the per-section Durable Object (see append-do.ts).
+ *  The current archive settings travel with each append job, so GUI edits apply
+ *  to the DO path immediately as well. */
 class DoAppendExecutor implements AppendExecutor {
   constructor(
     private readonly ns: DurableObjectNamespace,
     private readonly getArchive?: () => Promise<ArchiveOptions>,
   ) {}
 
-  async append(section: string, entry: Entry): Promise<{ rotated: boolean }> {
+  private async post(section: string, payload: Record<string, unknown>): Promise<Response> {
     const stub = this.ns.get(this.ns.idFromName(section));
-    const archive = this.getArchive ? await this.getArchive() : undefined;
     const res = await stub.fetch("https://append.internal/", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ section, entry, archive }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) await rethrowDoError(res);
-    return (await res.json()) as { rotated: boolean };
+    return res;
+  }
+
+  async append(section: string, entry: Entry): Promise<AppendResultSummary> {
+    const archive = this.getArchive ? await this.getArchive() : undefined;
+    const res = await this.post(section, { op: "append", section, entry, archive });
+    return (await res.json()) as AppendResultSummary;
   }
 
   async updateHeader(
@@ -181,20 +234,62 @@ class DoAppendExecutor implements AppendExecutor {
     header: string,
     opts?: HeaderUpdateOptions,
   ): Promise<HeaderUpdateSummary> {
-    const stub = this.ns.get(this.ns.idFromName(section));
-    const res = await stub.fetch("https://append.internal/", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        op: "updateHeader",
-        section,
-        header,
-        expectedHeaderSha256: opts?.expectedHeaderSha256,
-        coveredEntryIds: opts?.coveredEntryIds,
-      }),
+    const res = await this.post(section, {
+      op: "updateHeader",
+      section,
+      header,
+      expectedHeaderSha256: opts?.expectedHeaderSha256,
+      coveredEntryIds: opts?.coveredEntryIds,
     });
-    if (!res.ok) await rethrowDoError(res);
     return (await res.json()) as HeaderUpdateSummary;
+  }
+
+  async saveProposal(
+    section: string,
+    proposal: PromotionProposal,
+    opts?: ProposalSaveOptions,
+  ): Promise<PromotionProposal> {
+    const res = await this.post(section, {
+      op: "saveProposal",
+      section,
+      proposal,
+      expectedHeaderSha256: opts?.expectedHeaderSha256,
+      onlyIfAbsent: opts?.onlyIfAbsent,
+    });
+    return (await res.json()) as PromotionProposal;
+  }
+
+  async approveProposal(
+    section: string,
+    proposalId: string,
+    finalHeader?: string,
+  ): Promise<ProposalApproveResult> {
+    const res = await this.post(section, {
+      op: "approveProposal",
+      section,
+      proposalId,
+      ...(finalHeader !== undefined ? { header: finalHeader } : {}),
+    });
+    return (await res.json()) as ProposalApproveResult;
+  }
+
+  async rejectProposal(section: string, proposalId?: string): Promise<ProposalRejectResult> {
+    const res = await this.post(section, {
+      op: "rejectProposal",
+      section,
+      ...(proposalId !== undefined ? { proposalId } : {}),
+    });
+    return (await res.json()) as ProposalRejectResult;
+  }
+
+  async recover(section: string): Promise<RecoverTransactionResult> {
+    const res = await this.post(section, { op: "recover", section });
+    return (await res.json()) as RecoverTransactionResult;
+  }
+
+  async ping(section: string): Promise<{ ok: true; section: string }> {
+    const res = await this.post(section, { op: "ping", section });
+    return (await res.json()) as { ok: true; section: string };
   }
 }
 
@@ -254,6 +349,8 @@ export function createWorker(deps: {
         provider,
         snapshot,
         service,
+        appends,
+        storage: deps.storage,
         proposals,
         proposalGenerator: deps.proposalGenerator ?? null,
       },
@@ -419,7 +516,10 @@ export function createWorker(deps: {
               sourceEntryCount: entries.length,
               sourceEntryIds,
             };
-            await proposals.save(proposal);
+            await appends.saveProposal(section, proposal, {
+              expectedHeaderSha256: proposal.baseHeaderSha256,
+              onlyIfAbsent: true,
+            });
           } catch {
             // best-effort background draft; never impacts MCP callers
           }
@@ -452,6 +552,10 @@ export function createWorker(deps: {
         if (request.method !== "POST") return new Response("not found", { status: 404 });
         return await handleSetupRecoveryConfig(request, provider);
       }
+      if (url.pathname === "/setup/recovery/transactions") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupRecoveryTransactions(request, provider, deps.storage, appends);
+      }
 
       // Static HTML shell for /setup carries no sensitive data or memory content.
       if (url.pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
@@ -474,7 +578,7 @@ export function createWorker(deps: {
           if (snap.state === "invalid") {
             return failClosedConfigResponse(url.pathname);
           }
-          return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "");
+          return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "", appends);
         }
         const isLiteOrBoot =
           url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
@@ -634,6 +738,24 @@ export function createWorker(deps: {
     } catch (err) {
       if (err instanceof ConfigInvalidError) {
         return failClosedConfigResponse(url.pathname);
+      }
+      if (
+        err instanceof StorageUnavailableError ||
+        err instanceof TransactionInvalidError ||
+        err instanceof TransactionConflictError
+      ) {
+        return Response.json(
+          {
+            error: err.code,
+            message: err.message,
+            ...(err instanceof TransactionConflictError
+              ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+              : {}),
+            ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+            ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+          },
+          { status: 503 },
+        );
       }
       return Response.json(
         { error: "internal_error", message: err instanceof Error ? err.message : String(err) },

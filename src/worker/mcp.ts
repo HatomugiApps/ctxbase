@@ -4,6 +4,9 @@
 
 import {
   CtxbaseError,
+  StorageUnavailableError,
+  TransactionConflictError,
+  TransactionInvalidError,
   VERSION,
   identityDeclaration,
   type AgentIdentity,
@@ -60,8 +63,17 @@ function rpcResult(id: string | number | null, result: unknown): Response {
   return Response.json({ jsonrpc: "2.0", id, result });
 }
 
-function rpcError(id: string | number | null, code: number, message: string): Response {
-  return Response.json({ jsonrpc: "2.0", id, error: { code, message } });
+function rpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+  status = 200,
+  data?: Record<string, unknown>,
+): Response {
+  return Response.json(
+    { jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } },
+    { status },
+  );
 }
 
 function toolText(text: string, isError = false): Record<string, unknown> {
@@ -85,7 +97,7 @@ async function callTool(
         // Any author/agent/id fields inside args are deliberately ignored.
         const res = await service.remember(agent, String(args.section ?? ""), String(args.text ?? ""));
         return toolText(
-          `追記しました（section: ${res.section}, at: ${res.at}, id: ${res.id}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
+          `追記しました（section: ${res.section}, at: ${res.at}, id: ${res.id}, op: ${res.operationId}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
         );
       }
       case "search": {
@@ -96,6 +108,15 @@ async function callTool(
         return toolText(`未知のツールです: ${name}`, true);
     }
   } catch (err) {
+    if (
+      err instanceof StorageUnavailableError ||
+      err instanceof TransactionConflictError ||
+      err instanceof TransactionInvalidError
+    ) {
+      // Unrecoverable pending journals or storage outages must stop with HTTP 503
+      // rather than mixing old/new state or returning a 200 tool result.
+      throw err;
+    }
     if (err instanceof CtxbaseError) return toolText(`[${err.code}] ${err.message}`, true);
     throw err;
   }
@@ -138,8 +159,19 @@ export async function handleMcp(
       const params = body.params ?? {};
       const name = String(params.name ?? "");
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await callTool(service, agent, name, args);
-      return rpcResult(id, result);
+      try {
+        const result = await callTool(service, agent, name, args);
+        return rpcResult(id, result);
+      } catch (err) {
+        if (
+          err instanceof StorageUnavailableError ||
+          err instanceof TransactionConflictError ||
+          err instanceof TransactionInvalidError
+        ) {
+          return rpcError(id, -32000, `[${err.code}] ${err.message}`, 503, { error: err.code });
+        }
+        throw err;
+      }
     }
     default:
       if (isNotification) return new Response(null, { status: 202 });

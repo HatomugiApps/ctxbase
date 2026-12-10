@@ -6,8 +6,6 @@ import { sha256Hex } from "./auth.js";
 import { Blocklist, literalPattern } from "./blocklist.js";
 import {
   DataFormatError,
-  applyAppend,
-  applyHeaderUpdate,
   byteLength,
   createEntryId,
   escapeReservedTagsForModel,
@@ -15,27 +13,44 @@ import {
   isValidEntryId,
   normalizeTextInput,
   parseFile,
-  renderFile,
   validateEntryBody,
   validateHeaderText,
   type Entry,
   type FormatVersion,
 } from "./markdown.js";
+import {
+  isValidStoredProposal,
+  isV2Proposal,
+  validateProposedHeader,
+  type PromotionProposal,
+} from "./promotion.js";
 import { DEFAULT_RULES, MANDATORY_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
 import {
+  createSectionTransactionJournal,
+  executeSectionTransaction,
+  prepareAppendTransaction,
+  prepareHeaderTransaction,
+  recoverSectionTransaction,
+  type RecoverTransactionResult,
+} from "./section-transaction.js";
+import {
   SPACES_PREFIX,
-  archiveKey,
+  SYSTEM_TRANSACTIONS_PREFIX,
   listArchiveKeys,
   parseArchiveKey,
   parseCurrentSectionKey,
+  parseTransactionKey,
+  proposalKey,
   scanArchiveKeys,
   sectionKey,
+  transactionKey,
   type ArchiveKeysScan,
   type StoragePort,
 } from "./storage.js";
 import { KeyedMutex } from "./mutex.js";
 import {
   ConflictError,
+  CtxbaseError,
   DEFAULT_MAX_ENTRY_CHARS,
   MAX_SEARCH_FETCH_CONCURRENCY,
   MAX_SEARCH_HITS,
@@ -43,12 +58,22 @@ import {
   MAX_SEARCH_RESPONSE_BYTES,
   MAX_SEARCH_SINGLE_HIT_BODY_BYTES,
   MigrationRequiredError,
+  NotFoundError,
+  ProposalStaleError,
+  StorageUnavailableError,
+  TransactionConflictError,
+  TransactionInvalidError,
   ValidationError,
   type AgentConfig,
   type AgentIdentity,
   type ArchiveOptions,
   type CtxbaseConfig,
 } from "./types.js";
+
+export interface AppendResultSummary {
+  rotated: boolean;
+  operationId: string;
+}
 
 export interface HeaderUpdateOptions {
   /** If set, reject with ConflictError when the current header's SHA-256 differs. */
@@ -60,68 +85,57 @@ export interface HeaderUpdateOptions {
 export interface HeaderUpdateSummary {
   archivedCount: number;
   keptCount: number;
+  operationId: string;
+  historyKey: string;
 }
 
-/** Performs the storage mutation of one append or owner header update,
- *  including archive rotation. Implementations must serialize mutations per
- *  section (atomicity requirement). */
+export interface ProposalSaveOptions {
+  /** Verify current section header SHA-256 matches before saving (e.g. after external LLM generation). */
+  expectedHeaderSha256?: string;
+  /** If true and a valid pending proposal already exists, leave it unchanged and return it. */
+  onlyIfAbsent?: boolean;
+}
+
+export interface ProposalApproveResult extends HeaderUpdateSummary {
+  proposalId: string;
+}
+
+export interface ProposalRejectResult {
+  rejected: boolean;
+  proposalId: string;
+}
+
+/** Performs all storage mutations for a section (append, header update,
+ *  proposal lifecycle, and transaction recovery). Implementations must
+ *  serialize mutations per section (SectionAppender DO in Workers, KeyedMutex
+ *  in-process). */
 export interface AppendExecutor {
-  append(section: string, entry: Entry): Promise<{ rotated: boolean }>;
+  append(section: string, entry: Entry): Promise<AppendResultSummary>;
   updateHeader(section: string, header: string, opts?: HeaderUpdateOptions): Promise<HeaderUpdateSummary>;
+  saveProposal(
+    section: string,
+    proposal: PromotionProposal,
+    opts?: ProposalSaveOptions,
+  ): Promise<PromotionProposal>;
+  approveProposal(section: string, proposalId: string, finalHeader?: string): Promise<ProposalApproveResult>;
+  rejectProposal(section: string, proposalId?: string): Promise<ProposalRejectResult>;
+  recover(section: string): Promise<RecoverTransactionResult>;
+  ping?(section: string): Promise<{ ok: true; section: string }>;
 }
 
-function groupEntriesByMonth(entries: Entry[]): Map<string, Entry[]> {
-  const byMonth = new Map<string, Entry[]>();
-  for (const e of entries) {
-    const ym = e.at.slice(0, 7);
-    const list = byMonth.get(ym);
-    if (list) list.push(e);
-    else byMonth.set(ym, [e]);
+async function storageCall<T>(
+  fn: () => Promise<T>,
+  ctx: { hasPendingJournal: boolean; section?: string; operationId?: string },
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof CtxbaseError) throw err;
+    throw new StorageUnavailableError(undefined, ctx);
   }
-  return byMonth;
 }
 
-async function prepareArchiveWrites(
-  storage: StoragePort,
-  section: string,
-  movedEntries: Entry[],
-): Promise<Array<{ key: string; content: string }>> {
-  if (movedEntries.length === 0) return [];
-  const byMonth = groupEntriesByMonth(movedEntries);
-  const writes: Array<{ key: string; content: string }> = [];
-  for (const [ym, entries] of byMonth) {
-    const akey = archiveKey(section, ym);
-    const existing = await storage.get(akey);
-    if (existing === null) {
-      writes.push({
-        key: akey,
-        content: renderFile(`# archive: ${section} (${ym})`, entries),
-      });
-      continue;
-    }
-    const parsed = parseFile(existing, { key: akey, section });
-    if (parsed.formatVersion !== 2) {
-      throw new MigrationRequiredError(section, akey);
-    }
-    const existingIds = new Set(parsed.entries.map((e) => e.id).filter((id): id is string => Boolean(id)));
-    for (const e of entries) {
-      if (e.id && existingIds.has(e.id)) {
-        throw new DataFormatError(`archive（${akey}）に同じ entry ID（${e.id}）が既に存在します。`, {
-          key: akey,
-          section,
-          reason: "duplicate_entry_id",
-        });
-      }
-    }
-    writes.push({
-      key: akey,
-      content: renderFile(parsed.header, [...parsed.entries, ...entries]),
-    });
-  }
-  return writes;
-}
-
-/** Default executor: StoragePort + in-process keyed mutex + shared pure logic. */
+/** Default executor: StoragePort + in-process keyed mutex + diff transaction journal. */
 export class StorageAppendExecutor implements AppendExecutor {
   constructor(
     private readonly storage: StoragePort,
@@ -132,20 +146,61 @@ export class StorageAppendExecutor implements AppendExecutor {
     private readonly mutex: KeyedMutex = new KeyedMutex(),
   ) {}
 
-  async append(section: string, entry: Entry): Promise<{ rotated: boolean }> {
+  async recover(section: string): Promise<RecoverTransactionResult> {
+    validateSectionName(section);
+    return this.mutex.runExclusive(section, () => recoverSectionTransaction(this.storage, section));
+  }
+
+  async ping(section: string): Promise<{ ok: true; section: string }> {
+    validateSectionName(section);
+    return { ok: true, section };
+  }
+
+  async append(section: string, entry: Entry): Promise<AppendResultSummary> {
+    validateSectionName(section);
     const archive = typeof this.archive === "function" ? await this.archive() : this.archive;
     return this.mutex.runExclusive(section, async () => {
+      // Step 1: roll-forward any pending journal for this section first.
+      await recoverSectionTransaction(this.storage, section);
+
       const key = sectionKey(section);
-      const current = await this.storage.get(key);
-      const res = applyAppend(current, section, entry, archive);
-      // Validate and prepare target archive files BEFORE mutating current so a
-      // legacy v1 archive never causes partial writes.
-      const archiveWrites = await prepareArchiveWrites(this.storage, section, res.movedEntries);
-      await this.storage.put(key, res.nextCurrent);
-      for (const w of archiveWrites) {
-        await this.storage.put(w.key, w.content);
+      const maxSingleObjectAttempts = 2;
+      for (let attempt = 0; attempt < maxSingleObjectAttempts; attempt++) {
+        const currentVersioned = await storageCall(() => this.storage.getVersioned(key), {
+          hasPendingJournal: false,
+          section,
+        });
+        const prepared = await prepareAppendTransaction({
+          storage: this.storage,
+          section,
+          entry,
+          archive,
+          currentVersioned,
+        });
+
+        if (!prepared.needsJournal) {
+          // Single-object append with no archive rotation: no journal, conditional put by R2 etag.
+          const written = await storageCall(
+            () => this.storage.putVersioned(key, prepared.nextCurrent, currentVersioned?.version ?? null),
+            { hasPendingJournal: false, section, operationId: prepared.operationId },
+          );
+          if (written !== null) {
+            return { rotated: false, operationId: prepared.operationId };
+          }
+          // Rare external concurrent write on current: re-read and retry once, then fail cleanly.
+          continue;
+        }
+
+        // Multi-object append (archive rotation): persist diff journal and roll-forward.
+        await createSectionTransactionJournal(this.storage, prepared.transaction!);
+        await executeSectionTransaction(this.storage, prepared.transaction!);
+        return { rotated: true, operationId: prepared.operationId };
       }
-      return { rotated: res.rotated };
+
+      throw new StorageUnavailableError(
+        `欄「${section}」の書き込みが外部の同時変更と競合しました。時間をおいて再実行してください。`,
+        { hasPendingJournal: false, section },
+      );
     });
   }
 
@@ -154,41 +209,275 @@ export class StorageAppendExecutor implements AppendExecutor {
     header: string,
     opts?: HeaderUpdateOptions,
   ): Promise<HeaderUpdateSummary> {
+    validateSectionName(section);
     return this.mutex.runExclusive(section, async () => {
+      // Step 1: roll-forward any pending journal for this section first.
+      await recoverSectionTransaction(this.storage, section);
+
       const normalizedHeader = validateHeaderText(header, { allowEmpty: true, fieldLabel: "冒頭のまとめ" });
       const key = sectionKey(section);
-      const current = await this.storage.get(key);
-      if (current !== null) {
-        const parsed = parseFile(current, { key, section });
+      const currentVersioned = await storageCall(() => this.storage.getVersioned(key), {
+        hasPendingJournal: false,
+        section,
+      });
+      let currentHeaderText = "";
+      if (currentVersioned !== null) {
+        const parsed = parseFile(currentVersioned.value, { key, section });
         if (parsed.formatVersion !== 2) {
           throw new MigrationRequiredError(section, key);
         }
-        if (opts?.expectedHeaderSha256) {
-          const currentHash = await sha256Hex(parsed.header);
-          if (currentHash !== opts.expectedHeaderSha256) {
-            throw new ConflictError(
-              "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
-            );
-          }
-        }
-      } else if (opts?.expectedHeaderSha256) {
-        const currentHash = await sha256Hex("");
+        currentHeaderText = parsed.header;
+      }
+      if (opts?.expectedHeaderSha256 !== undefined) {
+        const currentHash = await sha256Hex(currentHeaderText);
         if (currentHash !== opts.expectedHeaderSha256) {
           throw new ConflictError(
-            "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
+            "読み込み後に冒頭のまとめが更新されています。最新の状態を読み直してからもう一度お試しください。",
           );
         }
       }
-      const res = applyHeaderUpdate(current, normalizedHeader, {
+
+      // Header updates always use a diff journal so header history is written atomically with current/archives.
+      const prepared = await prepareHeaderTransaction({
+        storage: this.storage,
+        section,
+        newHeader: normalizedHeader,
+        currentVersioned,
         coveredEntryIds: opts?.coveredEntryIds,
+        operationType: "direct_header",
+      });
+      await createSectionTransactionJournal(this.storage, prepared.transaction);
+      await executeSectionTransaction(this.storage, prepared.transaction);
+      return {
+        archivedCount: prepared.archivedCount,
+        keptCount: prepared.keptCount,
+        operationId: prepared.operationId,
+        historyKey: prepared.historyKey,
+      };
+    });
+  }
+
+  async saveProposal(
+    section: string,
+    proposal: PromotionProposal,
+    opts?: ProposalSaveOptions,
+  ): Promise<PromotionProposal> {
+    validateSectionName(section);
+    if (proposal.section !== section) {
+      throw new ValidationError("まとめ案の欄名が対象欄と一致しません。");
+    }
+    const normalizedHeader = validateProposedHeader(proposal.proposedHeader);
+    const sourceEntryIds = proposal.sourceEntryIds;
+    if (
+      proposal.schemaVersion !== 2 ||
+      !Array.isArray(sourceEntryIds) ||
+      !sourceEntryIds.every((id) => isValidEntryId(id))
+    ) {
+      throw new ValidationError("まとめ案は schemaVersion: 2 と有効な sourceEntryIds を指定してください。");
+    }
+
+    return this.mutex.runExclusive(section, async () => {
+      // Ensure any pending section transaction finishes before validating snapshot/header.
+      await recoverSectionTransaction(this.storage, section);
+
+      const pKey = proposalKey(section);
+      if (opts?.onlyIfAbsent) {
+        const existingRaw = await storageCall(() => this.storage.get(pKey), {
+          hasPendingJournal: false,
+          section,
+        });
+        if (existingRaw !== null) {
+          try {
+            const existingParsed = JSON.parse(existingRaw) as unknown;
+            if (isValidStoredProposal(existingParsed)) {
+              return existingParsed;
+            }
+          } catch {
+            // fall through if unparseable
+          }
+        }
+      }
+
+      const curKey = sectionKey(section);
+      const currentVersioned = await storageCall(() => this.storage.getVersioned(curKey), {
+        hasPendingJournal: false,
         section,
       });
-      const archiveWrites = await prepareArchiveWrites(this.storage, section, res.archivedEntries);
-      for (const w of archiveWrites) {
-        await this.storage.put(w.key, w.content);
+      if (currentVersioned === null) {
+        throw new ConflictError("対象のメモ欄が存在しないか更新されています。最新の状態で作り直してください。");
       }
-      await this.storage.put(key, res.nextCurrent);
-      return { archivedCount: res.archivedEntries.length, keptCount: res.keptEntries.length };
+      const parsed = parseFile(currentVersioned.value, { key: curKey, section });
+      if (parsed.formatVersion !== 2) {
+        throw new MigrationRequiredError(section, curKey);
+      }
+
+      const expectedSha = opts?.expectedHeaderSha256 ?? proposal.baseHeaderSha256;
+      const actualHeaderSha = await sha256Hex(parsed.header);
+      if (actualHeaderSha !== expectedSha) {
+        throw new ConflictError(
+          "まとめ案の生成中に冒頭のまとめが更新されました。最新の状態で作り直してください。",
+        );
+      }
+
+      const currentIds = new Set(parsed.entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id)));
+      for (const id of sourceEntryIds) {
+        if (!currentIds.has(id)) {
+          throw new ConflictError(
+            "まとめ案の対象エントリが既に移動または変更されています。最新の状態で作り直してください。",
+          );
+        }
+      }
+
+      const toStore: PromotionProposal = {
+        ...proposal,
+        schemaVersion: 2,
+        status: proposal.status ?? "pending",
+        proposedHeader: normalizedHeader,
+      };
+      await storageCall(() => this.storage.put(pKey, JSON.stringify(toStore)), {
+        hasPendingJournal: false,
+        section,
+      });
+      return toStore;
+    });
+  }
+
+  async approveProposal(
+    section: string,
+    proposalId: string,
+    finalHeader?: string,
+  ): Promise<ProposalApproveResult> {
+    validateSectionName(section);
+    const trimmedId = typeof proposalId === "string" ? proposalId.trim() : "";
+    if (!trimmedId) {
+      throw new ValidationError("proposalId を指定してください。");
+    }
+
+    return this.mutex.runExclusive(section, async () => {
+      // Step 1: roll-forward any pending journal for this section first.
+      await recoverSectionTransaction(this.storage, section);
+
+      const pKey = proposalKey(section);
+      const proposalVersioned = await storageCall(() => this.storage.getVersioned(pKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      if (proposalVersioned === null) {
+        throw new NotFoundError("確認待ちのまとめ案が見つかりません。");
+      }
+      let parsedProposal: unknown;
+      try {
+        parsedProposal = JSON.parse(proposalVersioned.value);
+      } catch {
+        throw new DataFormatError(`まとめ案ファイル（${pKey}）の JSON が破損しています。`, {
+          key: pKey,
+          section,
+          reason: "invalid_proposal_json",
+        });
+      }
+      if (!isValidStoredProposal(parsedProposal)) {
+        throw new DataFormatError(`まとめ案ファイル（${pKey}）の形式が不正です。`, {
+          key: pKey,
+          section,
+          reason: "invalid_proposal_schema",
+        });
+      }
+      const proposal = parsedProposal;
+      if (proposal.id !== trimmedId) {
+        throw new ConflictError("まとめ案が更新されています。画面を更新して最新の案を確認してください。");
+      }
+      if (proposal.status === "stale") {
+        throw new ProposalStaleError();
+      }
+      if (!isV2Proposal(proposal)) {
+        throw new MigrationRequiredError(
+          section,
+          pKey,
+          "旧形式のまとめ案はデータ移行が完了するまで承認できません。",
+        );
+      }
+
+      const validatedHeader = validateProposedHeader(
+        finalHeader !== undefined ? finalHeader : proposal.proposedHeader,
+      );
+      const proposalBeforeSha = await sha256Hex(proposalVersioned.value);
+
+      const curKey = sectionKey(section);
+      const currentVersioned = await storageCall(() => this.storage.getVersioned(curKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      let currentHeaderText = "";
+      if (currentVersioned !== null) {
+        const parsedCurrent = parseFile(currentVersioned.value, { key: curKey, section });
+        if (parsedCurrent.formatVersion !== 2) {
+          throw new MigrationRequiredError(section, curKey);
+        }
+        currentHeaderText = parsedCurrent.header;
+      }
+      const actualHeaderSha = await sha256Hex(currentHeaderText);
+      if (actualHeaderSha !== proposal.baseHeaderSha256) {
+        throw new ConflictError(
+          "下書き作成後に冒頭のまとめが更新されています。最新の状態で作り直してください。",
+        );
+      }
+
+      const prepared = await prepareHeaderTransaction({
+        storage: this.storage,
+        section,
+        newHeader: validatedHeader,
+        currentVersioned,
+        coveredEntryIds: proposal.sourceEntryIds,
+        operationType: "proposal_approve",
+        proposalDelete: {
+          key: pKey,
+          beforeSha256: proposalBeforeSha,
+        },
+      });
+      await createSectionTransactionJournal(this.storage, prepared.transaction);
+      await executeSectionTransaction(this.storage, prepared.transaction);
+
+      return {
+        archivedCount: prepared.archivedCount,
+        keptCount: prepared.keptCount,
+        operationId: prepared.operationId,
+        historyKey: prepared.historyKey,
+        proposalId: proposal.id,
+      };
+    });
+  }
+
+  async rejectProposal(section: string, proposalId?: string): Promise<ProposalRejectResult> {
+    validateSectionName(section);
+    return this.mutex.runExclusive(section, async () => {
+      await recoverSectionTransaction(this.storage, section);
+
+      const pKey = proposalKey(section);
+      const raw = await storageCall(() => this.storage.get(pKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      if (raw === null) {
+        throw new NotFoundError("破棄するまとめ案が見つかりません。");
+      }
+      let proposal: PromotionProposal | null = null;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (isValidStoredProposal(parsed)) proposal = parsed;
+      } catch {
+        proposal = null;
+      }
+      if (!proposal) {
+        throw new NotFoundError("破棄するまとめ案が見つかりません。");
+      }
+      if (typeof proposalId === "string" && proposalId.trim() && proposal.id !== proposalId.trim()) {
+        throw new ConflictError("まとめ案が更新されています。画面を更新して最新の案を確認してください。");
+      }
+      await storageCall(() => this.storage.delete(pKey), {
+        hasPendingJournal: false,
+        section,
+      });
+      return { rejected: true, proposalId: proposal.id };
     });
   }
 }
@@ -429,6 +718,37 @@ function agentSafeDataFormatError(section: string): DataFormatError {
   );
 }
 
+/**
+ * Sanitize transaction errors before surfacing them to a connected AI agent:
+ * expose only the readable/writable section name and that owner confirmation
+ * is required — never storage keys, operation IDs, or conflict details.
+ */
+function sanitizeAgentTransactionError(err: unknown, section: string, agent: AgentIdentity): never {
+  if (agent.role !== "owner") {
+    if (err instanceof TransactionConflictError) {
+      throw new TransactionConflictError(
+        { section, operationId: "", conflictKey: "" },
+        `欄「${section}」の更新状態に競合があるため処理できません。オーナーに確認を依頼してください。`,
+      );
+    }
+    if (err instanceof TransactionInvalidError) {
+      throw new TransactionInvalidError(
+        { section, key: "" },
+        `欄「${section}」の未完了トランザクションに問題があるため処理できません。オーナーに確認を依頼してください。`,
+      );
+    }
+    if (err instanceof StorageUnavailableError) {
+      throw new StorageUnavailableError(
+        err.hasPendingJournal
+          ? `欄「${section}」で一時的なストレージ障害が発生しました。再実行で復旧できます。`
+          : `欄「${section}」で一時的なストレージ障害が発生しました。時間をおいて再実行してください。`,
+        { hasPendingJournal: err.hasPendingJournal, section },
+      );
+    }
+  }
+  throw err;
+}
+
 export class MemoryService {
   private readonly blocklist: Blocklist;
   private readonly rulesText: string;
@@ -495,10 +815,36 @@ export class MemoryService {
 
   async readContext(agent: AgentIdentity): Promise<ReadContextResult> {
     const config = this.agentConfig(agent.id);
-    const existing = await this.existingSections();
+    const [existing, txKeys] = await Promise.all([
+      this.existingSections(),
+      this.storage.list(SYSTEM_TRANSACTIONS_PREFIX).catch((err) => {
+        if (err instanceof CtxbaseError) throw err;
+        throw new StorageUnavailableError(undefined, { hasPendingJournal: false });
+      }),
+    ]);
+    // Include pending-journal sections in candidate discovery ONLY through ACL;
+    // unreadable sections remain strictly invisible and untouched.
+    const candidates = new Set(existing);
+    const pendingSet = new Set<string>();
+    for (const k of txKeys) {
+      const sec = parseTransactionKey(k);
+      if (sec !== null) {
+        candidates.add(sec);
+        pendingSet.add(sec);
+      }
+    }
     // Only readable sections are ever fetched; unreadable sections with corrupt
-    // Markdown, duplicate IDs, or archive-only files are never touched and never leaked.
-    const readable = readableSections(agent, config, existing);
+    // Markdown, pending journals, duplicate IDs, or archive-only files are never
+    // touched and never leaked.
+    const readable = readableSections(agent, config, [...candidates].sort(compareCodeUnits));
+    for (const section of readable) {
+      if (!pendingSet.has(section)) continue;
+      try {
+        await this.appends.recover(section);
+      } catch (err) {
+        sanitizeAgentTransactionError(err, section, agent);
+      }
+    }
     const parts: string[] = [identityDeclaration(agent.id), MANDATORY_RULES, this.rulesText];
     const shownSections: string[] = [];
     for (const section of readable) {
@@ -535,7 +881,7 @@ export class MemoryService {
     agent: AgentIdentity,
     section: string,
     text: string,
-  ): Promise<{ section: string; at: string; id: string; rotated: boolean }> {
+  ): Promise<{ section: string; at: string; id: string; rotated: boolean; operationId: string }> {
     validateSectionName(section);
     const body = validateEntryBody(text ?? "", this.maxEntryChars);
     const config = this.agentConfig(agent.id);
@@ -547,11 +893,18 @@ export class MemoryService {
     const id = createEntryId();
     const entry: Entry = { id, at: this.now().toISOString(), via: agent.id, body };
     try {
-      const { rotated } = await this.appends.append(section, entry);
-      return { section, at: entry.at, id, rotated };
+      const { rotated, operationId } = await this.appends.append(section, entry);
+      return { section, at: entry.at, id, rotated, operationId };
     } catch (err) {
       if (err instanceof DataFormatError && agent.role !== "owner") {
         throw agentSafeDataFormatError(section);
+      }
+      if (
+        err instanceof TransactionConflictError ||
+        err instanceof TransactionInvalidError ||
+        err instanceof StorageUnavailableError
+      ) {
+        sanitizeAgentTransactionError(err, section, agent);
       }
       throw err;
     }
@@ -566,10 +919,33 @@ export class MemoryService {
       );
     }
     const config = this.agentConfig(agent.id);
-    const existing = await this.existingSections();
+    const [existing, txKeys] = await Promise.all([
+      this.existingSections(),
+      this.storage.list(SYSTEM_TRANSACTIONS_PREFIX).catch((err) => {
+        if (err instanceof CtxbaseError) throw err;
+        throw new StorageUnavailableError(undefined, { hasPendingJournal: false });
+      }),
+    ]);
+    const candidateSections = new Set(existing);
+    const pendingSet = new Set<string>();
+    for (const k of txKeys) {
+      const sec = parseTransactionKey(k);
+      if (sec !== null) {
+        candidateSections.add(sec);
+        pendingSet.add(sec);
+      }
+    }
     // Only readable sections are scanned; unreadable sections and sibling
     // archive prefixes are never fetched and never reflected in counts or errors.
-    const readable = readableSections(agent, config, existing);
+    const readable = readableSections(agent, config, [...candidateSections].sort(compareCodeUnits));
+    for (const section of readable) {
+      if (!pendingSet.has(section)) continue;
+      try {
+        await this.appends.recover(section);
+      } catch (err) {
+        sanitizeAgentTransactionError(err, section, agent);
+      }
+    }
 
     const archiveLists = await mapWithConcurrency(
       readable,
@@ -753,11 +1129,22 @@ export class MemoryService {
 
   /**
    * Parsed format version, header, and entries of a section's current file.
+   * Recovers any pending transaction journal for `section` before reading so
+   * callers never observe a half-applied state.
    * Used by the owner-only /setup endpoints; performs no ACL check itself, so
    * callers must authenticate the owner before calling.
    */
-  async sectionFile(section: string): Promise<{ formatVersion: FormatVersion; header: string; entries: Entry[] }> {
+  async sectionFile(
+    section: string,
+    opts?: { skipPendingCheck?: boolean },
+  ): Promise<{ formatVersion: FormatVersion; header: string; entries: Entry[] }> {
     validateSectionName(section);
+    if (!opts?.skipPendingCheck) {
+      const pendingRaw = await this.storage.get(transactionKey(section));
+      if (pendingRaw !== null) {
+        await this.appends.recover(section);
+      }
+    }
     const key = sectionKey(section);
     const content = await this.storage.get(key);
     if (content === null) return { formatVersion: 2, header: "", entries: [] };
@@ -802,8 +1189,15 @@ export class MemoryService {
     return (await this.sectionEntries(section)).slice(-limit);
   }
 
-  /** Owner-only full export: every stored file (current + archives), raw. */
+  /** Owner-only full export: recovers any pending journals first, then exports every stored file under `spaces/`, raw. */
   async exportAll(): Promise<Record<string, string>> {
+    const txKeys = await this.storage.list(SYSTEM_TRANSACTIONS_PREFIX);
+    for (const k of txKeys) {
+      const sec = parseTransactionKey(k);
+      if (sec !== null) {
+        await this.appends.recover(sec);
+      }
+    }
     const keys = await this.storage.list("spaces/");
     const entries = await Promise.all(
       keys.map(async (k) => [k, await this.storage.get(k)] as const),

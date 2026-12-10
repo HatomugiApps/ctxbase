@@ -6,20 +6,29 @@ import { ValidationError } from "./types.js";
 
 export { MAX_SECTION_NAME_LENGTH };
 
+export interface StorageObjectSummary {
+  key: string;
+  size: number;
+  etag: string;
+  uploaded?: string;
+}
+
 export interface StoragePort {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
-  /** Remove an object if present (optional for minimal adapters). */
-  delete?(key: string): Promise<void>;
+  /** Remove an object if present. */
+  delete(key: string): Promise<void>;
   /** Return all keys starting with prefix, sorted. */
   list(prefix: string): Promise<string[]>;
-  /** Optimistic-concurrency read: value plus an opaque version tag. */
-  getVersioned?(key: string): Promise<{ value: string; version: string } | null>;
+  /** Return object summaries for all keys starting with prefix, sorted by key. */
+  listDetailed(prefix: string): Promise<StorageObjectSummary[]>;
+  /** Optimistic-concurrency read: value plus an opaque version tag (R2 etag). */
+  getVersioned(key: string): Promise<{ value: string; version: string } | null>;
   /**
    * Write only if the current version equals `version` (null = the key must
    * not exist yet). Returns the new version tag, or null on conflict.
    */
-  putVersioned?(key: string, value: string, version: string | null): Promise<string | null>;
+  putVersioned(key: string, value: string, version: string | null): Promise<string | null>;
 }
 
 /**
@@ -33,6 +42,8 @@ export const SYSTEM_CONFIG_HISTORY_PREFIX = "_system/config-history/";
 export const SYSTEM_CONFIG_QUARANTINE_PREFIX = "_system/config-quarantine/";
 export const SYSTEM_STATUS_KEY = "_system/status.json";
 export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
+export const SYSTEM_TRANSACTIONS_PREFIX = "_system/transactions/";
+export const SYSTEM_HEADER_HISTORY_PREFIX = "_system/header-history/";
 
 const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -55,10 +66,37 @@ export function proposalKey(section: string): string {
   return `${SYSTEM_PROPOSALS_PREFIX}${section}.json`;
 }
 
+export function transactionKey(section: string): string {
+  validateSectionName(section);
+  return `${SYSTEM_TRANSACTIONS_PREFIX}${section}.json`;
+}
+
+export function parseTransactionKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_TRANSACTIONS_PREFIX) || !key.endsWith(".json")) return null;
+  const section = key.slice(SYSTEM_TRANSACTIONS_PREFIX.length, -".json".length);
+  if (section.includes("/") || !isValidSectionName(section)) return null;
+  return section;
+}
+
+export function headerHistoryPrefix(section: string): string {
+  validateSectionName(section);
+  return `${SYSTEM_HEADER_HISTORY_PREFIX}${section}/`;
+}
+
+export function headerHistoryKey(section: string, operationId: string): string {
+  validateSectionName(section);
+  if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) {
+    throw new ValidationError(`header 履歴の operationId が不正です: ${operationId}`);
+  }
+  return `${SYSTEM_HEADER_HISTORY_PREFIX}${section}/${operationId}.md`;
+}
+
 /** In-memory implementation for tests and local development. */
 export class InMemoryStorage implements StoragePort {
   private readonly map = new Map<string, string>();
   private readonly versions = new Map<string, number>();
+  private readonly uploadedAt = new Map<string, string>();
+  private readonly encoder = new TextEncoder();
 
   async get(key: string): Promise<string | null> {
     return this.map.has(key) ? (this.map.get(key) as string) : null;
@@ -67,15 +105,27 @@ export class InMemoryStorage implements StoragePort {
   async put(key: string, value: string): Promise<void> {
     this.map.set(key, value);
     this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
+    this.uploadedAt.set(key, new Date().toISOString());
   }
 
   async delete(key: string): Promise<void> {
     this.map.delete(key);
     this.versions.delete(key);
+    this.uploadedAt.delete(key);
   }
 
   async list(prefix: string): Promise<string[]> {
     return [...this.map.keys()].filter((k) => k.startsWith(prefix)).sort();
+  }
+
+  async listDetailed(prefix: string): Promise<StorageObjectSummary[]> {
+    const keys = await this.list(prefix);
+    return keys.map((key) => ({
+      key,
+      size: this.encoder.encode(this.map.get(key) as string).length,
+      etag: String(this.versions.get(key) ?? 1),
+      uploaded: this.uploadedAt.get(key),
+    }));
   }
 
   async getVersioned(key: string): Promise<{ value: string; version: string } | null> {

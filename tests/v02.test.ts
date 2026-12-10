@@ -803,24 +803,39 @@ test("POST /setup/header updates header, archives all previous entries verbatim,
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ section: "_system", header: "# nope" }),
+      body: JSON.stringify({
+        section: "_system",
+        header: "# nope",
+        expectedHeaderSha256: await sha256Hex(""),
+      }),
     }),
   );
   assert.equal(badSection.status, 400);
 
-  // Owner updates header via session cookie
+  // Owner updates header via session cookie with expectedHeaderSha256 from /setup/status
   const cookie = await loginCookie(worker);
+  const stBefore = (await (
+    await worker.fetch(new Request(`${ORIGIN}/setup/status`, { headers: { cookie } }))
+  ).json()) as any;
+  const sharedBefore = stBefore.sections.find((s: any) => s.name === "shared");
+  assert.ok(typeof sharedBefore.headerSha256 === "string" && sharedBefore.headerSha256.length === 64);
+
   const res = await worker.fetch(
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
       headers: { cookie, "content-type": "application/json" },
-      body: JSON.stringify({ section: "shared", header: "# shared\n\n正本ドキュメント「統合テスト」" }),
+      body: JSON.stringify({
+        section: "shared",
+        header: "# shared\n\n正本ドキュメント「統合テスト」",
+        expectedHeaderSha256: sharedBefore.headerSha256,
+      }),
     }),
   );
   assert.equal(res.status, 200);
   const json = (await res.json()) as any;
   assert.equal(json.updatedSection, "shared");
   assert.equal(json.archivedCount, 2);
+  assert.ok(typeof json.operationId === "string" && json.operationId.length > 0);
   const sharedSec = json.sections.find((s: any) => s.name === "shared");
   assert.equal(sharedSec.header, "# shared\n\n正本ドキュメント「統合テスト」");
   assert.equal(sharedSec.entryCount, 0);
@@ -830,14 +845,16 @@ test("POST /setup/header updates header, archives all previous entries verbatim,
   assert.equal(afterCurrent.header, "# shared\n\n正本ドキュメント「統合テスト」");
   assert.equal(afterCurrent.entries.length, 0);
 
-  // All previous entries exist in archive with exact provenance intact
+  // All previous entries exist in archive with exact provenance intact (ordered deterministically by at, id)
   const archiveKeys = await storage.list("spaces/archive/shared-");
   assert.ok(archiveKeys.length >= 1);
   const archivedEntries = [];
   for (const k of archiveKeys) {
     archivedEntries.push(...parseFile((await storage.get(k)) as string).entries);
   }
-  assert.deepEqual(archivedEntries, beforeEntries);
+  const byAtThenId = (a: { at: string; id?: string }, b: { at: string; id?: string }) =>
+    a.at < b.at ? -1 : a.at > b.at ? 1 : (a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0;
+  assert.deepEqual(archivedEntries, [...beforeEntries].sort(byAtThenId));
 
   // Both new header and archived entries are searchable via MCP search
   const searchHeader = await rpc(worker, "/mcp", 3, "tools/call",
@@ -861,12 +878,17 @@ test("POST /setup/header and concurrent remember calls never lose an entry", asy
   const slowStorage: StoragePort = {
     async get(k) { await delay(); return inner.get(k); },
     async put(k, v) { await delay(); return inner.put(k, v); },
+    async delete(k) { await delay(); return inner.delete(k); },
     async list(p) { return inner.list(p); },
+    async listDetailed(p) { return inner.listDetailed(p); },
+    async getVersioned(k) { await delay(); return inner.getVersioned(k); },
+    async putVersioned(k, v, ver) { await delay(); return inner.putVersioned(k, v, ver); },
   };
   const worker = createWorker({ storage: slowStorage, config: await baseConfig(), oauthSecret: OAUTH_SECRET });
 
   await rpc(worker, "/mcp", 1, "tools/call",
     { name: "remember", arguments: { section: "shared", text: "事前エントリ0" } }, "alice-token");
+  const initialHeaderSha = await sha256Hex(parseFile((await inner.get("spaces/shared.md")) as string).header);
 
   const ops = [
     rpc(worker, "/mcp", 2, "tools/call",
@@ -875,7 +897,11 @@ test("POST /setup/header and concurrent remember calls never lose an entry", asy
       new Request(`${ORIGIN}/setup/header`, {
         method: "POST",
         headers: { ...ownerHeaders(), "content-type": "application/json" },
-        body: JSON.stringify({ section: "shared", header: "# shared\n\n同時更新ヘッダー" }),
+        body: JSON.stringify({
+          section: "shared",
+          header: "# shared\n\n同時更新ヘッダー",
+          expectedHeaderSha256: initialHeaderSha,
+        }),
       }),
     ),
     rpc(worker, "/mcp", 3, "tools/call",
@@ -897,23 +923,37 @@ test("POST /setup/header and concurrent remember calls never lose an entry", asy
 
 test("SectionAppender DO serializes concurrent append and updateHeader over async R2", async () => {
   const objects = new Map<string, string>();
+  const etags = new Map<string, string>();
+  let seq = 0;
   const delay = () => new Promise((r) => setTimeout(r, 5));
   const fakeR2 = {
     async get(key: string) {
       await delay();
       if (!objects.has(key)) return null;
       const val = objects.get(key) as string;
-      return { text: async () => val, etag: "v1" };
+      return { text: async () => val, etag: etags.get(key) ?? "v0" };
     },
-    async put(key: string, value: string) {
+    async put(key: string, value: string, opts?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }) {
       await delay();
+      const cur = etags.get(key) ?? null;
+      if (opts?.onlyIf?.etagDoesNotMatch === "*" && cur !== null) return null;
+      if (opts?.onlyIf?.etagMatches !== undefined && cur !== opts.onlyIf.etagMatches) return null;
+      const next = `v${++seq}`;
       objects.set(key, value);
-      return { etag: "v2" };
+      etags.set(key, next);
+      return { etag: next };
+    },
+    async delete(key: string) {
+      await delay();
+      objects.delete(key);
+      etags.delete(key);
     },
     async list(opts: { prefix?: string }) {
       const prefix = opts.prefix ?? "";
       return {
-        objects: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })),
+        objects: [...objects.keys()]
+          .filter((k) => k.startsWith(prefix))
+          .map((key) => ({ key, size: (objects.get(key) ?? "").length, etag: etags.get(key) ?? "v0" })),
         truncated: false,
       };
     },
@@ -979,7 +1019,11 @@ test("POST /setup/header groups archived entries by month and appends to existin
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ section: "shared", header: "# shared\n\n新ヘッダー" }),
+      body: JSON.stringify({
+        section: "shared",
+        header: "# shared\n\n新ヘッダー",
+        expectedHeaderSha256: await sha256Hex("# shared\n\n旧ヘッダー"),
+      }),
     }),
   );
   assert.equal(res.status, 200);
@@ -1008,6 +1052,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
     async put(k, v) { ops.push(`PUT ${k}`); return inner.put(k, v); },
     async delete(k) { ops.push(`DEL ${k}`); return inner.delete ? inner.delete(k) : inner.put(k, ""); },
     async list(p) { ops.push(`LIST ${p}`); return inner.list(p); },
+    async listDetailed(p) { ops.push(`LIST_D ${p}`); return inner.listDetailed(p); },
     async getVersioned(k) {
       ops.push(`GET_V ${k}`);
       const v = await inner.get(k);
@@ -1107,7 +1152,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.ok(ops.some((o: string) => o.startsWith("PUT _system/config-history/")), "updating existing config must save history");
   assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
 
-  // 5. Step 4 single-section preview poll GET /setup/status?preview=shared validates config state before reading spaces/shared.md.
+  // 5. Step 4 single-section preview poll GET /setup/status?preview=shared validates config state and checks pending journal before reading spaces/shared.md.
   ops.splice(0);
   const previewRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/status?preview=shared`, { headers: { cookie } }),
@@ -1116,7 +1161,11 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const previewJson = (await previewRes.json()) as any;
   assert.equal(previewJson.preview.name, "shared");
   assert.equal(previewJson.preview.entryCount, 1);
-  assert.deepEqual(ops, ["GET_V _system/config.json", "GET spaces/shared.md"]);
+  assert.deepEqual(ops, [
+    "GET_V _system/config.json",
+    "GET _system/transactions/shared.json",
+    "GET spaces/shared.md",
+  ]);
 
   // 6. POST /setup/login?boot=1 returns session cookie + boot status in a single round trip.
   ops.splice(0);

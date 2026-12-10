@@ -6,7 +6,6 @@
 // or saving a proposal NEVER touches `spaces/<section>.md`; only an explicit
 // owner approval triggers the serialized header update + entry archival.
 
-import { validateSectionName } from "./acl.js";
 import {
   escapeReservedTagsForModel,
   formatEntryForDisplay,
@@ -207,7 +206,7 @@ export function buildPromotionPrompt(section: string, header: string, entries: E
   ].join("\n");
 }
 
-function isValidStoredProposal(raw: unknown): raw is PromotionProposal {
+export function isValidStoredProposal(raw: unknown): raw is PromotionProposal {
   if (typeof raw !== "object" || raw === null) return false;
   const p = raw as Record<string, unknown>;
   const hasBase =
@@ -235,8 +234,10 @@ function isValidStoredProposal(raw: unknown): raw is PromotionProposal {
 }
 
 /**
- * Persistence for pending promotion drafts under `_system/proposals/<section>.json`.
- * At most one pending draft exists per section; approving or rejecting deletes it.
+ * Read-only view of pending promotion drafts under `_system/proposals/<section>.json`.
+ * All mutations (save, approve, reject) MUST go through `AppendExecutor` /
+ * `SectionAppender` Durable Object so proposal writes and deletes are strictly
+ * serialized per section (spec §3.C step 5).
  */
 export class ProposalStore {
   constructor(private readonly storage: StoragePort) {}
@@ -269,36 +270,5 @@ export class ProposalStore {
       }
     }
     return proposals.sort((a, b) => a.section.localeCompare(b.section));
-  }
-
-  async save(proposal: PromotionProposal): Promise<void> {
-    validateSectionName(proposal.section);
-    const normalizedHeader = validateProposedHeader(proposal.proposedHeader);
-    if (
-      proposal.schemaVersion !== 2 ||
-      !Array.isArray(proposal.sourceEntryIds) ||
-      !proposal.sourceEntryIds.every((id) => isValidEntryId(id))
-    ) {
-      throw new ValidationError("まとめ案は schemaVersion: 2 と有効な sourceEntryIds を指定してください。");
-    }
-    const toStore: PromotionProposal = {
-      ...proposal,
-      schemaVersion: 2,
-      status: proposal.status ?? "pending",
-      proposedHeader: normalizedHeader,
-    };
-    await this.storage.put(proposalKey(proposal.section), JSON.stringify(toStore));
-  }
-
-  async delete(section: string): Promise<boolean> {
-    const key = proposalKey(section);
-    const existing = await this.get(section);
-    if (!existing) return false;
-    if (this.storage.delete) {
-      await this.storage.delete(key);
-    } else {
-      await this.storage.put(key, "");
-    }
-    return true;
   }
 }

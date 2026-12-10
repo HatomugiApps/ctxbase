@@ -1,11 +1,13 @@
-// Durable Object that serializes appends per section.
+// Durable Object that serializes all section mutations per section.
 //
-// The spec requires append atomicity ("同時 remember で追記が消失しない").
-// A Durable Object is single-threaded per object id, so routing every append
-// for a section through the DO named after that section serializes the
-// read-modify-write cycle across all Worker isolates. The mutation itself
-// uses the same core logic (StorageAppendExecutor) as the in-process path,
-// so policy behavior cannot diverge between paths.
+// The spec requires per-section serialization across Worker isolates for
+// appends, owner header updates, proposal save/approve/reject, and transaction
+// journal recovery (spec §3.C). Even though a Durable Object is single-threaded,
+// requests can interleave while awaiting non-storage I/O (R2), so the in-memory
+// KeyedMutex is preserved on every operation.
+//
+// Migration (v1 -> v2) intentionally does NOT use this DO's transaction journal;
+// migration uses single-file putVersioned (CAS) directly (spec §4.1).
 
 import {
   ConflictError,
@@ -13,11 +15,17 @@ import {
   DataFormatError,
   KeyedMutex,
   MigrationRequiredError,
+  NotFoundError,
+  ProposalStaleError,
   ReservedStructureError,
   StorageAppendExecutor,
+  StorageUnavailableError,
+  TransactionConflictError,
+  TransactionInvalidError,
   ValidationError,
   type CtxbaseConfig,
   type Entry,
+  type PromotionProposal,
 } from "../core/index.js";
 import { R2Storage } from "./r2-storage.js";
 
@@ -41,9 +49,41 @@ type AppendDoJob =
       header: string;
       expectedHeaderSha256?: string;
       coveredEntryIds?: string[];
+    }
+  | {
+      op: "saveProposal";
+      section: string;
+      proposal: PromotionProposal;
+      expectedHeaderSha256?: string;
+      onlyIfAbsent?: boolean;
+    }
+  | {
+      op: "approveProposal";
+      section: string;
+      proposalId: string;
+      header?: string;
+    }
+  | {
+      op: "rejectProposal";
+      section: string;
+      proposalId?: string;
+    }
+  | {
+      op: "recover";
+      section: string;
+    }
+  | {
+      op: "ping";
+      section?: string;
     };
 
 function mapDoError(err: unknown): Response | null {
+  if (err instanceof NotFoundError) {
+    return Response.json({ error: "not_found", message: err.message }, { status: 404 });
+  }
+  if (err instanceof ProposalStaleError) {
+    return Response.json({ error: "proposal_stale", message: err.message }, { status: 409 });
+  }
   if (err instanceof ConflictError) {
     return Response.json({ error: "conflict", message: err.message }, { status: 409 });
   }
@@ -76,6 +116,43 @@ function mapDoError(err: unknown): Response | null {
       { status: 422 },
     );
   }
+  if (err instanceof TransactionConflictError) {
+    return Response.json(
+      {
+        error: "transaction_conflict",
+        message: err.message,
+        section: err.section,
+        operationId: err.operationId,
+        conflictKey: err.conflictKey,
+        reason: err.reason,
+      },
+      { status: 409 },
+    );
+  }
+  if (err instanceof TransactionInvalidError) {
+    return Response.json(
+      {
+        error: "transaction_invalid",
+        message: err.message,
+        section: err.section,
+        key: err.key,
+        reason: err.reason,
+      },
+      { status: 503 },
+    );
+  }
+  if (err instanceof StorageUnavailableError) {
+    return Response.json(
+      {
+        error: "storage_unavailable",
+        message: err.message,
+        hasPendingJournal: err.hasPendingJournal,
+        section: err.section,
+        operationId: err.operationId,
+      },
+      { status: 503 },
+    );
+  }
   return null;
 }
 
@@ -83,7 +160,8 @@ export class SectionAppender {
   private readonly storage: R2Storage;
   private readonly fallbackArchive: typeof DEFAULT_ARCHIVE;
   /** Shared across concurrent fetch() calls within this DO instance so R2
-   *  read-modify-write cycles (append and owner header update) never interleave. */
+   *  read-modify-write cycles (append, header update, proposal lifecycle,
+   *  and journal recovery) never interleave. */
   private readonly mutex = new KeyedMutex();
 
   constructor(_state: DurableObjectState, env: AppendDoEnv) {
@@ -105,29 +183,51 @@ export class SectionAppender {
       return new Response("method not allowed", { status: 405 });
     }
     const job = (await request.json()) as AppendDoJob;
-    if (job.op === "updateHeader") {
-      const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
-      try {
+    try {
+      if (job.op === "ping") {
+        if (job.section) {
+          const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+          return Response.json(await executor.ping(job.section));
+        }
+        return Response.json({ ok: true });
+      }
+      if (job.op === "recover") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+        return Response.json(await executor.recover(job.section));
+      }
+      if (job.op === "updateHeader") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
         const result = await executor.updateHeader(job.section, job.header, {
           expectedHeaderSha256: job.expectedHeaderSha256,
           coveredEntryIds: job.coveredEntryIds,
         });
         return Response.json(result);
-      } catch (err) {
-        const mapped = mapDoError(err);
-        if (mapped) return mapped;
-        throw err;
       }
-    }
-    // Archive settings are operator-editable at runtime (v0.2); the calling
-    // worker sends its current values with every job so this DO never acts
-    // on a stale copy captured at construction time.
-    const executor = new StorageAppendExecutor(
-      this.storage,
-      job.archive ?? this.fallbackArchive,
-      this.mutex,
-    );
-    try {
+      if (job.op === "saveProposal") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+        const saved = await executor.saveProposal(job.section, job.proposal, {
+          expectedHeaderSha256: job.expectedHeaderSha256,
+          onlyIfAbsent: job.onlyIfAbsent,
+        });
+        return Response.json(saved);
+      }
+      if (job.op === "approveProposal") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+        const result = await executor.approveProposal(job.section, job.proposalId, job.header);
+        return Response.json(result);
+      }
+      if (job.op === "rejectProposal") {
+        const executor = new StorageAppendExecutor(this.storage, this.fallbackArchive, this.mutex);
+        const result = await executor.rejectProposal(job.section, job.proposalId);
+        return Response.json(result);
+      }
+      // Default op: "append". Archive settings are operator-editable at runtime,
+      // so the calling worker sends its current values with every job.
+      const executor = new StorageAppendExecutor(
+        this.storage,
+        job.archive ?? this.fallbackArchive,
+        this.mutex,
+      );
       const result = await executor.append(job.section, job.entry);
       return Response.json(result);
     } catch (err) {

@@ -134,7 +134,15 @@ export class StaticConfigProvider implements ConfigProvider {
     this.system = buildStaticV2FromCombined(config);
     this.combined = combineConfig(this.ownerHash, this.system);
     this.store = new SystemStore(
-      storage ?? { get: async () => null, put: async () => {}, list: async () => [] },
+      storage ?? {
+        get: async () => null,
+        put: async () => {},
+        delete: async () => {},
+        list: async () => [],
+        listDetailed: async () => [],
+        getVersioned: async () => null,
+        putVersioned: async () => null,
+      },
     );
     this.status = this.store;
   }

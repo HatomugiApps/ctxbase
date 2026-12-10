@@ -1670,7 +1670,7 @@ function renderAdminHeader() {
     if (sec.entryCount > 0 && !window.confirm(title + " の冒頭のまとめを更新しますか？現在ある " + sec.entryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
     setFieldError(hdrErr, ta, "");
     withBusy(save, "保存中…", function () {
-      return api("/setup/header", { section: sec.name, header: ta.value }).then(function (r) {
+      return api("/setup/header", { section: sec.name, header: ta.value, expectedHeaderSha256: sec.headerSha256 }).then(function (r) {
         if (r.status !== 200 || !r.json) { setFieldError(hdrErr, ta, errText(r, "保存できませんでした。")); return; }
         mergeStatus(r.json);
         var n = r.json.archivedCount || 0;

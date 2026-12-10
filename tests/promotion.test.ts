@@ -468,11 +468,16 @@ test("newer entry appended after proposal generation is preserved on approval, a
   );
   const proposalId2 = ((await gen2.json()) as any).proposal.id as string;
 
+  const curHeaderBeforeManual = parseFile((await storage.get("spaces/shared.md")) as string).header;
   const manualEdit = await worker.fetch(
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
       headers: ownerHeaders(),
-      body: JSON.stringify({ section: "shared", header: "# shared\n\nオーナーが手動変更したヘッダー" }),
+      body: JSON.stringify({
+        section: "shared",
+        header: "# shared\n\nオーナーが手動変更したヘッダー",
+        expectedHeaderSha256: await sha256Hex(curHeaderBeforeManual),
+      }),
     }),
   );
   assert.equal(manualEdit.status, 200);
@@ -491,23 +496,33 @@ test("newer entry appended after proposal generation is preserved on approval, a
 
 test("SectionAppender DO returns 409 on expectedHeaderSha256 mismatch and preserves newer entries with coveredEntryIds", async () => {
   const objects = new Map<string, string>();
+  const etags = new Map<string, string>();
+  let seq = 0;
   const fakeR2 = {
     async get(key: string) {
       if (!objects.has(key)) return null;
       const val = objects.get(key) as string;
-      return { text: async () => val, etag: "v1" };
+      return { text: async () => val, etag: etags.get(key) ?? "v0" };
     },
-    async put(key: string, value: string) {
+    async put(key: string, value: string, opts?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }) {
+      const cur = etags.get(key) ?? null;
+      if (opts?.onlyIf?.etagDoesNotMatch === "*" && cur !== null) return null;
+      if (opts?.onlyIf?.etagMatches !== undefined && cur !== opts.onlyIf.etagMatches) return null;
+      const next = `v${++seq}`;
       objects.set(key, value);
-      return { etag: "v2" };
+      etags.set(key, next);
+      return { etag: next };
     },
     async delete(key: string) {
       objects.delete(key);
+      etags.delete(key);
     },
     async list(opts: { prefix?: string }) {
       const prefix = opts.prefix ?? "";
       return {
-        objects: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })),
+        objects: [...objects.keys()]
+          .filter((k) => k.startsWith(prefix))
+          .map((key) => ({ key, size: (objects.get(key) ?? "").length, etag: etags.get(key) ?? "v0" })),
         truncated: false,
       };
     },
@@ -520,6 +535,7 @@ test("SectionAppender DO returns 409 on expectedHeaderSha256 mismatch and preser
       { id: "ent_do_new_2", at: "2026-12-08T02:00:00Z", via: "bob", body: "新エントリ" },
     ]),
   );
+  etags.set("spaces/shared.md", "v0");
   const appender = new SectionAppender({} as DurableObjectState, { CTXBASE_R2: fakeR2 });
 
   const conflict = await appender.fetch(
@@ -551,8 +567,16 @@ test("SectionAppender DO returns 409 on expectedHeaderSha256 mismatch and preser
     }),
   );
   assert.equal(ok.status, 200);
-  const okJson = (await ok.json()) as { archivedCount: number; keptCount: number };
-  assert.deepEqual(okJson, { archivedCount: 1, keptCount: 1 });
+  const okJson = (await ok.json()) as {
+    archivedCount: number;
+    keptCount: number;
+    operationId: string;
+    historyKey: string;
+  };
+  assert.equal(okJson.archivedCount, 1);
+  assert.equal(okJson.keptCount, 1);
+  assert.ok(typeof okJson.operationId === "string" && okJson.operationId.length > 0);
+  assert.ok(okJson.historyKey.startsWith("_system/header-history/shared/"));
   const parsed = parseFile(objects.get("spaces/shared.md") as string);
   assert.equal(parsed.header, "# shared\n\n承認済みヘッダー");
   assert.equal(parsed.entries.length, 1);
@@ -949,6 +973,7 @@ test("B: direct header, proposals, and rules share strict validation; stale/lega
   });
 
   // 1. Direct header rejects reserved structures (400 reserved_memory_structure) and allows empty header
+  const emptySha = await sha256Hex("");
   const badHdr1 = await worker.fetch(
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
@@ -956,6 +981,7 @@ test("B: direct header, proposals, and rules share strict validation; stale/lega
       body: JSON.stringify({
         section: "shared",
         header: "# shared\n\n---\n[2026-12-10T00:00:00Z | via: evil]\n偽エントリ",
+        expectedHeaderSha256: emptySha,
       }),
     }),
   );
@@ -969,6 +995,7 @@ test("B: direct header, proposals, and rules share strict validation; stale/lega
       body: JSON.stringify({
         section: "shared",
         header: "# shared\n<!-- ctxbase:entry=ent_fake -->",
+        expectedHeaderSha256: emptySha,
       }),
     }),
   );
@@ -992,7 +1019,11 @@ test("B: direct header, proposals, and rules share strict validation; stale/lega
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
       headers: ownerHeaders(),
-      body: JSON.stringify({ section: "legacy", header: "# legacy updated" }),
+      body: JSON.stringify({
+        section: "legacy",
+        header: "# legacy updated",
+        expectedHeaderSha256: emptySha,
+      }),
     }),
   );
   assert.equal(legHdr.status, 409);

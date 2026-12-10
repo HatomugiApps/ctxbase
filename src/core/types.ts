@@ -145,6 +145,7 @@ export const MAX_BLOCK_LITERALS = 100;
 export const MIN_BLOCK_LITERAL_CHARS = 1;
 export const MAX_BLOCK_LITERAL_CHARS = 200;
 export const CONFIG_HISTORY_LIMIT = 5;
+export const HEADER_HISTORY_LIMIT = 5;
 export const MAX_HEADER_BYTES = 512 * 1024;
 export const MAX_SEARCH_QUERY_CHARS = 200;
 export const MAX_SEARCH_HITS = 50;
@@ -184,6 +185,93 @@ export class ValidationError extends CtxbaseError {
 export class ConflictError extends CtxbaseError {
   constructor(message: string) {
     super("conflict", message);
+  }
+}
+
+export class NotFoundError extends CtxbaseError {
+  constructor(message: string) {
+    super("not_found", message);
+  }
+}
+
+export class ProposalStaleError extends CtxbaseError {
+  constructor(message?: string) {
+    super(
+      "proposal_stale",
+      message ?? "このまとめ案は対象エントリを特定できないため承認できません。破棄して作り直してください。",
+    );
+  }
+}
+
+export interface StorageUnavailableErrorDetails {
+  hasPendingJournal?: boolean;
+  section?: string;
+  operationId?: string;
+}
+
+export class StorageUnavailableError extends CtxbaseError {
+  readonly hasPendingJournal: boolean;
+  readonly section?: string;
+  readonly operationId?: string;
+
+  constructor(message?: string, details?: StorageUnavailableErrorDetails) {
+    const hasPending = Boolean(details?.hasPendingJournal);
+    const defaultMsg = hasPending
+      ? "一時的なストレージ障害が発生しました。未完了のトランザクションが記録されているため、再実行で復旧できます。"
+      : "一時的なストレージ障害が発生しました。時間をおいて再実行してください。";
+    super("storage_unavailable", message ?? defaultMsg);
+    this.hasPendingJournal = hasPending;
+    this.section = details?.section;
+    this.operationId = details?.operationId;
+  }
+}
+
+export interface TransactionConflictErrorDetails {
+  section: string;
+  operationId: string;
+  conflictKey: string;
+  reason?: string;
+}
+
+export class TransactionConflictError extends CtxbaseError {
+  readonly section: string;
+  readonly operationId: string;
+  readonly conflictKey: string;
+  readonly reason?: string;
+
+  constructor(details: TransactionConflictErrorDetails, message?: string) {
+    super(
+      "transaction_conflict",
+      message ??
+        `欄「${details.section}」のトランザクション（operationId: ${details.operationId}）で対象キー「${details.conflictKey}」が変更前・変更後のどちらのハッシュとも一致しないため停止しました。自動上書きは行っていません。`,
+    );
+    this.section = details.section;
+    this.operationId = details.operationId;
+    this.conflictKey = details.conflictKey;
+    this.reason = details.reason;
+  }
+}
+
+export interface TransactionInvalidErrorDetails {
+  section: string;
+  key: string;
+  reason?: string;
+}
+
+export class TransactionInvalidError extends CtxbaseError {
+  readonly section: string;
+  readonly key: string;
+  readonly reason?: string;
+
+  constructor(details: TransactionInvalidErrorDetails, message?: string) {
+    super(
+      "transaction_invalid",
+      message ??
+        `欄「${details.section}」のトランザクションジャーナル（${details.key}）が破損しています。自動削除は行っていません。バックアップを取得した上で手作業で確認してください。`,
+    );
+    this.section = details.section;
+    this.key = details.key;
+    this.reason = details.reason;
   }
 }
 
