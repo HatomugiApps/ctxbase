@@ -578,10 +578,20 @@ test("integration: owner token rotation invalidates old Cookie across ALL admin 
   }
 
   // 3. OAuth authorize GET does NOT treat old Cookie as signed in, and POST rejects owner_session=1
+  const regRes = await workerAfter.fetch(
+    new Request(`${ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://client.example/cb"], client_name: "SessionTest" }),
+    }),
+  );
+  assert.equal(regRes.status, 201);
+  const regClientId = ((await regRes.json()) as { client_id: string }).client_id;
+
   const challenge = await pkceChallenge("rotation-verifier-0123456789-abcdefghijklmnopqrstuvwxyz");
   const authUrl = `${ORIGIN}/oauth/authorize?${new URLSearchParams({
     response_type: "code",
-    client_id: "c1",
+    client_id: regClientId,
     redirect_uri: "https://client.example/cb",
     state: "s1",
     code_challenge: challenge,
@@ -613,7 +623,7 @@ test("integration: owner token rotation invalidates old Cookie across ALL admin 
       },
       body: new URLSearchParams({
         csrf_token: oauthCsrf,
-        client_id: "c1",
+        client_id: regClientId,
         redirect_uri: "https://client.example/cb",
         state: "s1",
         code_challenge: challenge,

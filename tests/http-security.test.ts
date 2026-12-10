@@ -175,6 +175,26 @@ test("unit: verifySameOrigin enforces exact Origin match and Sec-Fetch-Site: sam
       `Sec-Fetch-Site ${badSfs} must be rejected`,
     );
   }
+  // Native HTML <form method="POST"> under Referrer-Policy: no-referrer sends Origin: null + Sec-Fetch-Site: same-origin:
+  // rejected by default, accepted ONLY when allowNullOriginWhenSameOriginFetchSite is opted in AND Sec-Fetch-Site === same-origin.
+  const nullSameOriginReq = new Request(`${ORIGIN}/oauth/authorize`, {
+    method: "POST",
+    headers: { origin: "null", "sec-fetch-site": "same-origin" },
+  });
+  assert.equal(verifySameOrigin(nullSameOriginReq).ok, false);
+  assert.equal(verifySameOrigin(nullSameOriginReq, { allowNullOriginWhenSameOriginFetchSite: true }).ok, true);
+  // Origin: null without Sec-Fetch-Site: same-origin MUST stay rejected even with the opt-in
+  for (const badSfs of [null, "cross-site", "same-site", "none"]) {
+    const hdrs: Record<string, string> = { origin: "null" };
+    if (badSfs !== null) hdrs["sec-fetch-site"] = badSfs;
+    assert.equal(
+      verifySameOrigin(new Request(`${ORIGIN}/oauth/authorize`, { method: "POST", headers: hdrs }), {
+        allowNullOriginWhenSameOriginFetchSite: true,
+      }).ok,
+      false,
+      `Origin: null with Sec-Fetch-Site=${String(badSfs)} must be rejected`,
+    );
+  }
 });
 
 test("unit: buildSetupCsp and buildOAuthCsp enforce strict directives and redirect origin allowlist", () => {
@@ -486,9 +506,19 @@ test("integration: login and OAuth authorize enforce Origin, double-submit CSRF,
   assert.equal(((await loginNoCsrf.json()) as { error: string }).error, "csrf_failed");
 
   // --- OAuth authorize ---
+  const regRes = await worker.fetch(
+    new Request(`${ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://client.example/callback"], client_name: "SecTest" }),
+    }),
+  );
+  assert.equal(regRes.status, 201);
+  const oauthClientId = ((await regRes.json()) as { client_id: string }).client_id;
+
   const authUrl = `${ORIGIN}/oauth/authorize?${new URLSearchParams({
     response_type: "code",
-    client_id: "c1",
+    client_id: oauthClientId,
     redirect_uri: "https://client.example/callback",
     state: "st1",
     code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
@@ -524,7 +554,7 @@ test("integration: login and OAuth authorize enforce Origin, double-submit CSRF,
       },
       body: new URLSearchParams({
         csrf_token: oauthCsrf,
-        client_id: "c1",
+        client_id: oauthClientId,
         redirect_uri: "https://client.example/callback",
         state: "st1",
         code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
@@ -549,7 +579,7 @@ test("integration: login and OAuth authorize enforce Origin, double-submit CSRF,
       },
       body: new URLSearchParams({
         csrf_token: loginCsrf.token,
-        client_id: "c1",
+        client_id: oauthClientId,
         redirect_uri: "https://client.example/callback",
         state: "st1",
         code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",

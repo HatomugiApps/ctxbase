@@ -229,14 +229,27 @@ async function tokenRequest(worker: WorkerHandle, fields: Record<string, string>
   return { status: res.status, json: (await res.json().catch(() => null)) as any };
 }
 
-async function oauthPair(worker: WorkerHandle, agentId: string): Promise<{ access: string; refresh: string }> {
+async function registerOAuthClient(worker: WorkerHandle, redirectUri = "https://client.example/callback"): Promise<string> {
+  const reg = await worker.fetch(
+    new Request(`${ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "v02-test" }),
+    }),
+  );
+  assert.equal(reg.status, 201);
+  return ((await reg.json()) as { client_id: string }).client_id;
+}
+
+async function oauthPair(worker: WorkerHandle, agentId: string): Promise<{ access: string; refresh: string; clientId: string }> {
+  const clientId = await registerOAuthClient(worker);
   const verifier = `verifier-${agentId}-0123456789-abcdefghijklmnopqrstuvwxyz`;
   const challenge = await pkceChallenge(verifier);
   const formRes = await worker.fetch(
     new Request(
       `${ORIGIN}/oauth/authorize?${new URLSearchParams({
         response_type: "code",
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,
@@ -260,7 +273,7 @@ async function oauthPair(worker: WorkerHandle, agentId: string): Promise<{ acces
       },
       body: new URLSearchParams({
         csrf_token: csrfMatch[1],
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,
@@ -276,13 +289,13 @@ async function oauthPair(worker: WorkerHandle, agentId: string): Promise<{ acces
     grant_type: "authorization_code",
     code,
     redirect_uri: "https://client.example/callback",
-    client_id: "client-1",
+    client_id: clientId,
     code_verifier: verifier,
   });
   assert.equal(tokens.status, 200);
-  assert.ok(String(tokens.json.access_token).startsWith("ctxa1."));
-  assert.ok(String(tokens.json.refresh_token).startsWith("ctxr1."));
-  return { access: tokens.json.access_token, refresh: tokens.json.refresh_token };
+  assert.ok(String(tokens.json.access_token).startsWith("ctxa2."));
+  assert.ok(String(tokens.json.refresh_token).startsWith("ctxr2."));
+  return { access: tokens.json.access_token, refresh: tokens.json.refresh_token, clientId };
 }
 
 test("OAuth issues a refresh token; refresh rotates; epoch bump revokes both token kinds", async () => {
@@ -294,19 +307,19 @@ test("OAuth issues a refresh token; refresh rotates; epoch bump revokes both tok
   });
 
   const pair = await oauthPair(worker, "bob");
-  const useAccess = await rpc(worker, "/mcp", 1, "tools/call",
+  const useAccess = await rpc(worker, "/mcp/bob", 1, "tools/call",
     { name: "remember", arguments: { section: "shared", text: "OAuthの記憶" } }, pair.access);
   assert.equal(useAccess.json.result.isError, false);
 
-  // Refresh rotates: a new pair comes back and its access token works.
+  // Refresh rotates: a new pair comes back and its access token works (resource/client_id omitted inherits signed binding).
   const refreshed = await tokenRequest(worker, { grant_type: "refresh_token", refresh_token: pair.refresh });
   assert.equal(refreshed.status, 200);
-  assert.ok(String(refreshed.json.refresh_token).startsWith("ctxr1."));
-  const useRefreshed = await rpc(worker, "/mcp", 2, "initialize", {}, refreshed.json.access_token);
+  assert.ok(String(refreshed.json.refresh_token).startsWith("ctxr2."));
+  const useRefreshed = await rpc(worker, "/mcp/bob", 2, "initialize", {}, refreshed.json.access_token);
   assert.equal(useRefreshed.status, 200);
 
   // Garbage refresh tokens are refused.
-  const garbage = await tokenRequest(worker, { grant_type: "refresh_token", refresh_token: "ctxr1.bogus.token" });
+  const garbage = await tokenRequest(worker, { grant_type: "refresh_token", refresh_token: "ctxr2.bogus.token" });
   assert.equal(garbage.status, 400);
 
   // Revoke bob (epoch bump): the outstanding refresh AND access tokens die.
@@ -322,12 +335,12 @@ test("OAuth issues a refresh token; refresh rotates; epoch bump revokes both tok
   });
   assert.equal(afterRevoke.status, 400);
   assert.equal(afterRevoke.json.error, "invalid_grant");
-  const staleAccess = await rpc(worker, "/mcp", 3, "initialize", {}, refreshed.json.access_token);
+  const staleAccess = await rpc(worker, "/mcp/bob", 3, "initialize", {}, refreshed.json.access_token);
   assert.equal(staleAccess.status, 401);
 
   // A fresh authorization under the new epoch works again.
   const pair2 = await oauthPair(worker, "bob");
-  const okAgain = await rpc(worker, "/mcp", 4, "initialize", {}, pair2.access);
+  const okAgain = await rpc(worker, "/mcp/bob", 4, "initialize", {}, pair2.access);
   assert.equal(okAgain.status, 200);
 });
 
@@ -548,11 +561,12 @@ test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP non
 
 test("GUI: consent screen skips the token field for session browsers, and typing the token once starts the session", async () => {
   const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const clientId = await registerOAuthClient(worker);
   const verifier = "gui-consent-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
   const challenge = await pkceChallenge(verifier);
   const params = {
     response_type: "code",
-    client_id: "client-1",
+    client_id: clientId,
     redirect_uri: "https://client.example/callback",
     state: "st",
     code_challenge: challenge,
@@ -587,7 +601,7 @@ test("GUI: consent screen skips the token field for session browsers, and typing
       },
       body: new URLSearchParams({
         csrf_token: authedCsrf,
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,
@@ -612,7 +626,7 @@ test("GUI: consent screen skips the token field for session browsers, and typing
       },
       body: new URLSearchParams({
         csrf_token: anonCsrf,
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,

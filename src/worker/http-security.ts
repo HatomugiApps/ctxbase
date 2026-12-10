@@ -31,27 +31,48 @@ export interface OriginVerificationResult {
   reason?: "missing_origin" | "origin_mismatch" | "cross_site_fetch";
 }
 
+export interface VerifySameOriginOptions {
+  /**
+   * Under `Referrer-Policy: no-referrer`, browsers send `Origin: null` on native
+   * HTML `<form method="POST">` navigations even for same-origin submissions,
+   * while still attaching the browser-enforced `Sec-Fetch-Site: same-origin` header.
+   * Enable ONLY on native form POST handlers that also verify double-submit CSRF.
+   */
+  allowNullOriginWhenSameOriginFetchSite?: boolean;
+}
+
 /**
  * Verify that a state-changing browser request comes from the exact same origin.
- * - `Origin` header MUST be present and match `new URL(request.url).origin` verbatim.
+ * - `Origin` header MUST be present and match `new URL(request.url).origin` verbatim
+ *   (or `Origin: null` ONLY when `allowNullOriginWhenSameOriginFetchSite` is set AND
+ *   `Sec-Fetch-Site` is literally `same-origin`).
  * - If `Sec-Fetch-Site` is present, ONLY `same-origin` is allowed.
  */
-export function verifySameOrigin(request: Request): OriginVerificationResult {
+export function verifySameOrigin(
+  request: Request,
+  opts: VerifySameOriginOptions = {},
+): OriginVerificationResult {
   const expectedOrigin = new URL(request.url).origin;
   const origin = request.headers.get("origin");
   if (!origin) {
     return { ok: false, reason: "missing_origin" };
   }
-  if (origin !== expectedOrigin) {
-    return { ok: false, reason: "origin_mismatch" };
-  }
   const secFetchSite = request.headers.get("sec-fetch-site");
-  if (secFetchSite !== null) {
-    if (secFetchSite.trim().toLowerCase() !== "same-origin") {
-      return { ok: false, reason: "cross_site_fetch" };
-    }
+  const normalizedSfs = secFetchSite !== null ? secFetchSite.trim().toLowerCase() : null;
+  if (normalizedSfs !== null && normalizedSfs !== "same-origin") {
+    return { ok: false, reason: "cross_site_fetch" };
   }
-  return { ok: true };
+  if (origin === expectedOrigin) {
+    return { ok: true };
+  }
+  if (
+    opts.allowNullOriginWhenSameOriginFetchSite &&
+    origin === "null" &&
+    normalizedSfs === "same-origin"
+  ) {
+    return { ok: true };
+  }
+  return { ok: false, reason: "origin_mismatch" };
 }
 
 /** Verify the `X-Ctxbase-CSRF` header against the authenticated owner session's jti and epoch. */

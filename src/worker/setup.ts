@@ -123,6 +123,7 @@ import {
 } from "./http-security.js";
 import type { ProposalGenerator } from "./promotion-llm.js";
 import { inspectRateLimitBindings, type RateLimiterBindings } from "./rate-limit.js";
+import { OAuthStore } from "./oauth-store.js";
 import {
   issueFormCsrfCookie,
   issueOwnerSessionCookie,
@@ -2031,6 +2032,7 @@ export async function handleSetupDiagnostics(
   proposalGenerator?: ProposalGenerator | null,
   rateLimiters?: RateLimiterBindings,
   requestId = "",
+  oauthStore?: OAuthStore,
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
@@ -2045,13 +2047,16 @@ export async function handleSetupDiagnostics(
     return unauthorized(requestId);
   }
 
-  const [snapshot, configHistory, spaceKeys, pendingTransactions, headerHistoryKeys] = await Promise.all([
-    provider.getSnapshot(true),
-    provider.store.listConfigHistory(),
-    storage.list("spaces/"),
-    inspectPendingTransactions(storage),
-    storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
-  ]);
+  const effectiveOAuthStore = oauthStore ?? new OAuthStore(storage);
+  const [snapshot, configHistory, spaceKeys, pendingTransactions, headerHistoryKeys, oauthSummary] =
+    await Promise.all([
+      provider.getSnapshot(true),
+      provider.store.listConfigHistory(),
+      storage.list("spaces/"),
+      inspectPendingTransactions(storage),
+      storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
+      effectiveOAuthStore.inspectDiagnostics(),
+    ]);
 
   const rateLimitBindings = inspectRateLimitBindings(rateLimiters);
 
@@ -2139,6 +2144,7 @@ export async function handleSetupDiagnostics(
       configured: Boolean(proposalGenerator),
       provider: proposalGenerator?.provider ?? null,
     },
+    oauth: oauthSummary,
     recoverySteps,
   });
 }

@@ -165,7 +165,7 @@ test("OAuth flow: register -> owner-approved authorize -> token (PKCE) -> MCP ca
   assert.equal(approve.status, 302);
   const location = new URL(approve.headers.get("location") as string);
   const code = location.searchParams.get("code") as string;
-  assert.ok(code.startsWith("ctxc1."));
+  assert.ok(code.length >= 43 && !code.includes("."));
 
   const tokenRes = await worker.fetch(
     new Request(`${ORIGIN}/oauth/token`, {
@@ -182,17 +182,31 @@ test("OAuth flow: register -> owner-approved authorize -> token (PKCE) -> MCP ca
   );
   assert.equal(tokenRes.status, 200);
   const { access_token } = (await tokenRes.json()) as any;
-  assert.ok(access_token.startsWith("ctxa1."));
+  assert.ok(access_token.startsWith("ctxa2."));
 
-  const rem = await rpc(worker, 1, "tools/call", {
-    name: "remember",
-    arguments: { section: "shared", text: "OAuth経由の記憶" },
-  }, access_token);
-  assert.equal(rem.json.result.isError, false);
+  // Bare /mcp refuses OAuth access tokens (Bearer compatibility only); per-agent /mcp/bob accepts it
+  const bareRes = await rpc(worker, 0, "initialize", {}, access_token);
+  assert.equal(bareRes.status, 401);
+
+  const remRes = await worker.fetch(
+    new Request(`${ORIGIN}/mcp/bob`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "remember", arguments: { section: "shared", text: "OAuth経由の記憶" } },
+      }),
+    }),
+  );
+  assert.equal(remRes.status, 200);
+  const rem = (await remRes.json()) as any;
+  assert.equal(rem.result.isError, false);
   const ctx = await rpc(worker, 2, "tools/call", { name: "read_context", arguments: {} }, "alice-token");
   assert.ok((ctx.json.result.content[0].text as string).includes("via: bob"));
 
-  // wrong PKCE verifier is rejected
+  // Code replay (even with wrong verifier) is rejected as invalid_grant
   const bad = await worker.fetch(
     new Request(`${ORIGIN}/oauth/token`, {
       method: "POST",

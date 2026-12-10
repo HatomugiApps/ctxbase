@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { InMemoryStorage, renderFile, sha256Hex } from "../src/core/index.js";
+import { InMemoryStorage, SYSTEM_CONFIG_KEY, renderFile, sha256Hex } from "../src/core/index.js";
 import { StorageConfigProvider } from "../src/worker/config.js";
 import { createWorker } from "../src/worker/index.js";
 
@@ -1154,12 +1154,22 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
     assert.equal(oldSessionCookie.httpOnly, true);
     assert.equal(oldSessionCookie.sameSite, "Lax");
 
-    // 2. Visit /oauth/authorize while signed in -> zero CSP violations, DADS rendered, explicit consent still shown
+    // 2. Register an OAuth client and visit /oauth/authorize while signed in -> zero CSP violations, DADS rendered, explicit consent still shown
+    const browserOAuthRegRes = await fetch(`${ctxBase}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: ["http://127.0.0.1:19999/callback"],
+        client_name: "Browser OAuth Test App",
+      }),
+    });
+    assert.equal(browserOAuthRegRes.status, 201);
+    const browserOAuthClientId = ((await browserOAuthRegRes.json()) as { client_id: string }).client_id;
     const oauthUrl =
       `${ctxBase}/oauth/authorize?` +
       new URLSearchParams({
         response_type: "code",
-        client_id: "browser-oauth-client",
+        client_id: browserOAuthClientId,
         redirect_uri: "http://127.0.0.1:19999/callback",
         state: "st-browser",
         code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
@@ -1168,14 +1178,24 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
       }).toString();
     await browser.send("Page.navigate", { url: oauthUrl });
     await browser.waitFor(`document.querySelector('form[action="/oauth/authorize"] button[type="submit"]') !== null`, "OAuth consent screen rendered");
-    const oauthCheck = await browser.evaluate<{ hasSubmit: boolean; signedIn: boolean; hasCsrf: boolean }>(`(() => ({
+    const oauthCheck = await browser.evaluate<{
+      hasSubmit: boolean;
+      signedIn: boolean;
+      hasCsrf: boolean;
+      hasUnverifiedSection: boolean;
+      hidesSectionNames: boolean;
+    }>(`(() => ({
       hasSubmit: Boolean(document.querySelector('button[type="submit"]')),
       signedIn: document.body.textContent.includes("サインイン済み"),
       hasCsrf: Boolean(document.querySelector('input[name="csrf_token"]')?.value),
+      hasUnverifiedSection: Boolean(document.querySelector('section.unverified')) && document.body.textContent.includes("未検証の申告") && document.body.textContent.includes("Browser OAuth Test App"),
+      hidesSectionNames: !document.body.textContent.includes("spaces/") && !document.body.textContent.includes("agent-bob"),
     }))()`);
     assert.equal(oauthCheck.hasSubmit, true);
     assert.equal(oauthCheck.signedIn, true);
     assert.equal(oauthCheck.hasCsrf, true);
+    assert.equal(oauthCheck.hasUnverifiedSection, true);
+    assert.equal(oauthCheck.hidesSectionNames, true);
 
     // 3. Return to /setup and execute "すべてのブラウザをサインアウト" (POST /setup/session/revoke-all)
     await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
@@ -1311,5 +1331,222 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     await new Promise<void>((resolve, reject) => evilServer.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): H OAuth consent screen POST 302 redirect to localhost different port succeeds without form-action CSP block, keyboard submit works, and error fallback locks form-action to self", async (t) => {
+  const chrome = findChromeBinary();
+  if (!chrome) {
+    t.skip("Chrome/Edge binary not found for real-browser test");
+    return;
+  }
+
+  const ownerToken = "browser-h-owner-token";
+  const storage = new InMemoryStorage();
+  const initialV2 = {
+    schemaVersion: 2,
+    agents: [
+      {
+        id: "bob",
+        label: "Bob AI",
+        authKind: "oauth",
+        tokenEpoch: 0,
+        read: ["shared", "secret-project"],
+        write: ["shared", "inbox"],
+      },
+    ],
+    knownSections: ["shared", "inbox", "secret-project"],
+    archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
+    extraBlockLiterals: [],
+    rulesText: "",
+    maxEntryChars: 4000,
+    onboarding: { status: "completed" },
+    ownerSessionEpoch: 0,
+  };
+  await storage.put(SYSTEM_CONFIG_KEY, JSON.stringify(initialV2, null, 2));
+
+  const provider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider: provider,
+    oauthSecret: "browser-h-oauth-secret-0123456789",
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const ctxBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // Separate local callback server on a different port, accessed via `localhost` hostname
+  let receivedCallback: { code: string | null; state: string | null; error: string | null } | null = null;
+  const callbackServer = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://localhost");
+    if (u.pathname === "/callback") {
+      receivedCallback = {
+        code: u.searchParams.get("code"),
+        state: u.searchParams.get("state"),
+        error: u.searchParams.get("error"),
+      };
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><body><div id='cb-ok'>callback received</div></body></html>");
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise<void>((resolve) => callbackServer.listen(0, resolve));
+  const cbPort = (callbackServer.address() as AddressInfo).port;
+  const localhostRedirectUri = `http://localhost:${cbPort}/callback`;
+
+  const browser = await launchHeadlessChrome(chrome);
+  try {
+    // 1. Register client with localhost:<cbPort> redirect_uri and declared client_name
+    const regRes = await fetch(`${ctxBase}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: [localhostRedirectUri],
+        client_name: "Untrusted Self-Declared App",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { client_id: clientId } = (await regRes.json()) as { client_id: string };
+
+    // 2. Navigate to /oauth/authorize -> verify DADS layout, unverified name separation,
+    //    permitted section name (`secret-project`) NOT exposed before auth, and zero CSP violations
+    const verifier = "browser-h-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    let bin = "";
+    for (const b of new Uint8Array(digest)) bin += String.fromCharCode(b);
+    const challenge = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+    const authorizeUrl =
+      `${ctxBase}/oauth/authorize?` +
+      new URLSearchParams({
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: localhostRedirectUri,
+        state: "st-localhost-port",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        resource: `${ctxBase}/mcp/bob`,
+      }).toString();
+
+    await browser.send("Page.navigate", { url: authorizeUrl });
+    await browser.waitFor(`document.querySelector('input[name="owner_token"]') !== null`, "OAuth consent screen loaded");
+
+    const screenCheck = await browser.evaluate<{
+      hasUnverified: boolean;
+      hasVerifiedSection: boolean;
+      leaksPermittedSection: boolean;
+      approveHeight: number;
+      denyHeight: number;
+    }>(`(() => {
+      const approveBtn = document.querySelector('button[value="approve"]');
+      const denyBtn = document.querySelector('button[value="deny"]');
+      return {
+        hasUnverified: Boolean(document.querySelector('section.unverified')) && document.body.textContent.includes("Untrusted Self-Declared App") && document.body.textContent.includes("未検証の申告"),
+        hasVerifiedSection: Boolean(document.querySelector('section.summary')) && document.body.textContent.includes("bob"),
+        leaksPermittedSection: document.body.textContent.includes("secret-project"),
+        approveHeight: approveBtn ? approveBtn.getBoundingClientRect().height : 0,
+        denyHeight: denyBtn ? denyBtn.getBoundingClientRect().height : 0,
+      };
+    })()`);
+    assert.equal(screenCheck.hasUnverified, true);
+    assert.equal(screenCheck.hasVerifiedSection, true);
+    assert.equal(screenCheck.leaksPermittedSection, false, "permitted section names must never leak before owner auth");
+    assert.ok(screenCheck.approveHeight >= 44, `approve button height >= 44px, got ${screenCheck.approveHeight}`);
+    assert.ok(screenCheck.denyHeight >= 44, `deny button height >= 44px, got ${screenCheck.denyHeight}`);
+
+    // 3. Submit via keyboard (Enter inside owner_token input) -> Chrome MUST follow 302 to http://localhost:<cbPort>/callback without form-action CSP error!
+    await browser.evaluate(`(() => {
+      const inp = document.querySelector('input[name="owner_token"]');
+      inp.focus();
+      inp.value = ${JSON.stringify(ownerToken)};
+    })()`);
+    await browser.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+    await browser.send("Input.dispatchKeyEvent", {
+      type: "char",
+      text: "\r",
+      unmodifiedText: "\r",
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+    });
+    await browser.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+    await browser.waitFor(`document.getElementById("cb-ok") !== null`, "Chrome followed 302 redirect to localhost callback port");
+
+    assert.ok(receivedCallback, "callback server must receive the 302 redirect");
+    assert.equal((receivedCallback as { state: string | null }).state, "st-localhost-port");
+    assert.equal((receivedCallback as { error: string | null }).error, null);
+    const authCode = (receivedCallback as { code: string | null }).code;
+    assert.ok(authCode && authCode.length >= 43 && !authCode.includes("."), "code must be >=32-byte opaque random string");
+
+    // Exchange code via HTTP and verify MCP works on /mcp/bob
+    const tokRes = await fetch(`${ctxBase}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        redirect_uri: localhostRedirectUri,
+        client_id: clientId,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(tokRes.status, 200);
+    const tokJson = (await tokRes.json()) as { access_token: string };
+    assert.ok(tokJson.access_token.startsWith("ctxa2."));
+
+    // 4. Error fallback page (unregistered client) locks form-action to 'self' only and renders cleanly
+    const errUrl = `${ctxBase}/oauth/authorize?response_type=code&client_id=no_such_client_12345&redirect_uri=${encodeURIComponent(localhostRedirectUri)}&state=s1&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${ctxBase}/mcp/bob`)}`;
+    const errFetch = await fetch(errUrl, { redirect: "manual" });
+    assert.equal(errFetch.status, 400);
+    assert.equal(errFetch.headers.get("location"), null);
+    assert.ok((errFetch.headers.get("content-security-policy") ?? "").includes("form-action 'self';"));
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await new Promise<void>((resolve, reject) => callbackServer.close((err) => (err ? reject(err) : resolve())));
   }
 });

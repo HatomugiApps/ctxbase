@@ -97,13 +97,22 @@ async function pkceChallenge(verifier: string): Promise<string> {
 }
 
 async function oauthAccessToken(worker: WorkerHandle, agentId: string): Promise<string> {
+  const reg = await worker.fetch(
+    new Request(`${ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://client.example/callback"], client_name: "promo-test" }),
+    }),
+  );
+  assert.equal(reg.status, 201);
+  const { client_id: clientId } = (await reg.json()) as { client_id: string };
   const verifier = `verifier-${agentId}-0123456789-abcdefghijklmnopqrstuvwxyz`;
   const challenge = await pkceChallenge(verifier);
   const formRes = await worker.fetch(
     new Request(
       `${ORIGIN}/oauth/authorize?${new URLSearchParams({
         response_type: "code",
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,
@@ -127,7 +136,7 @@ async function oauthAccessToken(worker: WorkerHandle, agentId: string): Promise<
       },
       body: new URLSearchParams({
         csrf_token: csrfMatch[1],
-        client_id: "client-1",
+        client_id: clientId,
         redirect_uri: "https://client.example/callback",
         state: "st",
         code_challenge: challenge,
@@ -137,6 +146,7 @@ async function oauthAccessToken(worker: WorkerHandle, agentId: string): Promise<
       redirect: "manual",
     }),
   );
+  assert.equal(approve.status, 302);
   const code = new URL(approve.headers.get("location") as string).searchParams.get("code") as string;
   const tok = await worker.fetch(
     new Request(`${ORIGIN}/oauth/token`, {
@@ -146,11 +156,12 @@ async function oauthAccessToken(worker: WorkerHandle, agentId: string): Promise<
         grant_type: "authorization_code",
         code,
         redirect_uri: "https://client.example/callback",
-        client_id: "client-1",
+        client_id: clientId,
         code_verifier: verifier,
       }).toString(),
     }),
   );
+  assert.equal(tok.status, 200);
   const json = (await tok.json()) as { access_token: string };
   return json.access_token;
 }

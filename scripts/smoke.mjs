@@ -164,18 +164,125 @@ check(
     setupJson.agents.some((a) => a.id === "claude-code" && a.sharedRecorded === true),
 );
 
-// v0.2: OAuth through the bare /mcp endpoint is refused with guidance.
+// P0 (H): OAuth full HTTP round trip (register -> authorize -> exchange -> /mcp/<agent> -> refresh -> code replay rejected).
 const unbound = await fetch(
   `${base}/oauth/authorize?response_type=code&client_id=c1&redirect_uri=${encodeURIComponent(
     "https://client.example/callback",
   )}&code_challenge=abc&code_challenge_method=S256`,
+  { redirect: "manual" },
 );
 const unboundText = await unbound.text();
 check(
-  "OAuth authorize without a per-agent URL is refused with guidance",
-  unbound.status === 400 && unboundText.includes("/setup"),
+  "OAuth authorize with unregistered client is refused with 400 (no redirect)",
+  unbound.status === 400 && unbound.headers.get("location") === null && unboundText.includes("/setup"),
   String(unbound.status),
 );
+
+const oauthReg = await fetch(`${base}/oauth/register`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    redirect_uris: ["https://client.example/callback"],
+    client_name: "smoke-oauth-client",
+  }),
+});
+const oauthRegJson = await oauthReg.json();
+check("OAuth register returns 201 + server client_id", oauthReg.status === 201 && typeof oauthRegJson.client_id === "string");
+
+const smokeVerifier = "smoke-oauth-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+const smokeChallenge = createHash("sha256").update(smokeVerifier).digest("base64url");
+const oauthFormRes = await fetch(
+  `${base}/oauth/authorize?${new URLSearchParams({
+    response_type: "code",
+    client_id: oauthRegJson.client_id,
+    redirect_uri: "https://client.example/callback",
+    state: "smoke-state",
+    code_challenge: smokeChallenge,
+    code_challenge_method: "S256",
+    resource: `${base}/mcp/claude-code`,
+  }).toString()}`,
+  { redirect: "manual" },
+);
+const oauthFormHtml = await oauthFormRes.text();
+const oauthCsrfToken = /name="csrf_token" value="([^"]+)"/.exec(oauthFormHtml)?.[1] ?? "";
+const oauthCsrfCookie = (oauthFormRes.headers.get("set-cookie") ?? "").split(";")[0];
+check("OAuth authorize GET returns 200 consent screen with CSRF", oauthFormRes.status === 200 && Boolean(oauthCsrfToken));
+
+const oauthApprove = await fetch(`${base}/oauth/authorize`, {
+  method: "POST",
+  headers: {
+    "content-type": "application/x-www-form-urlencoded",
+    origin: base,
+    cookie: oauthCsrfCookie,
+  },
+  body: new URLSearchParams({
+    csrf_token: oauthCsrfToken,
+    client_id: oauthRegJson.client_id,
+    redirect_uri: "https://client.example/callback",
+    state: "smoke-state",
+    code_challenge: smokeChallenge,
+    code_challenge_method: "S256",
+    resource: `${base}/mcp/claude-code`,
+    owner_token: "smoke-owner-token",
+  }).toString(),
+  redirect: "manual",
+});
+const oauthLoc = oauthApprove.headers.get("location") ? new URL(oauthApprove.headers.get("location")) : null;
+const oauthCode = oauthLoc?.searchParams.get("code") ?? "";
+check("OAuth authorize POST issues 302 with opaque code", oauthApprove.status === 302 && oauthCode.length >= 43 && !oauthCode.includes("."));
+
+const oauthTokenRes = await fetch(`${base}/oauth/token`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    grant_type: "authorization_code",
+    code: oauthCode,
+    redirect_uri: "https://client.example/callback",
+    client_id: oauthRegJson.client_id,
+    code_verifier: smokeVerifier,
+  }).toString(),
+});
+const oauthTokenJson = await oauthTokenRes.json();
+check("OAuth token exchange returns v2 access + refresh tokens", oauthTokenRes.status === 200 && String(oauthTokenJson.access_token).startsWith("ctxa2.") && String(oauthTokenJson.refresh_token).startsWith("ctxr2."));
+
+const oauthCodeReplay = await fetch(`${base}/oauth/token`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    grant_type: "authorization_code",
+    code: oauthCode,
+    redirect_uri: "https://client.example/callback",
+    client_id: oauthRegJson.client_id,
+    code_verifier: smokeVerifier,
+  }).toString(),
+});
+const oauthReplayJson = await oauthCodeReplay.json();
+check("OAuth code replay is rejected with invalid_grant", oauthCodeReplay.status === 400 && oauthReplayJson.error === "invalid_grant");
+
+const oauthBareMcp = await fetch(`${base}/mcp`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${oauthTokenJson.access_token}`, "content-type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "initialize", params: {} }),
+});
+check("Bare /mcp rejects OAuth access tokens (401)", oauthBareMcp.status === 401);
+
+const oauthAgentMcp = await fetch(`${base}/mcp/claude-code`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${oauthTokenJson.access_token}`, "content-type": "application/json" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "initialize", params: {} }),
+});
+check("Per-agent /mcp/<agent> accepts bound OAuth access token (200)", oauthAgentMcp.status === 200);
+
+const oauthRefresh = await fetch(`${base}/oauth/token`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: oauthTokenJson.refresh_token,
+  }).toString(),
+});
+const oauthRefreshJson = await oauthRefresh.json();
+check("OAuth refresh rotates token pair when client_id/resource omitted", oauthRefresh.status === 200 && String(oauthRefreshJson.access_token).startsWith("ctxa2.") && String(oauthRefreshJson.refresh_token).startsWith("ctxr2."));
 
 // v0.2: connection detection is by MCP traffic (lastSeenAt), not test writes.
 check(

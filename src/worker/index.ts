@@ -97,6 +97,7 @@ import {
   handleToken,
   protectedResourceMetadata,
 } from "./oauth.js";
+import { OAuthStore } from "./oauth-store.js";
 import {
   resolveProposalGenerator,
   type PromotionLlmEnv,
@@ -393,6 +394,10 @@ export function createWorker(deps: {
   logger?: StructuredLogger;
   /** Optional backup/restore transfer handler hook (wired to OWNER_TRANSFER_RATE_LIMITER; full impl in Stage 10 K). */
   transferHandler?: OwnerTransferHandler;
+  /** Optional custom OAuthStore (for tests / deterministic clock). */
+  oauthStore?: OAuthStore;
+  /** Optional clock override returning epoch ms (default Date.now). */
+  now?: () => number;
 }): WorkerHandle {
   const provider: ConfigProvider =
     deps.configProvider ?? new StaticConfigProvider(deps.config as CtxbaseConfig, deps.storage);
@@ -400,6 +405,8 @@ export function createWorker(deps: {
     deps.appends ??
     new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
   const proposals = new ProposalStore(deps.storage);
+  const nowFn = deps.now ?? (() => Date.now());
+  const oauthStore = deps.oauthStore ?? new OAuthStore(deps.storage, { now: nowFn });
   const warnedMissingBindings = new Set<string>();
 
   const scopedLogger: StructuredLogger = (entry) => {
@@ -433,6 +440,7 @@ export function createWorker(deps: {
       config,
       oauthSecret: deps.oauthSecret,
       recordSeen: (agentId) => provider.status.recordSeen(agentId),
+      scheduleBackground: deps.scheduleBackground,
     };
     const service = new MemoryService(deps.storage, config, appends);
     return {
@@ -601,8 +609,13 @@ export function createWorker(deps: {
       ctx = fresh;
     }
 
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    let identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
+    const nowSeconds = Math.floor(nowFn() / 1000);
+    const identityOpts = {
+      expectedResource: boundAgent ? `${origin}/mcp/${boundAgent}` : null,
+      origin,
+      boundAgent,
+    };
+    let identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds, identityOpts);
     if (!identity) {
       // A credential created moments ago (GUI token issue / config save in
       // another isolate) must not fail on this isolate's stale cache:
@@ -610,7 +623,7 @@ export function createWorker(deps: {
       const fresh = await buildContext(requestId, true);
       if (fresh.config !== ctx.config) {
         ctx = fresh;
-        identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
+        identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds, identityOpts);
       }
     }
 
@@ -982,6 +995,7 @@ export function createWorker(deps: {
         deps.proposalGenerator,
         deps.rateLimiters,
         requestId,
+        oauthStore,
       );
     }
     if (pathname === "/setup/recovery/config/history") {
@@ -1223,7 +1237,7 @@ export function createWorker(deps: {
       assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
       // Fail closed if config is invalid.
       await buildContext(requestId);
-      return await handleRegister(request, requestId);
+      return await handleRegister(request, oauthStore, requestId);
     }
     if (pathname === "/oauth/authorize") {
       if (request.method !== "GET" && request.method !== "POST") {
@@ -1243,8 +1257,8 @@ export function createWorker(deps: {
         assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
       }
       const ctx = await buildContext(requestId, request.method === "POST");
-      if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps);
-      return await handleAuthorizePost(request, ctx.workerDeps, requestId);
+      if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps, oauthStore);
+      return await handleAuthorizePost(request, ctx.workerDeps, oauthStore, requestId);
     }
     if (pathname === "/oauth/token") {
       if (request.method !== "POST") {
@@ -1261,8 +1275,8 @@ export function createWorker(deps: {
       });
       if (limited) return limited;
       assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
-      const ctx = await buildContext(requestId);
-      return await handleToken(request, ctx.workerDeps, requestId);
+      const ctx = await buildContext(requestId, true);
+      return await handleToken(request, ctx.workerDeps, oauthStore, requestId);
     }
 
     // Login (AUTH_RATE_LIMITER + 8 KiB body cap).

@@ -44,6 +44,8 @@ export interface WorkerDeps {
   oauthSecret: string;
   /** Best-effort heartbeat for GUI connection detection (token issuance). */
   recordSeen?: (agentId: string) => Promise<void>;
+  /** Optional background runner (e.g. Cloudflare waitUntil) for best-effort tasks. */
+  scheduleBackground?: (task: Promise<unknown>) => void;
 }
 
 export interface ConfigSnapshot {
@@ -520,16 +522,28 @@ export class StorageConfigProvider implements ConfigProvider {
   }
 }
 
+export interface ResolveIdentityOptions {
+  /** Expected per-agent resource URL (`<origin>/mcp/<agent-id>`), or null on bare `/mcp`. */
+  expectedResource?: string | null;
+  /** Current server origin (for verifying OAuth resource origin binding). */
+  origin?: string;
+  /** Bound agent ID from `/mcp/<agent-id>`, or null on bare `/mcp`. */
+  boundAgent?: string | null;
+}
+
 /**
- * Resolve the caller identity from the Authorization header.
- * Accepts, in order: OAuth access token (ctxa1.…), owner token, agent Bearer token.
- * Returns null when nothing matches. OAuth tokens must carry the agent's
- * current tokenEpoch — a GUI revocation (epoch bump) kills them at once.
+ * Resolve the caller identity from the Authorization header (spec §3.H, §3.J).
+ * - OAuth access tokens (`ctxa2.*`) are accepted ONLY on per-agent URLs (`/mcp/<agent-id>`)
+ *   when the signed `resource`, `scope`, `tokenEpoch`, and `sub` match. Bare `/mcp` refuses
+ *   all OAuth tokens (Bearer compatibility only). Legacy `ctxa1.*` tokens are always rejected.
+ * - Owner and agent Bearer tokens are resolved by constant-time SHA-256 hash comparison
+ *   across all entries (duplicate hashes fail closed).
  */
 export async function resolveIdentity(
   request: Request,
   deps: WorkerDeps,
   nowSeconds: number,
+  opts: ResolveIdentityOptions = {},
 ): Promise<AgentIdentity | null> {
   const header = request.headers.get("authorization") ?? "";
   const m = /^Bearer\s+(.+)$/i.exec(header.trim());
@@ -537,12 +551,26 @@ export async function resolveIdentity(
   const token = (m[1] as string).trim();
 
   if (isAccessToken(token)) {
+    // Bare `/mcp` is Bearer-compatibility only; reject all OAuth access tokens.
+    if (!opts.expectedResource || !opts.boundAgent) {
+      return null;
+    }
     const payload = await readAccessTokenPayload(token, deps.oauthSecret, nowSeconds);
     if (!payload) return null;
+    if (payload.scope !== "mcp") return null;
     const agent = deps.config.agents.find((a) => a.id === payload.sub);
     if (!agent) return null;
     if (tokenEpochOf(payload) !== (agent.tokenEpoch ?? 0)) return null;
-    return { id: agent.id, role: "agent" };
+    if (payload.resource === opts.expectedResource && payload.sub === opts.boundAgent) {
+      return { id: agent.id, role: "agent" };
+    }
+    // Same-origin token issued for a different agent on this server -> return its identity
+    // so `mcpRoute` emits a clear 401 `agent_mismatch` without ever accepting cross-origin
+    // or malformed resources.
+    if (opts.origin && payload.sub !== opts.boundAgent && payload.resource === `${opts.origin}/mcp/${payload.sub}`) {
+      return { id: agent.id, role: "agent" };
+    }
+    return null;
   }
 
   const hash = await sha256Hex(token);

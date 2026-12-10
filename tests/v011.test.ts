@@ -111,17 +111,29 @@ for (const b of new Uint8Array(digest)) s += String.fromCharCode(b);
 return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function authorizeUrl(extra: Record<string, string>): URL {
+async function registerClient(worker: WorkerHandle, redirectUri = "https://client.example/callback"): Promise<string> {
+const reg = await worker.fetch(
+new Request(`${ORIGIN}/oauth/register`, {
+method: "POST",
+headers: { "content-type": "application/json"},
+body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "v011-test-client"}),
+}),
+);
+assert.equal(reg.status, 201);
+return ((await reg.json()) as { client_id: string }).client_id;
+}
+
+function authorizeUrl(clientId: string, extra: Record<string, string>): URL {
 const u = new URL(`${ORIGIN}/oauth/authorize`);
 u.searchParams.set("response_type", "code");
-u.searchParams.set("client_id", "client-1");
+u.searchParams.set("client_id", clientId);
 u.searchParams.set("redirect_uri", "https://client.example/callback");
 u.searchParams.set("state", "st");
 for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
 return u;
 }
 
-async function exchangeCode(worker: WorkerHandle, code: string, verifier: string): Promise<string> {
+async function exchangeCode(worker: WorkerHandle, clientId: string, code: string, verifier: string): Promise<string> {
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/token`, {
 method: "POST",
@@ -130,7 +142,7 @@ body: new URLSearchParams({
 grant_type: "authorization_code",
 code,
 redirect_uri: "https://client.example/callback",
-client_id: "client-1",
+client_id: clientId,
 code_verifier: verifier,
 }).toString(),
 }),
@@ -139,10 +151,10 @@ assert.equal(res.status, 200);
 return ((await res.json()) as any).access_token as string;
 }
 
-async function fetchOAuthCsrf(worker: WorkerHandle, challenge: string): Promise<{ token: string; cookie: string }> {
+async function fetchOAuthCsrf(worker: WorkerHandle, clientId: string, challenge: string): Promise<{ token: string; cookie: string }> {
 const formRes = await worker.fetch(
 new Request(
-authorizeUrl({
+authorizeUrl(clientId, {
 code_challenge: challenge,
 code_challenge_method: "S256",
 resource: `${ORIGIN}/mcp/bob`,
@@ -157,8 +169,8 @@ const cookie = (formRes.headers.get("set-cookie") ?? "").split(";")[0] as string
 return { token: m[1], cookie };
 }
 
-async function approve(worker: WorkerHandle, fields: Record<string, string>): Promise<string> {
-const csrf = await fetchOAuthCsrf(worker, fields.code_challenge ?? "ch");
+async function approve(worker: WorkerHandle, clientId: string, fields: Record<string, string>): Promise<string> {
+const csrf = await fetchOAuthCsrf(worker, clientId, fields.code_challenge ?? "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/authorize`, {
 method: "POST",
@@ -167,21 +179,22 @@ headers: {
 origin: ORIGIN,
 cookie: csrf.cookie,
 },
-body: new URLSearchParams({ csrf_token: csrf.token, ...fields }).toString(),
+body: new URLSearchParams({ csrf_token: csrf.token, client_id: clientId, ...fields }).toString(),
 redirect: "manual",
 }),
 );
 assert.equal(res.status, 302);
 const code = new URL(res.headers.get("location") as string).searchParams.get("code") as string;
-assert.ok(code.startsWith("ctxc1."));
+assert.ok(code.length >= 43 && !code.includes("."));
 return code;
 }
 
-test("OAuth bound by resource: approval screen fixes the agent (no select), token acts as that agent", async () => {
+test("OAuth bound by resource: approval screen fixes the agent (no select), token acts as that agent on /mcp/bob", async () => {
 const worker = await makeWorker();
+const clientId = await registerClient(worker);
 const verifier = "bound-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
 const challenge = await pkceChallenge(verifier);
-const url = authorizeUrl({
+const url = authorizeUrl(clientId, {
 code_challenge: challenge,
 code_challenge_method: "S256",
 resource: `${ORIGIN}/mcp/bob`,
@@ -195,18 +208,20 @@ assert.ok(html.includes("として記録されます"));
 assert.ok(!html.includes("<select"));
 
 // No agent_id in the POST: the binding alone decides the identity.
-const code = await approve(worker, {
-client_id: "client-1",
+const code = await approve(worker, clientId, {
 redirect_uri: "https://client.example/callback",
 state: "st",
 code_challenge: challenge,
 resource: `${ORIGIN}/mcp/bob`,
 owner_token: "owner-token",
 });
-const accessToken = await exchangeCode(worker, code, verifier);
+const accessToken = await exchangeCode(worker, clientId, code, verifier);
+// Bare /mcp refuses OAuth tokens; per-agent /mcp/bob accepts it
+const bare = await rpcAt(worker, "/mcp", 0, "initialize", {}, accessToken);
+assert.equal(bare.status, 401);
 const rem = await rpcAt(
 worker,
-"/mcp",
+"/mcp/bob",
 1,
 "tools/call",
 { name: "remember", arguments: { section: "shared", text: "束縛フロー経由の記憶"}},
@@ -219,10 +234,10 @@ assert.ok((ctx.json.result.content[0].text as string).includes("| via: bob]"));
 
 test("OAuth bound by resource: a conflicting agent_id in the form is ignored", async () => {
 const worker = await makeWorker();
+const clientId = await registerClient(worker);
 const verifier = "conflict-verifier-0123456789-abcdefghijklmnopqrstuv";
 const challenge = await pkceChallenge(verifier);
-const code = await approve(worker, {
-client_id: "client-1",
+const code = await approve(worker, clientId, {
 redirect_uri: "https://client.example/callback",
 state: "st",
 code_challenge: challenge,
@@ -230,10 +245,10 @@ resource: `${ORIGIN}/mcp/bob`,
 agent_id: "alice", // tampered / stale form field: must not win over the URL binding
 owner_token: "owner-token",
 });
-const accessToken = await exchangeCode(worker, code, verifier);
+const accessToken = await exchangeCode(worker, clientId, code, verifier);
 const rem = await rpcAt(
 worker,
-"/mcp",
+"/mcp/bob",
 1,
 "tools/call",
 { name: "remember", arguments: { section: "shared", text: "競合フィールドの記憶"}},
@@ -248,17 +263,17 @@ assert.ok(text.includes("| via: bob]"));
 
 test("OAuth bound flow: the issued access token is refused on another agent's URL", async () => {
 const worker = await makeWorker();
+const clientId = await registerClient(worker);
 const verifier = "pathed-verifier-0123456789-abcdefghijklmnopqrstu";
 const challenge = await pkceChallenge(verifier);
-const code = await approve(worker, {
-client_id: "client-1",
+const code = await approve(worker, clientId, {
 redirect_uri: "https://client.example/callback",
 state: "st",
 code_challenge: challenge,
 resource: `${ORIGIN}/mcp/bob`,
 owner_token: "owner-token",
 });
-const accessToken = await exchangeCode(worker, code, verifier);
+const accessToken = await exchangeCode(worker, clientId, code, verifier);
 const wrong = await rpcAt(worker, "/mcp/alice", 1, "initialize", {}, accessToken);
 assert.equal(wrong.status, 401);
 assert.equal(wrong.json.error, "agent_mismatch");
@@ -266,18 +281,25 @@ const right = await rpcAt(worker, "/mcp/bob", 1, "initialize", {}, accessToken);
 assert.equal(right.status, 200);
 });
 
-test("OAuth unbound: authorize is refused with guidance to the per-agent URL (v0.2)", async () => {
+test("OAuth unbound: authorize without resource is rejected via error redirect for registered client (and 400 for unregistered)", async () => {
 const worker = await makeWorker();
 const verifier = "unbound-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
 const challenge = await pkceChallenge(verifier);
-const url = authorizeUrl({ code_challenge: challenge, code_challenge_method: "S256"});
-const form = await worker.fetch(new Request(url));
-assert.equal(form.status, 400);
-const html = await form.text();
-assert.ok(html.includes("/mcp/&lt;agent-id&gt;"));
-assert.ok(html.includes("/setup"));
+// Unregistered client -> 400 without redirect
+const unreg = await worker.fetch(new Request(authorizeUrl("unregistered-client", { code_challenge: challenge, code_challenge_method: "S256"})));
+assert.equal(unreg.status, 400);
+assert.equal(unreg.headers.get("location"), null);
 
-const csrf = await fetchOAuthCsrf(worker, challenge);
+// Registered client without resource (even with explicit agent=alice) -> 302 error=invalid_target + state
+const clientId = await registerClient(worker);
+const url = authorizeUrl(clientId, { code_challenge: challenge, code_challenge_method: "S256", agent: "alice"});
+const form = await worker.fetch(new Request(url));
+assert.equal(form.status, 302);
+const loc = new URL(form.headers.get("location") as string);
+assert.equal(loc.searchParams.get("error"), "invalid_target");
+assert.equal(loc.searchParams.get("state"), "st");
+
+const csrf = await fetchOAuthCsrf(worker, clientId, challenge);
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/authorize`, {
 method: "POST",
@@ -288,7 +310,7 @@ cookie: csrf.cookie,
 },
 body: new URLSearchParams({
 csrf_token: csrf.token,
-client_id: "client-1",
+client_id: clientId,
 redirect_uri: "https://client.example/callback",
 state: "st",
 code_challenge: challenge,
@@ -298,20 +320,27 @@ owner_token: "owner-token",
 redirect: "manual",
 }),
 );
-assert.equal(res.status, 400);
-assert.ok((await res.text()).includes("/mcp/&lt;agent-id&gt;"));
+assert.equal(res.status, 302);
+const postLoc = new URL(res.headers.get("location") as string);
+assert.equal(postLoc.searchParams.get("error"), "invalid_target");
+assert.equal(postLoc.searchParams.get("state"), "st");
 });
 
-test("OAuth authorize: resource naming an unknown agent is rejected loudly", async () => {
+test("OAuth authorize: resource naming an unknown agent is rejected with invalid_target without leaking existence", async () => {
 const worker = await makeWorker();
+const clientId = await registerClient(worker);
 const challenge = await pkceChallenge("some-verifier-0123456789-abcdefghijklmnop");
-const url = authorizeUrl({
+const url = authorizeUrl(clientId, {
 code_challenge: challenge,
 code_challenge_method: "S256",
 resource: `${ORIGIN}/mcp/carol`,
 });
 const form = await worker.fetch(new Request(url));
-assert.equal(form.status, 400);
+assert.equal(form.status, 302);
+const loc = new URL(form.headers.get("location") as string);
+assert.equal(loc.searchParams.get("error"), "invalid_target");
+assert.equal(loc.searchParams.get("state"), "st");
+assert.ok(!(loc.searchParams.get("error_description") ?? "").includes("carol"));
 });
 
 // ---------- C. identity declaration ----------

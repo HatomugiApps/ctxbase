@@ -44,8 +44,12 @@ export const SYSTEM_STATUS_KEY = "_system/status.json";
 export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
 export const SYSTEM_TRANSACTIONS_PREFIX = "_system/transactions/";
 export const SYSTEM_HEADER_HISTORY_PREFIX = "_system/header-history/";
+export const SYSTEM_OAUTH_CLIENTS_PREFIX = "_system/oauth/clients/";
+export const SYSTEM_OAUTH_CODES_PREFIX = "_system/oauth/codes/";
 
 const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export function configHistoryKey(operationId: string): string {
   if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) {
@@ -89,6 +93,43 @@ export function headerHistoryKey(section: string, operationId: string): string {
     throw new ValidationError(`header 履歴の operationId が不正です: ${operationId}`);
   }
   return `${SYSTEM_HEADER_HISTORY_PREFIX}${section}/${operationId}.md`;
+}
+
+export function isValidOAuthClientId(clientId: string): boolean {
+  return (
+    typeof clientId === "string" &&
+    OAUTH_CLIENT_ID_RE.test(clientId) &&
+    !clientId.includes("..") &&
+    !clientId.includes("/")
+  );
+}
+
+export function oauthClientKey(clientId: string): string {
+  if (!isValidOAuthClientId(clientId)) {
+    throw new ValidationError("OAuth client_id の形式が不正です。");
+  }
+  return `${SYSTEM_OAUTH_CLIENTS_PREFIX}${clientId}.json`;
+}
+
+export function parseOAuthClientKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_OAUTH_CLIENTS_PREFIX) || !key.endsWith(".json")) return null;
+  const clientId = key.slice(SYSTEM_OAUTH_CLIENTS_PREFIX.length, -".json".length);
+  if (!isValidOAuthClientId(clientId)) return null;
+  return clientId;
+}
+
+export function oauthCodeKey(codeSha256Hex: string): string {
+  if (typeof codeSha256Hex !== "string" || !SHA256_HEX_RE.test(codeSha256Hex)) {
+    throw new ValidationError("OAuth 認可コードハッシュの形式が不正です。");
+  }
+  return `${SYSTEM_OAUTH_CODES_PREFIX}${codeSha256Hex}.json`;
+}
+
+export function parseOAuthCodeKey(key: string): string | null {
+  if (!key.startsWith(SYSTEM_OAUTH_CODES_PREFIX) || !key.endsWith(".json")) return null;
+  const hash = key.slice(SYSTEM_OAUTH_CODES_PREFIX.length, -".json".length);
+  if (!SHA256_HEX_RE.test(hash)) return null;
+  return hash;
 }
 
 /** In-memory implementation for tests and local development. */

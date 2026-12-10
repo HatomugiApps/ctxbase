@@ -1,11 +1,16 @@
-// Credential helpers: SHA-256 token hashing, constant-time comparison, and
-// stateless HMAC-signed OAuth codes / access tokens.
+// Credential helpers: SHA-256 token hashing, constant-time comparison,
+// purpose-separated HMAC-signed OAuth v2 access/refresh tokens, owner
+// sessions, CSRF tokens, opaque random code/client generators, and PKCE S256.
 //
-// Design notes (v0.1):
+// Design notes (P0 / spec §3.H, §3.I):
 // - Agent Bearer tokens are stored only as SHA-256 hashes in configuration.
-// - OAuth authorization codes and access tokens are signed blobs
-//   ("ctxc1.<payload>.<sig>" / "ctxa1.<payload>.<sig>"), so the server keeps
-//   no session state. Codes live 5 minutes, access tokens 1 hour.
+// - OAuth authorization codes are >=32-byte opaque random tokens stored in R2
+//   keyed by SHA-256 hash and consumed once via CAS (see worker/oauth-store.ts).
+// - OAuth access tokens ("ctxa2.<payload>.<sig>", 1 hour) and refresh tokens
+//   ("ctxr2.<payload>.<sig>", 30 days) are HMAC-signed with purpose-separated
+//   keys and bind agent (`sub`), `clientId`, `resource`, `scope`, `tokenEpoch`,
+//   `jti`, `iat`, and `exp`. Legacy v0.2 "ctxa1.*" / "ctxr1.*" tokens are
+//   rejected automatically (one-time re-authorization required).
 // - PKCE (S256) is required for the authorization-code exchange.
 
 function getCrypto(): Crypto {
@@ -85,91 +90,178 @@ async function verifyBlob(
   }
 }
 
-export interface AuthCodePayload extends SignedPayload {
+// --- OAuth v2 opaque generators & signed tokens (spec §3.H) ----------------
+
+export const ACCESS_TOKEN_TTL_SECONDS = 3600;
+export const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+export const AUTH_CODE_TTL_SECONDS = 5 * 60;
+
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+
+/** Server-generated client_id with >=128 bits of entropy (144 bits = 18 bytes). */
+export function generateOAuthClientId(): string {
+  return `ctxbase_${randomToken(18)}`;
+}
+
+/** Opaque authorization code with >=32 bytes of entropy (256 bits). */
+export function generateOAuthAuthCode(): string {
+  return randomToken(32);
+}
+
+export interface BoundTokenPayload extends SignedPayload {
+  sub: string;
   clientId: string;
-  redirectUri: string;
-  codeChallenge: string;
+  resource: string;
+  scope: string;
+  tokenEpoch: number;
+  jti: string;
+  iat: number;
+  exp: number;
 }
 
-export async function issueAuthCode(payload: AuthCodePayload, secret: string): Promise<string> {
-  return signBlob("ctxc1", payload, secret);
+export type AccessTokenPayload = BoundTokenPayload;
+export type RefreshTokenPayload = BoundTokenPayload;
+
+function validateBoundTokenInput(opts: {
+  agentId: string;
+  clientId: string;
+  resource: string;
+  scope: string;
+  tokenEpoch: number;
+  secret: string;
+}): void {
+  if (!opts.secret) throw new Error("secret is required");
+  if (!opts.agentId) throw new Error("agentId is required");
+  if (!opts.clientId) throw new Error("clientId is required");
+  if (!opts.resource) throw new Error("resource is required");
+  if (!opts.scope) throw new Error("scope is required");
+  if (!Number.isSafeInteger(opts.tokenEpoch) || opts.tokenEpoch < 0) {
+    throw new Error("tokenEpoch must be a non-negative safe integer");
+  }
 }
 
-export async function readAuthCode(code: string, secret: string, nowSeconds: number): Promise<AuthCodePayload | null> {
-  const p = await verifyBlob("ctxc1", code, secret, nowSeconds);
+function parseBoundTokenPayload(p: SignedPayload | null): BoundTokenPayload | null {
   if (!p) return null;
-  if (typeof p.clientId !== "string" || typeof p.redirectUri !== "string" || typeof p.codeChallenge !== "string") {
+  if (
+    typeof p.sub !== "string" ||
+    p.sub.length === 0 ||
+    typeof p.clientId !== "string" ||
+    p.clientId.length === 0 ||
+    typeof p.resource !== "string" ||
+    p.resource.length === 0 ||
+    typeof p.scope !== "string" ||
+    p.scope.length === 0 ||
+    typeof p.tokenEpoch !== "number" ||
+    !Number.isSafeInteger(p.tokenEpoch) ||
+    p.tokenEpoch < 0 ||
+    typeof p.jti !== "string" ||
+    p.jti.length < 16 ||
+    p.jti.length > 128 ||
+    typeof p.iat !== "number" ||
+    !Number.isFinite(p.iat) ||
+    typeof p.exp !== "number" ||
+    !Number.isFinite(p.exp) ||
+    p.exp < p.iat
+  ) {
     return null;
   }
-  return p as AuthCodePayload;
+  return p as BoundTokenPayload;
 }
 
-export async function issueAccessToken(
-  agentId: string,
-  secret: string,
-  nowSeconds: number,
-  ttlSeconds = 3600,
-  epoch?: number,
-): Promise<string> {
-  const payload: SignedPayload = { sub: agentId, exp: nowSeconds + ttlSeconds, scope: "mcp" };
-  if (epoch !== undefined) payload.epoch = epoch;
-  return signBlob("ctxa1", payload, secret);
+export async function issueAccessToken(opts: {
+  agentId: string;
+  clientId: string;
+  resource: string;
+  scope: string;
+  tokenEpoch: number;
+  secret: string;
+  nowSeconds: number;
+  ttlSeconds?: number;
+  jti?: string;
+}): Promise<string> {
+  validateBoundTokenInput(opts);
+  const ttl = opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS;
+  const payload: AccessTokenPayload = {
+    sub: opts.agentId,
+    clientId: opts.clientId,
+    resource: opts.resource,
+    scope: opts.scope,
+    tokenEpoch: opts.tokenEpoch,
+    jti: opts.jti ?? randomToken(18),
+    iat: opts.nowSeconds,
+    exp: opts.nowSeconds + ttl,
+  };
+  const key = await derivePurposeKey(opts.secret, "oauth-access");
+  return signBlob("ctxa2", payload, key);
 }
 
-export async function readAccessToken(token: string, secret: string, nowSeconds: number): Promise<string | null> {
-  const p = await verifyBlob("ctxa1", token, secret, nowSeconds);
-  return p ? p.sub : null;
-}
-
-/** Full access-token payload (v0.2), including the issuance epoch used for
- *  GUI-driven revocation. Tokens issued before v0.2 carry no epoch (= 0). */
+/** Verify a v2 bound OAuth access token (`ctxa2.*`). Legacy `ctxa1.*` tokens are rejected. */
 export async function readAccessTokenPayload(
   token: string,
   secret: string,
   nowSeconds: number,
-): Promise<SignedPayload | null> {
-  return verifyBlob("ctxa1", token, secret, nowSeconds);
+): Promise<AccessTokenPayload | null> {
+  if (!token || !secret || !token.startsWith("ctxa2.")) return null;
+  const key = await derivePurposeKey(secret, "oauth-access");
+  const p = await verifyBlob("ctxa2", token, key, nowSeconds);
+  return parseBoundTokenPayload(p);
 }
 
 export function tokenEpochOf(payload: SignedPayload): number {
+  if (typeof payload.tokenEpoch === "number" && Number.isFinite(payload.tokenEpoch)) {
+    return Math.floor(payload.tokenEpoch);
+  }
   return typeof payload.epoch === "number" && Number.isFinite(payload.epoch) ? Math.floor(payload.epoch) : 0;
 }
 
+/** True for any ctxbase OAuth access token prefix (current `ctxa2.` or legacy `ctxa1.`). */
 export function isAccessToken(token: string): boolean {
-  return token.startsWith("ctxa1.");
+  return token.startsWith("ctxa2.") || token.startsWith("ctxa1.");
 }
 
-// --- Refresh tokens (v0.2) -------------------------------------------------
-// Signed like access tokens ("ctxr1.…") but long-lived (30 days) and bound
-// to the agent's tokenEpoch at issuance. Exchanging one rotates it: the
-// token endpoint issues a fresh access token AND a fresh refresh token.
-// Revocation is structural: bumping the agent's tokenEpoch in configuration
-// makes every outstanding refresh (and access) token for that agent stale.
-
-export const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
-
-export async function issueRefreshToken(
-  agentId: string,
-  secret: string,
-  nowSeconds: number,
-  epoch: number,
-  ttlSeconds = REFRESH_TOKEN_TTL_SECONDS,
-): Promise<string> {
-  return signBlob("ctxr1", { sub: agentId, exp: nowSeconds + ttlSeconds, epoch, scope: "refresh" }, secret);
+export async function issueRefreshToken(opts: {
+  agentId: string;
+  clientId: string;
+  resource: string;
+  scope: string;
+  tokenEpoch: number;
+  secret: string;
+  nowSeconds: number;
+  ttlSeconds?: number;
+  jti?: string;
+}): Promise<string> {
+  validateBoundTokenInput(opts);
+  const ttl = opts.ttlSeconds ?? REFRESH_TOKEN_TTL_SECONDS;
+  const payload: RefreshTokenPayload = {
+    sub: opts.agentId,
+    clientId: opts.clientId,
+    resource: opts.resource,
+    scope: opts.scope,
+    tokenEpoch: opts.tokenEpoch,
+    jti: opts.jti ?? randomToken(18),
+    iat: opts.nowSeconds,
+    exp: opts.nowSeconds + ttl,
+  };
+  const key = await derivePurposeKey(opts.secret, "oauth-refresh");
+  return signBlob("ctxr2", payload, key);
 }
 
-export async function readRefreshToken(
+/** Verify a v2 bound OAuth refresh token (`ctxr2.*`). Legacy `ctxr1.*` tokens are rejected. */
+export async function readRefreshTokenPayload(
   token: string,
   secret: string,
   nowSeconds: number,
-): Promise<{ agentId: string; epoch: number } | null> {
-  const p = await verifyBlob("ctxr1", token, secret, nowSeconds);
-  if (!p) return null;
-  return { agentId: p.sub, epoch: tokenEpochOf(p) };
+): Promise<RefreshTokenPayload | null> {
+  if (!token || !secret || !token.startsWith("ctxr2.")) return null;
+  const key = await derivePurposeKey(secret, "oauth-refresh");
+  const p = await verifyBlob("ctxr2", token, key, nowSeconds);
+  return parseBoundTokenPayload(p);
 }
 
+/** True for any ctxbase OAuth refresh token prefix (current `ctxr2.` or legacy `ctxr1.`). */
 export function isRefreshToken(token: string): boolean {
-  return token.startsWith("ctxr1.");
+  return token.startsWith("ctxr2.") || token.startsWith("ctxr1.");
 }
 
 // --- Purpose-separated key derivation (spec §3.I) --------------------------
@@ -379,8 +471,19 @@ export async function verifyFormCsrfToken(
   );
 }
 
+export function isValidPkceChallenge(challenge: string): boolean {
+  return typeof challenge === "string" && PKCE_CHALLENGE_RE.test(challenge);
+}
+
+export function isValidPkceVerifier(verifier: string): boolean {
+  return typeof verifier === "string" && PKCE_VERIFIER_RE.test(verifier);
+}
+
 /** PKCE S256: base64url(sha256(verifier)) === challenge */
 export async function verifyPkce(verifier: string, challenge: string): Promise<boolean> {
+  if (!isValidPkceVerifier(verifier) || !isValidPkceChallenge(challenge)) {
+    return false;
+  }
   const digest = await getCrypto().subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return constantTimeEqual(b64urlEncode(new Uint8Array(digest)), challenge);
 }
