@@ -56,6 +56,7 @@ import {
   ValidationError,
   agentSectionOwner,
   buildPromotionPrompt,
+  classifyArchiveKeys,
   emptySystemConfigV2,
   isInbox,
   isOnboardingCompleted,
@@ -65,6 +66,7 @@ import {
   isValidEntryId,
   literalPattern,
   normalizeRulesText,
+  parseCurrentSectionKey,
   parseFile,
   parseProposalOutput,
   sectionKey,
@@ -283,21 +285,34 @@ export async function buildStatus(
   ctx: SetupContext,
   preloadedSystem?: SystemConfig | SystemConfigV2,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
-  preloadedExisting?: string[],
+  preloadedSpaceKeys?: string[],
   preloadedProposals?: PromotionProposal[],
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
-  const [system, status, existing, proposals] = await Promise.all([
+  const [system, status, spaceKeys, proposals] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
-    preloadedExisting ? Promise.resolve(preloadedExisting) : ctx.service.existingSections(),
+    preloadedSpaceKeys ? Promise.resolve(preloadedSpaceKeys) : ctx.service.listSpaceKeys(),
     preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.list(),
   ]);
 
-  const existingSet = new Set(existing);
+  const currentSections: string[] = [];
+  for (const k of spaceKeys) {
+    const sec = parseCurrentSectionKey(k);
+    if (sec !== null) currentSections.push(sec);
+  }
+  currentSections.sort();
+  const currentSet = new Set(currentSections);
+
+  const archiveScan = classifyArchiveKeys(spaceKeys);
+  const archiveCountBySection = new Map<string, number>();
+  for (const arch of archiveScan.valid) {
+    archiveCountBySection.set(arch.section, (archiveCountBySection.get(arch.section) ?? 0) + 1);
+  }
+
   const fileEntries = await Promise.all(
-    existing.map(async (name) => {
+    currentSections.map(async (name) => {
       try {
         const parsed = await ctx.service.sectionFile(name);
         return [name, { ...parsed, formatError: null as ReturnType<typeof formatErrorPayload> | null }] as const;
@@ -319,7 +334,13 @@ export async function buildStatus(
   );
   const fileByName = new Map(fileEntries);
 
-  const sectionNames = new Set<string>(["shared", "inbox", ...system.knownSections, ...existing]);
+  const sectionNames = new Set<string>([
+    "shared",
+    "inbox",
+    ...system.knownSections,
+    ...currentSections,
+    ...archiveCountBySection.keys(),
+  ]);
   for (const a of system.agents) sectionNames.add(`agent-${a.id}`);
 
   const sections = [];
@@ -332,15 +353,18 @@ export async function buildStatus(
     };
     const { header, entries, formatVersion, formatError } = file;
     const kind = name === "inbox" ? "inbox" : name.startsWith("agent-") ? "agent" : "normal";
+    const archiveCount = archiveCountBySection.get(name) ?? 0;
+    const hasCurrent = currentSet.has(name);
     sections.push({
       name,
       kind,
       ownerAgent: kind === "agent" ? name.slice("agent-".length) : null,
-      exists: existingSet.has(name),
-      formatVersion: existingSet.has(name) ? formatVersion : 2,
+      exists: hasCurrent || archiveCount > 0,
+      formatVersion: hasCurrent ? formatVersion : 2,
       ...(formatError ? { formatError } : {}),
       header,
       entryCount: entries.length,
+      archiveCount,
       recent: entries
         .slice(-10)
         .reverse()
@@ -1386,12 +1410,12 @@ export async function handleSetupDiagnostics(
   ]);
 
   const currentSections: string[] = [];
-  let archiveFileCount = 0;
   for (const k of spaceKeys) {
-    const m = /^spaces\/([a-z0-9][a-z0-9-]*)\.md$/.exec(k);
-    if (m) currentSections.push(m[1] as string);
-    else if (k.startsWith("spaces/archive/")) archiveFileCount++;
+    const sec = parseCurrentSectionKey(k);
+    if (sec !== null) currentSections.push(sec);
   }
+  const archiveScan = classifyArchiveKeys(spaceKeys);
+  const archiveFileCount = archiveScan.valid.length;
 
   const configTarget =
     snapshot.state === "invalid"
@@ -1440,6 +1464,8 @@ export async function handleSetupDiagnostics(
       currentSectionCount: currentSections.length,
       currentSections: currentSections.sort(),
       archiveFileCount,
+      invalidArchiveKeyCount: archiveScan.invalid.length,
+      invalidArchiveKeys: archiveScan.invalid,
     },
     promotionLlm: {
       configured: Boolean(proposalGenerator),

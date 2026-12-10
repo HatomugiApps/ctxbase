@@ -491,18 +491,12 @@ export function createWorker(deps: {
           deps.storage.list("spaces/"),
           proposals.list(),
         ]);
-        const existing: string[] = [];
-        for (const k of rawSpaceKeys) {
-          const m = /^spaces\/([a-z0-9][a-z0-9-]*)\.md$/.exec(k);
-          if (m) existing.push(m[1] as string);
-        }
-        existing.sort();
         return Response.json(
           await buildStatus(
             ctxFast.setup,
             ctxFast.snapshot.system ?? (await provider.getSystem()),
             preloadedStatus,
-            existing,
+            rawSpaceKeys,
             preloadedProposals,
           ),
         );

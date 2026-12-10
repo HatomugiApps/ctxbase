@@ -206,14 +206,64 @@ test(
         archivedCount: number;
         keptCount: number;
         proposals: unknown[];
-        sections: { name: string; header: string; entryCount: number }[];
+        sections: { name: string; header: string; entryCount: number; archiveCount?: number }[];
       };
       assert.equal(appJson.archivedCount, 1);
       assert.equal(appJson.keptCount, 0);
       assert.equal(appJson.proposals.length, 0);
       const sharedAfter = appJson.sections.find((s) => s.name === "shared");
       assert.equal(sharedAfter?.entryCount, 0);
+      assert.equal(sharedAfter?.archiveCount, 1);
       assert.ok((sharedAfter?.header ?? "").includes("workerd 検証済み"));
+
+      // Real workerd MCP read_context + search over R2 archive (Stage 3 A+D verification)
+      const mcpHeaders = { authorization: `Bearer ${ALICE_TOKEN}`, "content-type": "application/json" };
+      const ctxRes = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "read_context", arguments: {} },
+        }),
+      });
+      assert.equal(ctxRes.status, 200);
+      const ctxJson = (await ctxRes.json()) as { result?: { isError?: boolean; content?: { text: string }[] } };
+      assert.equal(ctxJson.result?.isError, false);
+      assert.ok((ctxJson.result?.content?.[0]?.text ?? "").includes("section: shared には過去アーカイブがあります"));
+
+      const searchRes = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "search", arguments: { query: "エスプレッソ" } },
+        }),
+      });
+      assert.equal(searchRes.status, 200);
+      const searchJson = (await searchRes.json()) as { result?: { isError?: boolean; content?: { text: string }[] } };
+      assert.equal(searchJson.result?.isError, false);
+      const searchText = searchJson.result?.content?.[0]?.text ?? "";
+      assert.ok(searchText.startsWith("読める範囲で2件中2件を表示しています。\n\n"));
+      assert.ok(searchText.indexOf("## section: shared (header)") < searchText.indexOf("## section: shared (archive)"));
+
+      const tooLongRes = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "search", arguments: { query: "x".repeat(201) } },
+        }),
+      });
+      assert.equal(tooLongRes.status, 200);
+      const tooLongJson = (await tooLongRes.json()) as { result?: { isError?: boolean; content?: { text: string }[] } };
+      assert.equal(tooLongJson.result?.isError, true);
+      assert.ok((tooLongJson.result?.content?.[0]?.text ?? "").includes("[invalid_argument]"));
     } finally {
       await worker.stop();
       await mock.close();

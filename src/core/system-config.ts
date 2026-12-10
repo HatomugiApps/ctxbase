@@ -1689,6 +1689,7 @@ export function combineConfig(
   const combined: CtxbaseConfig = {
     ownerTokenSha256,
     agents: system.agents,
+    knownSections: [...system.knownSections],
     archive: system.archive,
   };
   if ("extraBlockPatterns" in system && system.extraBlockPatterns && system.extraBlockPatterns.length > 0) {

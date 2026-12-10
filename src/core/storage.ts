@@ -1,7 +1,10 @@
 // Storage port: the only persistence interface the core depends on.
 // Keys are object paths such as "spaces/shared.md" and "spaces/archive/shared-2026-12.md".
 
-import { validateSectionName } from "./acl.js";
+import { MAX_SECTION_NAME_LENGTH, isValidSectionName, validateSectionName } from "./acl.js";
+import { ValidationError } from "./types.js";
+
+export { MAX_SECTION_NAME_LENGTH };
 
 export interface StoragePort {
   get(key: string): Promise<string | null>;
@@ -88,14 +91,237 @@ export class InMemoryStorage implements StoragePort {
   }
 }
 
+export const SPACES_PREFIX = "spaces/";
+export const SPACES_ARCHIVE_PREFIX = "spaces/archive/";
+
+const YEAR_MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+const ARCHIVE_SUFFIX_RE = /-(\d{4})-(\d{2})$/;
+
+export interface ArchiveKeyParts {
+  section: string;
+  yearMonth: string;
+  key: string;
+}
+
+export type InvalidArchiveKeyReason =
+  | "nested_path"
+  | "invalid_extension"
+  | "empty_section"
+  | "section_too_long"
+  | "invalid_section_name"
+  | "invalid_year_month"
+  | "invalid_format";
+
+export interface InvalidArchiveKey {
+  key: string;
+  reason: InvalidArchiveKeyReason;
+  message: string;
+  autoDeleted: false;
+}
+
+export interface ArchiveKeysScan {
+  valid: ArchiveKeyParts[];
+  invalid: InvalidArchiveKey[];
+}
+
+export function isValidYearMonth(yearMonth: string): boolean {
+  const m = YEAR_MONTH_RE.exec(yearMonth);
+  if (!m) return false;
+  const year = Number(m[1]);
+  return Number.isInteger(year) && year >= 1 && year <= 9999;
+}
+
 export function sectionKey(section: string): string {
-  return `spaces/${section}.md`;
+  validateSectionName(section);
+  return `${SPACES_PREFIX}${section}.md`;
 }
 
 export function archiveKey(section: string, yearMonth: string): string {
-  return `spaces/archive/${section}-${yearMonth}.md`;
+  validateSectionName(section);
+  if (!isValidYearMonth(yearMonth)) {
+    throw new ValidationError(`アーカイブの年月形式が不正です: "${yearMonth}"（YYYY-MM、月は 01〜12）`);
+  }
+  return `${SPACES_ARCHIVE_PREFIX}${section}-${yearMonth}.md`;
 }
 
 export function archivePrefix(section: string): string {
-  return `spaces/archive/${section}-`;
+  validateSectionName(section);
+  return `${SPACES_ARCHIVE_PREFIX}${section}-`;
+}
+
+/**
+ * Strictly parse a current section file key (`spaces/<section>.md`).
+ * Returns the validated section name (<= 64 chars) or null.
+ */
+export function parseCurrentSectionKey(key: string): string | null {
+  if (!key.startsWith(SPACES_PREFIX) || !key.endsWith(".md")) return null;
+  const section = key.slice(SPACES_PREFIX.length, -".md".length);
+  if (section.includes("/") || !isValidSectionName(section)) return null;
+  return section;
+}
+
+/**
+ * Strictly parse an archive object key (`spaces/archive/<section>-<YYYY-MM>.md`).
+ * - `<section>` must match the canonical section grammar and be at most 64 chars.
+ * - `<YYYY-MM>` must be a valid 4-digit year (0001..9999) and month 01..12.
+ * - `work-x-2026-12.md` -> section `work-x`; `work-2026-2026-12.md` -> section `work-2026`.
+ */
+export function parseArchiveKey(key: string): ArchiveKeyParts | null {
+  if (!key.startsWith(SPACES_ARCHIVE_PREFIX) || !key.endsWith(".md")) return null;
+  const stem = key.slice(SPACES_ARCHIVE_PREFIX.length, -".md".length);
+  if (stem.includes("/")) return null;
+  const m = ARCHIVE_SUFFIX_RE.exec(stem);
+  if (!m) return null;
+  const section = stem.slice(0, m.index);
+  const yearMonth = `${m[1]}-${m[2]}`;
+  if (!isValidSectionName(section)) return null;
+  if (!isValidYearMonth(yearMonth)) return null;
+  return { section, yearMonth, key };
+}
+
+/**
+ * True iff `key` strictly parses as an archive belonging to `section`
+ * (never matches sibling prefixes like `work-x` for `work`).
+ */
+export function isArchiveKeyForSection(key: string, section: string): boolean {
+  if (!isValidSectionName(section)) return false;
+  const parsed = parseArchiveKey(key);
+  return parsed !== null && parsed.section === section;
+}
+
+/**
+ * List archive keys strictly belonging to `section`.
+ * Uses prefix listing for efficiency, then filters every key through
+ * `parseArchiveKey` before returning. Never calls `storage.get` and never
+ * deletes invalid keys.
+ */
+export async function listArchiveKeys(storage: StoragePort, section: string): Promise<ArchiveKeyParts[]> {
+  validateSectionName(section);
+  const keys = await storage.list(archivePrefix(section));
+  const out: ArchiveKeyParts[] = [];
+  for (const key of keys) {
+    const parsed = parseArchiveKey(key);
+    if (parsed !== null && parsed.section === section) {
+      out.push(parsed);
+    }
+  }
+  return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+/**
+ * Explain why a key under `spaces/archive/` failed strict archive key parsing.
+ * Diagnostic/migration helper only — never mutates or deletes objects.
+ */
+export function diagnoseInvalidArchiveKey(key: string): InvalidArchiveKey {
+  if (!key.startsWith(SPACES_ARCHIVE_PREFIX)) {
+    return {
+      key,
+      reason: "invalid_format",
+      message: "spaces/archive/ 配下の厳密なアーカイブ形式に一致しません（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  const rest = key.slice(SPACES_ARCHIVE_PREFIX.length);
+  if (rest.includes("/")) {
+    return {
+      key,
+      reason: "nested_path",
+      message: "アーカイブキーに余分なスラッシュ（階層）が含まれています（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  if (!rest.endsWith(".md")) {
+    return {
+      key,
+      reason: "invalid_extension",
+      message: "アーカイブキーの拡張子が .md ではありません（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  const stem = rest.slice(0, -".md".length);
+  const m = ARCHIVE_SUFFIX_RE.exec(stem);
+  if (!m) {
+    return {
+      key,
+      reason: "invalid_format",
+      message: "アーカイブキー末尾の -YYYY-MM.md 形式に一致しません（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  const section = stem.slice(0, m.index);
+  const yearMonth = `${m[1]}-${m[2]}`;
+  if (section.length === 0) {
+    return {
+      key,
+      reason: "empty_section",
+      message: "アーカイブキーの欄名が空です（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  if (section.length > MAX_SECTION_NAME_LENGTH) {
+    return {
+      key,
+      reason: "section_too_long",
+      message: `アーカイブキーの欄名が上限（${MAX_SECTION_NAME_LENGTH}文字）を超えています（自動削除していません）。`,
+      autoDeleted: false,
+    };
+  }
+  if (!isValidSectionName(section)) {
+    return {
+      key,
+      reason: "invalid_section_name",
+      message: "アーカイブキーの欄名が欄名文法（英小文字・数字・ハイフン）に一致しません（自動削除していません）。",
+      autoDeleted: false,
+    };
+  }
+  if (!isValidYearMonth(yearMonth)) {
+    return {
+      key,
+      reason: "invalid_year_month",
+      message: `アーカイブキーの年月（${yearMonth}）が実在する YYYY-MM（月 01〜12）ではありません（自動削除していません）。`,
+      autoDeleted: false,
+    };
+  }
+  return {
+    key,
+    reason: "invalid_format",
+    message: "厳密なアーカイブ形式（spaces/archive/<欄名>-<YYYY-MM>.md）に一致しません（自動削除していません）。",
+    autoDeleted: false,
+  };
+}
+
+/**
+ * Pure classification of `spaces/archive/*` keys into strictly valid archive
+ * parts and out-of-spec keys for diagnostics and migration reports.
+ * Never deletes or modifies storage.
+ */
+export function classifyArchiveKeys(keys: readonly string[]): ArchiveKeysScan {
+  const valid: ArchiveKeyParts[] = [];
+  const invalid: InvalidArchiveKey[] = [];
+  const sorted = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const key of sorted) {
+    if (!key.startsWith(SPACES_ARCHIVE_PREFIX)) continue;
+    const parsed = parseArchiveKey(key);
+    if (parsed !== null) valid.push(parsed);
+    else invalid.push(diagnoseInvalidArchiveKey(key));
+  }
+  return { valid, invalid };
+}
+
+/**
+ * Scan `spaces/archive/` in storage for diagnostics and migration reporting.
+ * Never calls `storage.get` and never deletes invalid keys.
+ */
+export async function scanArchiveKeys(storage: StoragePort): Promise<ArchiveKeysScan> {
+  const keys = await storage.list(SPACES_ARCHIVE_PREFIX);
+  return classifyArchiveKeys(keys);
+}
+
+/**
+ * List out-of-spec keys under `spaces/archive/` for diagnostics/migration reports.
+ * Invalid keys are never deleted automatically.
+ */
+export async function listInvalidArchiveKeys(storage: StoragePort): Promise<InvalidArchiveKey[]> {
+  const scan = await scanArchiveKeys(storage);
+  return scan.invalid;
 }

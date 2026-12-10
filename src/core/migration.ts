@@ -29,9 +29,8 @@ import {
   type FormatVersion,
 } from "./markdown.js";
 import { isV2Proposal, type PromotionProposal } from "./promotion.js";
+import { SPACES_ARCHIVE_PREFIX, parseArchiveKey, parseCurrentSectionKey } from "./storage.js";
 
-const CURRENT_KEY_RE = /^spaces\/([a-z0-9][a-z0-9-]{0,63})\.md$/;
-const STRICT_ARCHIVE_KEY_RE = /^spaces\/archive\/([a-z0-9][a-z0-9-]{0,63})-(\d{4})-(0[1-9]|1[0-2])\.md$/;
 const HEADER_PROVENANCE_LIKE_RE = /\[\d{4}-\d{2}-\d{2}T[^\]\n]*\|\s*via:/i;
 
 export type MigrationFileKind = "current" | "archive" | "invalid_archive" | "other";
@@ -44,20 +43,20 @@ export interface ParsedMigrationKey {
 }
 
 export function parseMigrationFileKey(key: string): ParsedMigrationKey {
-  const cur = CURRENT_KEY_RE.exec(key);
-  if (cur) {
-    return { key, kind: "current", section: cur[1] as string, yearMonth: null };
+  const cur = parseCurrentSectionKey(key);
+  if (cur !== null) {
+    return { key, kind: "current", section: cur, yearMonth: null };
   }
-  const arch = STRICT_ARCHIVE_KEY_RE.exec(key);
-  if (arch) {
+  const arch = parseArchiveKey(key);
+  if (arch !== null) {
     return {
       key,
       kind: "archive",
-      section: arch[1] as string,
-      yearMonth: `${arch[2]}-${arch[3]}`,
+      section: arch.section,
+      yearMonth: arch.yearMonth,
     };
   }
-  if (key.startsWith("spaces/archive/")) {
+  if (key.startsWith(SPACES_ARCHIVE_PREFIX)) {
     return { key, kind: "invalid_archive", section: null, yearMonth: null };
   }
   return { key, kind: "other", section: null, yearMonth: null };

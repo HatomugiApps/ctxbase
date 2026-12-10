@@ -1,17 +1,19 @@
 // MemoryService: the three MCP operations (read_context / remember / search)
 // plus the owner export, implemented purely against StoragePort.
 
-import { assertWritable, readableSections, validateSectionName } from "./acl.js";
+import { assertWritable, isValidSectionName, readableSections, validateSectionName } from "./acl.js";
 import { sha256Hex } from "./auth.js";
 import { Blocklist, literalPattern } from "./blocklist.js";
 import {
   DataFormatError,
   applyAppend,
   applyHeaderUpdate,
+  byteLength,
   createEntryId,
   escapeReservedTagsForModel,
   formatEntryForDisplay,
   isValidEntryId,
+  normalizeTextInput,
   parseFile,
   renderFile,
   validateEntryBody,
@@ -20,11 +22,26 @@ import {
   type FormatVersion,
 } from "./markdown.js";
 import { DEFAULT_RULES, MANDATORY_RULES, MEMORY_CLOSE_TAG, MEMORY_OPEN_TAG, identityDeclaration } from "./rules.js";
-import { archiveKey, archivePrefix, sectionKey, type StoragePort } from "./storage.js";
+import {
+  SPACES_PREFIX,
+  archiveKey,
+  listArchiveKeys,
+  parseArchiveKey,
+  parseCurrentSectionKey,
+  scanArchiveKeys,
+  sectionKey,
+  type ArchiveKeysScan,
+  type StoragePort,
+} from "./storage.js";
 import { KeyedMutex } from "./mutex.js";
 import {
   ConflictError,
   DEFAULT_MAX_ENTRY_CHARS,
+  MAX_SEARCH_FETCH_CONCURRENCY,
+  MAX_SEARCH_HITS,
+  MAX_SEARCH_QUERY_CHARS,
+  MAX_SEARCH_RESPONSE_BYTES,
+  MAX_SEARCH_SINGLE_HIT_BODY_BYTES,
   MigrationRequiredError,
   ValidationError,
   type AgentConfig,
@@ -187,6 +204,217 @@ export interface SearchHit {
   /** "header" when the match came from the section's fixed header; "entry" for normal entries. */
   kind?: "entry" | "header";
   entry: Entry;
+  /** True when the rendered body was excerpted around the match to fit size limits. */
+  excerpted?: boolean;
+}
+
+export interface SearchResult {
+  text: string;
+  hits: SearchHit[];
+  /** Total matched items within the caller's readable scope before truncation. */
+  totalHits: number;
+  /** Number of items included in `text` and `hits`. */
+  shownHits: number;
+  /** True when results were truncated by the 50-hit or 128 KiB limit. */
+  truncated: boolean;
+  /** True when results were truncated by the 50-hit limit. */
+  truncatedByCount: boolean;
+  /** True when results were truncated by the 128 KiB rendered byte limit. */
+  truncatedByBytes: boolean;
+}
+
+const EXCERPT_PREFIX = "（前略）……";
+const EXCERPT_SUFFIX = "……（後略）";
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareTimestampsDesc(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  const aValid = !Number.isNaN(ta);
+  const bValid = !Number.isNaN(tb);
+  if (aValid && bValid) {
+    if (ta !== tb) return tb - ta;
+    return 0;
+  }
+  if (aValid !== bValid) return aValid ? -1 : 1;
+  return compareCodeUnits(b, a);
+}
+
+/** Run an async mapper with at most `limit` operations in flight simultaneously. */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx] as T, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return results;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function adjustStartNotMidSurrogate(text: string, idx: number): number {
+  if (idx > 0 && idx < text.length && isLowSurrogate(text.charCodeAt(idx)) && isHighSurrogate(text.charCodeAt(idx - 1))) {
+    return idx - 1;
+  }
+  return idx;
+}
+
+function adjustEndNotMidSurrogate(text: string, idx: number): number {
+  if (idx > 0 && idx < text.length && isLowSurrogate(text.charCodeAt(idx)) && isHighSurrogate(text.charCodeAt(idx - 1))) {
+    return idx + 1;
+  }
+  return idx;
+}
+
+function findMatchRange(raw: string, needleLower: string): { start: number; end: number } {
+  const lower = raw.toLowerCase();
+  const idx = lower.indexOf(needleLower);
+  if (idx === -1) return { start: 0, end: 0 };
+  if (lower.length === raw.length) {
+    return { start: idx, end: Math.min(raw.length, idx + needleLower.length) };
+  }
+  // Rare Unicode case where lowercasing shifts UTF-16 length: map conservatively within bounds.
+  const start = Math.min(raw.length, Math.max(0, idx));
+  const end = Math.min(raw.length, start + needleLower.length);
+  return { start, end };
+}
+
+function buildExcerptCandidate(
+  raw: string,
+  matchStart: number,
+  matchEnd: number,
+  winChars: number,
+): string {
+  if (winChars >= raw.length) {
+    return escapeReservedTagsForModel(raw);
+  }
+  const matchLen = Math.max(0, matchEnd - matchStart);
+  let start: number;
+  let end: number;
+  if (matchLen >= winChars) {
+    start = matchStart;
+    end = Math.min(raw.length, matchStart + winChars);
+  } else {
+    const context = winChars - matchLen;
+    const before = Math.floor(context / 2);
+    const after = context - before;
+    start = Math.max(0, matchStart - before);
+    end = Math.min(raw.length, matchEnd + after);
+    const actual = end - start;
+    if (actual < winChars) {
+      const deficit = winChars - actual;
+      if (start === 0) {
+        end = Math.min(raw.length, end + deficit);
+      } else if (end === raw.length) {
+        start = Math.max(0, start - deficit);
+      }
+    }
+  }
+  start = adjustStartNotMidSurrogate(raw, start);
+  end = adjustEndNotMidSurrogate(raw, end);
+  if (end < start) end = start;
+  const prefix = start > 0 ? EXCERPT_PREFIX : "";
+  const suffix = end < raw.length ? EXCERPT_SUFFIX : "";
+  return `${prefix}${escapeReservedTagsForModel(raw.slice(start, end))}${suffix}`;
+}
+
+/**
+ * Escape boundary tags for model output, and if the rendered text exceeds
+ * `maxBytes` (UTF-8), excerpt around the first match of `needleLower` with
+ * explicit omission markers (`（前略）……` / `……（後略）`).
+ * Always guarantees `byteLength(result.text) <= maxBytes` when `maxBytes > 0`.
+ */
+function renderSafeBodyWithExcerpt(
+  raw: string,
+  needleLower: string,
+  maxBytes: number,
+): { text: string; excerpted: boolean } {
+  const escapedFull = escapeReservedTagsForModel(raw);
+  if (byteLength(escapedFull) <= maxBytes) {
+    return { text: escapedFull, excerpted: false };
+  }
+  const { start: matchStart, end: matchEnd } = findMatchRange(raw, needleLower);
+  let lo = 0;
+  let hi = raw.length;
+  let best = "";
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = buildExcerptCandidate(raw, matchStart, matchEnd, mid);
+    if (byteLength(candidate) <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best === "" && maxBytes > 0) {
+    const fallback = `${EXCERPT_PREFIX}${EXCERPT_SUFFIX}`;
+    best = byteLength(fallback) <= maxBytes ? fallback : "";
+  }
+  return { text: best, excerpted: true };
+}
+
+function formatSearchSummary(totalCount: number, shownCount: number, truncatedByBytes: boolean): string {
+  if (shownCount < totalCount) {
+    if (truncatedByBytes) {
+      return `読める範囲で${totalCount}件中${shownCount}件を表示しています（応答サイズ上限128KiBのため打ち切り）。残りは表示していません。`;
+    }
+    return `読める範囲で${totalCount}件中${shownCount}件を表示しています。残りは表示していません。`;
+  }
+  return `読める範囲で${totalCount}件中${shownCount}件を表示しています。`;
+}
+
+function renderSearchHitBlock(
+  hit: SearchHit,
+  needleLower: string,
+  maxBodyBytes: number,
+): { block: string; excerpted: boolean } {
+  const label =
+    hit.source === "archive"
+      ? hit.kind === "header"
+        ? " (archive, header)"
+        : " (archive)"
+      : hit.kind === "header"
+        ? " (header)"
+        : "";
+  const heading = `## section: ${hit.section}${label}\n${MEMORY_OPEN_TAG}\n`;
+  const closing = `\n${MEMORY_CLOSE_TAG}`;
+  if (hit.kind === "header") {
+    const safe = renderSafeBodyWithExcerpt(hit.entry.body, needleLower, Math.max(0, maxBodyBytes));
+    return {
+      block: `${heading}${safe.text}${closing}`,
+      excerpted: safe.excerpted,
+    };
+  }
+  const entryMeta = isValidEntryId(hit.entry.id)
+    ? `---\n[${hit.entry.at} | via: ${hit.entry.via}]\n<!-- ctxbase:entry=${hit.entry.id} -->\n\n`
+    : `---\n[${hit.entry.at} | via: ${hit.entry.via}]\n\n`;
+  const normalizedBody = formatEntryForDisplay(hit.entry).slice(entryMeta.length).trimEnd();
+  const safe = renderSafeBodyWithExcerpt(normalizedBody, needleLower, Math.max(0, maxBodyBytes));
+  return {
+    block: `${heading}${entryMeta}${safe.text}${closing}`,
+    excerpted: safe.excerpted,
+  };
 }
 
 /**
@@ -227,46 +455,80 @@ export class MemoryService {
     return this.config.agents.find((a) => a.id === agentId) ?? null;
   }
 
+  async listSpaceKeys(): Promise<string[]> {
+    return this.storage.list(SPACES_PREFIX);
+  }
+
+  /**
+   * Diagnostic/migration scan of `spaces/archive/*`: separates strictly valid
+   * archive keys from invalid ones without ever reading or deleting objects.
+   */
+  async archiveKeyDiagnostics(): Promise<ArchiveKeysScan> {
+    return scanArchiveKeys(this.storage);
+  }
+
+  /**
+   * Discover all candidate sections from configured `knownSections`, existing
+   * current files (`spaces/<section>.md`), and strictly valid archive keys
+   * (`spaces/archive/<section>-<YYYY-MM>.md`). Callers must always filter the
+   * result through ACL (`readableSections`) before exposing anything to agents.
+   */
   async existingSections(): Promise<string[]> {
-    const keys = await this.storage.list("spaces/");
-    const names: string[] = [];
-    for (const k of keys) {
-      const m = /^spaces\/([a-z0-9][a-z0-9-]*)\.md$/.exec(k);
-      if (m) names.push(m[1] as string);
+    const keys = await this.storage.list(SPACES_PREFIX);
+    const names = new Set<string>();
+    for (const s of this.config.knownSections ?? []) {
+      if (isValidSectionName(s)) names.add(s);
     }
-    return names.sort();
+    for (const k of keys) {
+      const current = parseCurrentSectionKey(k);
+      if (current !== null) {
+        names.add(current);
+        continue;
+      }
+      const archive = parseArchiveKey(k);
+      if (archive !== null) {
+        names.add(archive.section);
+      }
+    }
+    return [...names].sort(compareCodeUnits);
   }
 
   async readContext(agent: AgentIdentity): Promise<ReadContextResult> {
     const config = this.agentConfig(agent.id);
     const existing = await this.existingSections();
     // Only readable sections are ever fetched; unreadable sections with corrupt
-    // Markdown or duplicate IDs are never touched and never leaked.
+    // Markdown, duplicate IDs, or archive-only files are never touched and never leaked.
     const readable = readableSections(agent, config, existing);
     const parts: string[] = [identityDeclaration(agent.id), MANDATORY_RULES, this.rulesText];
+    const shownSections: string[] = [];
     for (const section of readable) {
       const key = sectionKey(section);
       const content = await this.storage.get(key);
-      if (content === null) continue;
-      try {
-        parseFile(content, { key, section });
-      } catch (err) {
-        if (err instanceof DataFormatError) {
-          throw agent.role === "owner" ? err : agentSafeDataFormatError(section);
+      // Strict archive key check: sibling prefixes (e.g. work-x for work) and
+      // invalid archive keys are filtered out before any existence notice or get.
+      const archives = await listArchiveKeys(this.storage, section);
+      if (content === null && archives.length === 0) continue;
+      if (content !== null) {
+        try {
+          parseFile(content, { key, section });
+        } catch (err) {
+          if (err instanceof DataFormatError) {
+            throw agent.role === "owner" ? err : agentSafeDataFormatError(section);
+          }
+          throw err;
         }
-        throw err;
+        const safeContent = escapeReservedTagsForModel(content.trimEnd());
+        parts.push(`## section: ${section}\n${MEMORY_OPEN_TAG}\n${safeContent}\n${MEMORY_CLOSE_TAG}`);
       }
-      const safeContent = escapeReservedTagsForModel(content.trimEnd());
-      parts.push(`## section: ${section}\n${MEMORY_OPEN_TAG}\n${safeContent}\n${MEMORY_CLOSE_TAG}`);
-      const archives = await this.storage.list(archivePrefix(section));
       if (archives.length > 0) {
         parts.push(`（section: ${section} には過去アーカイブがあります。必要なときは search で参照できます）`);
       }
+      shownSections.push(section);
     }
-    if (readable.length === 0) {
+    if (shownSections.length === 0) {
       parts.push("（読み取り可能な欄はまだありません）");
     }
-    return { text: parts.join("\n\n"), sections: readable };
+    return { text: parts.join("\n\n"), sections: shownSections };
   }
 
   async remember(
@@ -295,71 +557,198 @@ export class MemoryService {
     }
   }
 
-  async search(agent: AgentIdentity, query: string): Promise<{ text: string; hits: SearchHit[] }> {
-    const q = (query ?? "").trim();
-    if (!q) throw new ValidationError("query が空です。");
+  async search(agent: AgentIdentity, query: string): Promise<SearchResult> {
+    const q = normalizeTextInput(query ?? "", "query").trim();
+    if (q.length === 0) throw new ValidationError("query が空です。");
+    if (q.length > MAX_SEARCH_QUERY_CHARS) {
+      throw new ValidationError(
+        `query が長すぎます（前後の空白を除いて最大 ${MAX_SEARCH_QUERY_CHARS} 文字）。`,
+      );
+    }
     const config = this.agentConfig(agent.id);
     const existing = await this.existingSections();
-    // Only readable sections are scanned; unreadable sections are never fetched.
+    // Only readable sections are scanned; unreadable sections and sibling
+    // archive prefixes are never fetched and never reflected in counts or errors.
     const readable = readableSections(agent, config, existing);
+
+    const archiveLists = await mapWithConcurrency(
+      readable,
+      MAX_SEARCH_FETCH_CONCURRENCY,
+      (section) => listArchiveKeys(this.storage, section),
+    );
+
+    interface SearchTarget {
+      section: string;
+      source: "current" | "archive";
+      key: string;
+      yearMonth: string | null;
+    }
+    const targets: SearchTarget[] = [];
+    for (let i = 0; i < readable.length; i++) {
+      const section = readable[i] as string;
+      targets.push({ section, source: "current", key: sectionKey(section), yearMonth: null });
+      for (const arch of archiveLists[i] ?? []) {
+        targets.push({ section, source: "archive", key: arch.key, yearMonth: arch.yearMonth });
+      }
+    }
+
+    const fetched = await mapWithConcurrency(
+      targets,
+      MAX_SEARCH_FETCH_CONCURRENCY,
+      async (target) => ({ target, content: await this.storage.get(target.key) }),
+    );
+
     const needle = q.toLowerCase();
-    const hits: SearchHit[] = [];
-    const seenEntryIds = new Set<string>();
-    const match = (section: string, source: "current" | "archive", key: string, content: string) => {
+    const headerHits: Array<{ hit: SearchHit; yearMonth: string | null }> = [];
+    const entryHitsById = new Map<string, SearchHit>();
+    const entryHitsWithoutId: SearchHit[] = [];
+
+    for (const { target, content } of fetched) {
+      if (content === null) continue;
       let parsed;
       try {
-        parsed = parseFile(content, { key, section });
+        parsed = parseFile(content, { key: target.key, section: target.section });
       } catch (err) {
         if (err instanceof DataFormatError) {
-          throw agent.role === "owner" ? err : agentSafeDataFormatError(section);
+          throw agent.role === "owner" ? err : agentSafeDataFormatError(target.section);
         }
         throw err;
       }
       if (parsed.header && parsed.header.toLowerCase().includes(needle)) {
-        hits.push({
-          section,
-          source,
-          kind: "header",
-          entry: { at: "", via: "header", body: parsed.header },
+        headerHits.push({
+          hit: {
+            section: target.section,
+            source: target.source,
+            kind: "header",
+            entry: { at: "", via: "header", body: parsed.header },
+          },
+          yearMonth: target.yearMonth,
         });
       }
       for (const entry of parsed.entries) {
-        if (entry.id && seenEntryIds.has(entry.id)) continue;
-        if (entry.body.toLowerCase().includes(needle) || entry.via.toLowerCase().includes(needle)) {
-          if (entry.id) seenEntryIds.add(entry.id);
-          hits.push({ section, source, kind: "entry", entry });
+        if (!entry.body.toLowerCase().includes(needle) && !entry.via.toLowerCase().includes(needle)) {
+          continue;
+        }
+        const hit: SearchHit = {
+          section: target.section,
+          source: target.source,
+          kind: "entry",
+          entry,
+        };
+        if (entry.id) {
+          const prev = entryHitsById.get(entry.id);
+          // Deduplicate by entry ID; always prefer current over archive.
+          if (!prev || (prev.source === "archive" && hit.source === "current")) {
+            entryHitsById.set(entry.id, hit);
+          }
+        } else {
+          entryHitsWithoutId.push(hit);
         }
       }
-    };
-    for (const section of readable) {
-      const ckey = sectionKey(section);
-      const current = await this.storage.get(ckey);
-      if (current) match(section, "current", ckey, current);
-      for (const akey of await this.storage.list(archivePrefix(section))) {
-        const archived = await this.storage.get(akey);
-        if (archived) match(section, "archive", akey, archived);
+    }
+
+    headerHits.sort((a, b) => {
+      const sec = compareCodeUnits(a.hit.section, b.hit.section);
+      if (sec !== 0) return sec;
+      if (a.hit.source !== b.hit.source) return a.hit.source === "current" ? -1 : 1;
+      return compareCodeUnits(b.yearMonth ?? "", a.yearMonth ?? "");
+    });
+
+    const entryHits: SearchHit[] = [...entryHitsById.values(), ...entryHitsWithoutId];
+    entryHits.sort((a, b) => {
+      const ts = compareTimestampsDesc(a.entry.at, b.entry.at);
+      if (ts !== 0) return ts;
+      const sec = compareCodeUnits(a.section, b.section);
+      if (sec !== 0) return sec;
+      const idCmp = compareCodeUnits(a.entry.id ?? "", b.entry.id ?? "");
+      if (idCmp !== 0) return idCmp;
+      if (a.source !== b.source) return a.source === "current" ? -1 : 1;
+      const viaCmp = compareCodeUnits(a.entry.via, b.entry.via);
+      if (viaCmp !== 0) return viaCmp;
+      return compareCodeUnits(a.entry.body, b.entry.body);
+    });
+
+    const allHits: SearchHit[] = [...headerHits.map((h) => h.hit), ...entryHits];
+    const totalHits = allHits.length;
+
+    if (totalHits === 0) {
+      // Zero-hit message is intentionally invariant regardless of unreadable sections.
+      return {
+        text: `「${q}」に一致する記憶はありませんでした。`,
+        hits: [],
+        totalHits: 0,
+        shownHits: 0,
+        truncated: false,
+        truncatedByCount: false,
+        truncatedByBytes: false,
+      };
+    }
+
+    const candidates = allHits.slice(0, MAX_SEARCH_HITS);
+    const renderedBlocks: string[] = [];
+    const shownHits: SearchHit[] = [];
+    let bodyJoinBytes = 0;
+    let truncatedByBytes = false;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i] as SearchHit;
+      let rendered = renderSearchHitBlock(candidate, needle, MAX_SEARCH_SINGLE_HIT_BODY_BYTES);
+      const blockBytes = byteLength(rendered.block);
+      const nextCount = renderedBlocks.length + 1;
+      const moreCandidatesRemain = nextCount < candidates.length;
+      // Reserve space for the worst-case summary header if we have to stop right after this item.
+      const summaryHeaderBytes = byteLength(
+        formatSearchSummary(totalHits, nextCount, moreCandidatesRemain),
+      );
+      const separatorBytes = renderedBlocks.length > 0 ? 2 : 0; // "\n\n"
+      const projectedTotalBytes = summaryHeaderBytes + 2 + bodyJoinBytes + separatorBytes + blockBytes;
+
+      if (projectedTotalBytes <= MAX_SEARCH_RESPONSE_BYTES) {
+        renderedBlocks.push(rendered.block);
+        shownHits.push(rendered.excerpted ? { ...candidate, excerpted: true } : candidate);
+        bodyJoinBytes += separatorBytes + blockBytes;
+        continue;
       }
+
+      if (renderedBlocks.length === 0) {
+        // First hit alone exceeded the full response budget (e.g. extreme escaping overhead);
+        // re-render tightly within the remaining byte budget so at least 1 hit is shown.
+        const maxSummaryBytes = byteLength(formatSearchSummary(totalHits, 1, totalHits > 1));
+        const overheadSample = renderSearchHitBlock(
+          { ...candidate, entry: { ...candidate.entry, body: "" } },
+          needle,
+          0,
+        ).block;
+        const tightBudget = Math.max(
+          0,
+          MAX_SEARCH_RESPONSE_BYTES - maxSummaryBytes - 2 - byteLength(overheadSample),
+        );
+        rendered = renderSearchHitBlock(candidate, needle, tightBudget);
+        renderedBlocks.push(rendered.block);
+        shownHits.push({ ...candidate, excerpted: true });
+        bodyJoinBytes = byteLength(rendered.block);
+        if (candidates.length > 1) truncatedByBytes = true;
+        break;
+      }
+
+      truncatedByBytes = true;
+      break;
     }
-    const capped = hits.slice(0, 50);
-    if (capped.length === 0) {
-      return { text: `「${q}」に一致する記憶はありませんでした。`, hits: [] };
-    }
-    const rendered = capped
-      .map((h) => {
-        const label =
-          h.source === "archive"
-            ? h.kind === "header"
-              ? " (archive, header)"
-              : " (archive)"
-            : h.kind === "header"
-              ? " (header)"
-              : "";
-        const rawBody = h.kind === "header" ? h.entry.body : formatEntryForDisplay(h.entry).trimEnd();
-        const safeBody = escapeReservedTagsForModel(rawBody);
-        return `## section: ${h.section}${label}\n${MEMORY_OPEN_TAG}\n${safeBody}\n${MEMORY_CLOSE_TAG}`;
-      })
-      .join("\n\n");
-    return { text: rendered, hits: capped };
+
+    const truncatedByCount = totalHits > MAX_SEARCH_HITS && !truncatedByBytes;
+    const truncated = shownHits.length < totalHits;
+    const summary = formatSearchSummary(totalHits, shownHits.length, truncatedByBytes);
+    const text = [summary, ...renderedBlocks].join("\n\n");
+
+    return {
+      text,
+      hits: shownHits,
+      totalHits,
+      shownHits: shownHits.length,
+      truncated,
+      truncatedByCount,
+      truncatedByBytes,
+    };
   }
 
   /**

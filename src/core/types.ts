@@ -49,6 +49,8 @@ export interface CtxbaseConfig {
    *  and may also act on MCP as the pseudo-agent "owner". */
   ownerTokenSha256: string;
   agents: AgentConfig[];
+  /** Configured section names (included when discovering sections alongside current and archive files). */
+  knownSections?: string[];
   archive: ArchiveOptions;
   /** Additional block patterns merged over the built-in generic list (2-layer design). */
   extraBlockPatterns?: BlockPattern[];
@@ -144,6 +146,11 @@ export const MIN_BLOCK_LITERAL_CHARS = 1;
 export const MAX_BLOCK_LITERAL_CHARS = 200;
 export const CONFIG_HISTORY_LIMIT = 5;
 export const MAX_HEADER_BYTES = 512 * 1024;
+export const MAX_SEARCH_QUERY_CHARS = 200;
+export const MAX_SEARCH_HITS = 50;
+export const MAX_SEARCH_RESPONSE_BYTES = 128 * 1024;
+export const MAX_SEARCH_FETCH_CONCURRENCY = 8;
+export const MAX_SEARCH_SINGLE_HIT_BODY_BYTES = 8 * 1024;
 
 export class CtxbaseError extends Error {
   readonly code: string;
