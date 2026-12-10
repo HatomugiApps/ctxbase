@@ -593,10 +593,12 @@ test("X-Request-Id on all responses, 404 vs 405 with Allow, /health safety, and 
     logger: (e) => logs.push(e),
   });
 
-  // /health returns 200 without touching failing storage, and carries X-Request-Id
+  // /health returns 200 JSON { ok: true, version } without touching failing storage, and carries X-Request-Id
   const health = await worker.fetch(new Request(`${ORIGIN}/health`));
   assert.equal(health.status, 200);
-  assert.equal(await health.text(), "ok");
+  assert.ok((health.headers.get("content-type") ?? "").includes("application/json"));
+  const healthBody = (await health.json()) as Record<string, unknown>;
+  assert.deepEqual(healthBody, { ok: true, version: "0.2.0" });
   assert.ok(health.headers.get("x-request-id"));
 
   // Method mismatch on known routes -> 405 with Allow header + X-Request-Id

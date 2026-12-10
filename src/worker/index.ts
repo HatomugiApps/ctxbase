@@ -1076,10 +1076,7 @@ export function createWorker(deps: {
         surface: "admin",
       });
       if (limited) return limited;
-      return new Response("ok", {
-        status: 200,
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return Response.json({ ok: true, version: VERSION });
     }
 
     if (pathname === "/") {

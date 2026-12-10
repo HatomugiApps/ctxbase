@@ -507,8 +507,17 @@ test("E2E: backup from source env and restore into empty env restores sections, 
     assert.equal(replaceRes.ok, false);
     assert.ok(replaceRes.stderr.includes("--replace"));
 
-    // 5. Apply restore to empty environment
-    const applyRes = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    // 4b. Non-TTY `--apply` without `--yes` MUST fail closed before writing anything
+    const noYesRes = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+      CTXBASE_URL: dstSrv.baseUrl,
+      CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
+    });
+    assert.equal(noYesRes.ok, false, "non-TTY restore --apply without --yes must refuse");
+    assert.ok(noYesRes.stderr.includes("--yes"), noYesRes.stderr);
+    assert.deepEqual(await dstStorage.list(""), [], "refused --apply must NOT write any objects");
+
+    // 5. Apply restore to empty environment with explicit --yes
+    const applyRes = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -646,7 +655,7 @@ test("E2E: backup from source env and restore into empty env restores sections, 
     assert.ok((bobReauth.json.result.content[0].text as string).includes("復元後に追記した記憶"));
 
     // 10. Re-running restore on the now-populated target environment is refused (`target_not_empty`)
-    const secondRestore = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const secondRestore = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -705,7 +714,7 @@ test("integration: partial failure before _system/config.json can resume with sa
     assert.equal(bkpRes.ok, true);
 
     // First apply fails on 3rd upload (before _system/config.json is placed)
-    const firstApply = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const firstApply = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -724,7 +733,7 @@ test("integration: partial failure before _system/config.json can resume with sa
 
     // If an unexpected object not in manifest is present on target -> MUST refuse
     await dstStorage.put("spaces/stranger.md", renderFile("# stranger", []));
-    const withStranger = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const withStranger = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -737,7 +746,7 @@ test("integration: partial failure before _system/config.json can resume with sa
     const firstExistingKey = (await dstStorage.list(""))[0]!;
     const savedOrig = (await dstStorage.get(firstExistingKey))!;
     await dstStorage.put(firstExistingKey, `${savedOrig}\n<!-- tampered -->`);
-    const withTamper = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const withTamper = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -746,7 +755,7 @@ test("integration: partial failure before _system/config.json can resume with sa
     await dstStorage.put(firstExistingKey, savedOrig);
 
     // Same backup resumes cleanly and finishes placing _system/config.json last
-    const resumeApply = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const resumeApply = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });
@@ -809,7 +818,7 @@ test("integration: 55+ objects restore into empty env via OWNER_TRANSFER_RATE_LI
     });
     assert.equal(bkpRes.ok, true);
 
-    const rstRes = await runScript("scripts/restore.mjs", [backupDir, "--apply"], {
+    const rstRes = await runScript("scripts/restore.mjs", [backupDir, "--apply", "--yes"], {
       CTXBASE_URL: dstSrv.baseUrl,
       CTXBASE_OWNER_TOKEN: DST_OWNER_TOKEN,
     });

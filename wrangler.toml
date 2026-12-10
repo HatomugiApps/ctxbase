@@ -1,6 +1,6 @@
 name = "ctxbase"
 main = "src/worker/index.ts"
-compatibility_date = "2024-11-01"
+compatibility_date = "2026-11-11"
 
 [[r2_buckets]]
 binding = "CTXBASE_R2"

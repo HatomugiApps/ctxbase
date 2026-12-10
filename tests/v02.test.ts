@@ -388,17 +388,38 @@ test("mandatory server notice is bundled even when rulesText is fully replaced",
 
 // ---------- bootstrap / reset-owner-token dry runs ----------
 
-test("bootstrap and reset-owner-token dry runs print a plan and a one-time token", () => {
+test("bootstrap and reset-owner-token dry runs print a plan without generating or displaying tokens", () => {
   const root = fileURLToPath(new URL("../../", import.meta.url));
-  const boot = execFileSync("node", ["scripts/bootstrap.mjs", "--dry-run"], { cwd: root, encoding: "utf8" });
-  assert.ok(boot.includes("dry-run"));
-  assert.ok(boot.includes("wrangler secret put CTXBASE_OWNER_TOKEN_HASH"));
-  assert.ok(boot.includes("wrangler secret put CTXBASE_OAUTH_SECRET"));
-  assert.match(boot, /オーナートークン: ctxo_[A-Za-z0-9_-]+/);
-  const reset = execFileSync("node", ["scripts/reset-owner-token.mjs", "--dry-run"], { cwd: root, encoding: "utf8" });
-  assert.ok(reset.includes("dry-run"));
-  assert.match(reset, /オーナートークン: ctxo_[A-Za-z0-9_-]+/);
-  assert.ok(reset.includes("記憶と設定は一切変更していません"));
+  const fakeDir = mkdtempSync(join(tmpdir(), "ctxbase-v02-fw-"));
+  const fakeBin = join(fakeDir, "fake-wrangler.mjs");
+  writeFileSync(
+    fakeBin,
+    `const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("4.158.0"); process.exit(0); }
+if (args[0] === "whoami") { console.log(JSON.stringify({ loggedIn: true, accounts: [{ id: "acc_v02", name: "V02" }] })); process.exit(0); }
+if (args[0] === "deploy" && args.includes("--dry-run")) { console.log("--dry-run: exiting now."); process.exit(0); }
+if (args[0] === "r2" && args[1] === "bucket" && args[2] === "info") { console.error("The specified bucket does not exist. [code: 10006]"); process.exit(1); }
+if (args[0] === "deployments" && args[1] === "list") { console.error("script not found [code: 10007]"); process.exit(1); }
+if (args[0] === "secret" && args[1] === "list") { console.error("script not found [code: 10007]"); process.exit(1); }
+process.exit(1);
+`,
+    "utf8",
+  );
+  try {
+    const env = { ...process.env, CTXBASE_WRANGLER_BIN: fakeBin, CTXBASE_BUCKET: "" };
+    const boot = execFileSync("node", ["scripts/bootstrap.mjs", "--dry-run"], { cwd: root, encoding: "utf8", env });
+    assert.ok(boot.includes("dry-run"));
+    assert.ok(boot.includes("CTXBASE_OWNER_TOKEN_HASH"));
+    assert.ok(boot.includes("CTXBASE_OAUTH_SECRET"));
+    assert.ok(!boot.includes("ctxo_"), "bootstrap --dry-run must NOT generate or display any token");
+
+    const reset = execFileSync("node", ["scripts/reset-owner-token.mjs", "--dry-run"], { cwd: root, encoding: "utf8", env });
+    assert.ok(reset.includes("dry-run"));
+    assert.ok(!reset.includes("ctxo_"), "reset-owner-token --dry-run must NOT generate or display any token");
+    assert.ok(reset.includes("記憶・設定は変更しません"));
+  } finally {
+    rmSync(fakeDir, { recursive: true, force: true });
+  }
 });
 
 // ---------- /setup GUI: auth, session, main flows ----------

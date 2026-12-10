@@ -159,6 +159,7 @@ export async function confirmDestructive(opts) {
     yes = false,
     stdin = process.stdin,
     stdout = process.stdout,
+    log = console.log,
     cancelMessage = "中止しました（変更は行っていません）。",
   } = opts;
   if (yes) return true;
@@ -176,7 +177,7 @@ export async function confirmDestructive(opts) {
     rl.close();
   }
   if (answer !== "y" && answer !== "yes") {
-    console.log(cancelMessage);
+    log(cancelMessage);
     return false;
   }
   return true;

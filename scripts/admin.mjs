@@ -73,8 +73,10 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- limits [--threshold-bytes <N>] [--max-entries <N>] [--keep-entries <N>] [--max-entry-chars <N>]
   npm run admin -- export [<出力先JSONパス>]        （記録だけのJSON出力。設定は含みません）
   npm run admin -- backup [<出力先ディレクトリ>]      （設定込みバックアップ。\`npm run backup\` と同じ共通処理）
-  npm run admin -- restore <バックアップ> [--apply]   （空環境への復元・既定dry-run。\`npm run restore\` と同じ共通処理）
+  npm run admin -- restore <バックアップ> [--apply [--yes]] （空環境への復元・既定dry-run。\`npm run restore\` と同じ共通処理）
   npm run migrate -- dry-run | apply --report <id>    （データ形式 v2 / 設定 schema v2 への移行専用CLI）
+  npm run bootstrap -- [--dry-run]                    （新規構築専用CLI・既存環境保護）
+  npm run reset-owner-token -- [--dry-run] [--yes]    （オーナートークン再発行専用CLI）
 `;
 
 const argv = process.argv.slice(2);

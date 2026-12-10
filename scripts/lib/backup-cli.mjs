@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 
-import { OwnerCliError, resolveOwnerConfig, takeBool } from "./owner-client.mjs";
+import { OwnerCliError, confirmDestructive, resolveOwnerConfig, takeBool } from "./owner-client.mjs";
 
 const UNSAFE_KEY_CONTROL_RE = /[\u0000-\u001F\u007F]/;
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
@@ -435,11 +435,12 @@ export const RESTORE_HELP = `ctxbase 空環境復元 CLI（既定は dry-run、-
 使い方:
   CTXBASE_URL=https://new-empty-worker.example.workers.dev \\
   CTXBASE_OWNER_TOKEN=ctxo_... \\
-  npm run restore -- <バックアップディレクトリ> [--apply]
+  npm run restore -- <バックアップディレクトリ> [--apply [--yes]]
 
 オプション:
   --dry-run     検証と復元計画の表示のみ（既定・何も変更しません）
-  --apply       空環境へ実際にオブジェクトを1件ずつ復元します（_system/config.json は最後に配置）
+  --apply       空環境へ実際にオブジェクトを1件ずつ復元します（_system/config.json は最後に配置。対話確認または --yes 必須）
+  --yes, -y     --apply 時の対話確認を省略する（非対話環境では --yes 必須）
   --url <URL>   対象サーバーURL（環境変数 CTXBASE_URL より優先。HTTP は localhost / 127.0.0.1 のみ）
   -h, --help    このヘルプを表示
 
@@ -713,6 +714,7 @@ export async function runRestoreCli(argv, opts = {}) {
   const { base, ownerToken, args } = resolved;
 
   const apply = takeBool(args, "--apply");
+  const yes = takeBool(args, "--yes") || takeBool(args, "-y");
   takeBool(args, "--dry-run");
 
   for (const a of args) {
@@ -907,7 +909,7 @@ export async function runRestoreCli(argv, opts = {}) {
 
   if (!apply) {
     console.log("\ndry-run のため対象環境には何も変更を加えていません。");
-    console.log("実際に空環境へ復元するには `--apply` を付けて再実行してください。");
+    console.log("実際に空環境へ復元するには `--apply` を付けて再実行してください（非対話環境では `--apply --yes`）。");
     return {
       ok: true,
       dryRun: true,
@@ -915,6 +917,23 @@ export async function runRestoreCli(argv, opts = {}) {
       targetState: preflight.targetState,
       addCount: pendingToUpload.length,
       skipCount: alreadyPresentSet.size,
+    };
+  }
+
+  const confirmed = await confirmDestructive({
+    prompt: `${base} へ ${pendingToUpload.length} 件のオブジェクトを復元しますか？`,
+    yes,
+    stdin: opts.stdin,
+    stdout: opts.stdout,
+  });
+  if (!confirmed) {
+    return {
+      ok: false,
+      cancelled: true,
+      dryRun: false,
+      operationId: restoreOperationId,
+      writtenCount: 0,
+      skippedCount: alreadyPresentSet.size,
     };
   }
 

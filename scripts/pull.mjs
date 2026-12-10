@@ -19,9 +19,33 @@ import { dirname, join, resolve } from "node:path";
 import { assertSafeRecordKey, resolveSafePathUnder } from "./lib/backup-cli.mjs";
 import { resolveOwnerConfig, takeOption } from "./lib/owner-client.mjs";
 
+const PULL_HELP = `ctxbase 記録だけの軽量取得 CLI（GET /export から spaces/*.md のみ保存）
+
+役割:
+  R2 上の記録 Markdown（spaces/*.md・spaces/archive/*.md）だけを安全な一時ディレクトリ経由で
+  手元へ保存します。設定・まとめ案・履歴・承認済み OAuth client を含むバックアップには
+  \`npm run backup\` を使用してください。
+
+使い方:
+  CTXBASE_URL=https://your-worker.example.workers.dev \\
+  CTXBASE_OWNER_TOKEN=ctxo_... \\
+  npm run pull -- [--out <出力先ディレクトリ>] [--url <URL>]
+
+オプション:
+  --out <dir>   保存先ディレクトリ（既定: ./backup）
+  --url <URL>   対象サーバーURL（環境変数 CTXBASE_URL より優先。HTTP は localhost / 127.0.0.1 のみ）
+  -h, --help    このヘルプを表示
+`;
+
+const rawArgv = process.argv.slice(2);
+if (rawArgv.includes("--help") || rawArgv.includes("-h") || rawArgv[0] === "help") {
+  console.log(PULL_HELP.trimEnd());
+  process.exit(0);
+}
+
 let config;
 try {
-  config = resolveOwnerConfig(process.argv.slice(2));
+  config = resolveOwnerConfig(rawArgv);
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);

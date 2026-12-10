@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -779,13 +782,29 @@ test("integration: CLI `npm run admin -- session revoke-all` and `reset-owner-to
     assert.equal(afterRes.status, 401);
     assert.equal(((await afterRes.json()) as { error: string }).error, "session_expired");
 
-    // reset-owner-token --dry-run mentions session invalidation and diagnostics
-    const resetOut = execFileSync("node", ["scripts/reset-owner-token.mjs", "--dry-run"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    assert.ok(resetOut.includes("全ブラウザセッション"));
-    assert.ok(resetOut.includes("npm run admin -- diagnostics"));
+    // reset-owner-token --dry-run mentions session invalidation and diagnostics (without generating tokens)
+    const fakeWranglerDir = mkdtempSync(join(tmpdir(), "ctxbase-session-fw-"));
+    const fakeWranglerPath = join(fakeWranglerDir, "fake-wrangler.mjs");
+    writeFileSync(
+      fakeWranglerPath,
+      `const args = process.argv.slice(2);
+if (args[0] === "whoami") { console.log(JSON.stringify({ loggedIn: true, accounts: [{ id: "acc_test", name: "Test" }] })); process.exit(0); }
+process.exit(1);
+`,
+      "utf8",
+    );
+    try {
+      const resetOut = execFileSync("node", ["scripts/reset-owner-token.mjs", "--dry-run"], {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, CTXBASE_WRANGLER_BIN: fakeWranglerPath },
+      });
+      assert.ok(resetOut.includes("全ブラウザセッション"));
+      assert.ok(resetOut.includes("npm run admin -- diagnostics"));
+      assert.ok(!resetOut.includes("ctxo_"), "dry-run must not generate or display a token");
+    } finally {
+      rmSync(fakeWranglerDir, { recursive: true, force: true });
+    }
   } finally {
     server.closeAllConnections?.();
     server.close();

@@ -1,13 +1,166 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { unstable_dev } from "wrangler";
+import { fileURLToPath } from "node:url";
 
-import { sha256Hex } from "../src/core/index.js";
+import { VERSION, sha256Hex } from "../src/core/index.js";
+
+const ROOT = (() => {
+  const fromDist = fileURLToPath(new URL("../../", import.meta.url));
+  if (existsSync(join(fromDist, "package.json"))) return fromDist;
+  return fileURLToPath(new URL("../", import.meta.url));
+})();
+
+const WRANGLER_BIN = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
+
+interface DevWorkerHandle {
+  baseUrl: string;
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  stop(): Promise<void>;
+}
+
+async function cleanupTempDir(dir: string): Promise<void> {
+  for (let i = 0; i < 15; i++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err: any) {
+      if (err?.code !== "EBUSY" && err?.code !== "EPERM" && err?.code !== "ENOTEMPTY") {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
+async function stopChildProcess(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>((resolve) => {
+    child.once("close", () => resolve());
+    child.once("exit", () => resolve());
+  });
+  try {
+    if (process.platform === "win32" && child.pid) {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      child.kill("SIGTERM");
+    }
+  } catch {
+    // ignore kill race
+  }
+  await Promise.race([
+    closed,
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 5_000),
+    ),
+  ]);
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
+async function startWranglerDev(opts: {
+  persistTo: string;
+  vars?: Record<string, string>;
+  config?: string;
+  startupTimeoutMs?: number;
+}): Promise<DevWorkerHandle> {
+  assert.ok(existsSync(WRANGLER_BIN), `wrangler binary not found at ${WRANGLER_BIN}`);
+  const args = [
+    WRANGLER_BIN,
+    "dev",
+    "--local",
+    "--port",
+    "0",
+    "--inspector-port",
+    "0",
+    "--ip",
+    "127.0.0.1",
+    "--config",
+    opts.config ?? "wrangler.toml",
+    "--persist-to",
+    opts.persistTo,
+    "--show-interactive-dev-session=false",
+  ];
+  for (const [k, v] of Object.entries(opts.vars ?? {})) {
+    args.push("--var", `${k}:${v}`);
+  }
+
+  const child = spawn(process.execPath, args, {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      WRANGLER_SEND_METRICS: "false",
+      NO_COLOR: "1",
+    },
+  });
+
+  const logs: string[] = [];
+  const startupTimeoutMs = opts.startupTimeoutMs ?? 30_000;
+
+  const baseUrl = await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`wrangler dev timed out after ${startupTimeoutMs}ms.\nLogs:\n${logs.join("")}`));
+    }, startupTimeoutMs);
+
+    const onChunk = (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      logs.push(text);
+      const match = text.match(/Ready on (https?:\/\/[^\s]+)/i);
+      if (match && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(match[1]!.replace(/\/+$/, ""));
+      }
+    };
+
+    child.stdout?.on("data", onChunk);
+    child.stderr?.on("data", onChunk);
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(
+        new Error(
+          `wrangler dev exited before becoming ready (code=${String(code)}, signal=${String(signal)}).\nLogs:\n${logs.join("")}`,
+        ),
+      );
+    });
+  }).catch(async (err) => {
+    await stopChildProcess(child);
+    throw err;
+  });
+
+  return {
+    baseUrl,
+    fetch(path: string, init?: RequestInit) {
+      const url = path.startsWith("http://") || path.startsWith("https://") ? path : `${baseUrl}${path}`;
+      return globalThis.fetch(url, init);
+    },
+    stop: () => stopChildProcess(child),
+  };
+}
 
 const OWNER_TOKEN = "runtime-owner-token";
 const ALICE_TOKEN = "runtime-alice-token";
@@ -84,7 +237,7 @@ async function startMockLlmServer(): Promise<MockLlmServer> {
 }
 
 async function seedAgentAndEntry(
-  worker: Awaited<ReturnType<typeof unstable_dev>>,
+  worker: DevWorkerHandle,
   ownerHeaders: Record<string, string>,
 ): Promise<void> {
   const stRes = await worker.fetch("/setup/status?lite=1", { headers: ownerHeaders });
@@ -151,23 +304,22 @@ test(
       authorization: `Bearer ${OWNER_TOKEN}`,
       "content-type": "application/json",
     };
-    const worker = await unstable_dev("src/worker/index.ts", {
-      config: "wrangler.toml",
-      experimental: { disableExperimentalWarning: true },
-      logLevel: "error",
-      persistTo: stateDir,
-      vars: {
-        CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
-        CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
-        GEMINI_API_KEY: "test-gemini-key",
-        // Non-HTTPS base URL must be rejected cleanly before sending (spec §3.E).
-        GEMINI_BASE_URL: `${mock.baseUrl}/v1beta`,
-      },
-    });
+    let worker: DevWorkerHandle | null = null;
     try {
+      worker = await startWranglerDev({
+        persistTo: stateDir,
+        vars: {
+          CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
+          CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
+          GEMINI_API_KEY: "test-gemini-key",
+          // Non-HTTPS base URL must be rejected cleanly before sending (spec §3.E).
+          GEMINI_BASE_URL: `${mock.baseUrl}/v1beta`,
+        },
+      });
       const health = await worker.fetch("/health");
       assert.equal(health.status, 200);
-      assert.equal(await health.text(), "ok");
+      assert.ok((health.headers.get("content-type") ?? "").includes("application/json"));
+      assert.deepEqual(await health.json(), { ok: true, version: VERSION });
 
       const statusRes = await worker.fetch("/setup/status", { headers: ownerHeaders });
       assert.equal(statusRes.status, 200);
@@ -337,9 +489,9 @@ test(
       assert.equal(tooLongJson.result?.isError, true);
       assert.ok((tooLongJson.result?.content?.[0]?.text ?? "").includes("[invalid_argument]"));
     } finally {
-      await worker.stop();
+      if (worker) await worker.stop();
       await mock.close();
-      rmSync(stateDir, { recursive: true, force: true });
+      await cleanupTempDir(stateDir);
     }
   },
 );
@@ -353,10 +505,7 @@ test(
       "content-type": "application/json",
     };
     const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-ambig-"));
-    const worker = await unstable_dev("src/worker/index.ts", {
-      config: "wrangler.toml",
-      experimental: { disableExperimentalWarning: true },
-      logLevel: "error",
+    const worker = await startWranglerDev({
       persistTo: stateDir,
       vars: {
         CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
@@ -401,7 +550,7 @@ test(
       assert.equal(genJson.sent, false);
     } finally {
       await worker.stop();
-      rmSync(stateDir, { recursive: true, force: true });
+      await cleanupTempDir(stateDir);
     }
   },
 );
@@ -419,10 +568,7 @@ test(
       authorization: `Bearer ${ALICE_TOKEN}`,
       "content-type": "application/json",
     };
-    const worker = await unstable_dev("src/worker/index.ts", {
-      config: "wrangler.toml",
-      experimental: { disableExperimentalWarning: true },
-      logLevel: "error",
+    const worker = await startWranglerDev({
       persistTo: stateDir,
       vars: {
         CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
@@ -535,10 +681,10 @@ test(
       };
       assert.equal(diagJson.pendingTransactionCount, 0);
       assert.ok(diagJson.storageSummary.headerHistoryCount >= 1);
-      // Wrangler 3.x ignores [[ratelimits]] top-level syntax (requires Wrangler 4.36.0+ in Stage 12/F),
-      // so diagnostics must surface missing bindings rather than silently reporting ok.
-      assert.equal(diagJson.rateLimitBindings.ok, false);
-      assert.equal(diagJson.rateLimitBindings.missing.length, 5);
+      // Wrangler 4.x loads [[ratelimits]] top-level bindings in local workerd,
+      // so diagnostics must report rateLimitBindings.ok === true with zero missing bindings.
+      assert.equal(diagJson.rateLimitBindings.ok, true);
+      assert.deepEqual(diagJson.rateLimitBindings.missing, []);
 
       // Stage 5 J in real workerd: 405 method mismatch, 413 payload_too_large, and MCP future protocolVersion negotiation
       const method405 = await worker.fetch("/mcp/alice", { method: "GET" });
@@ -609,7 +755,122 @@ test(
       assert.equal(recJson.results[0]?.status, "noop");
     } finally {
       await worker.stop();
-      rmSync(stateDir, { recursive: true, force: true });
+      await cleanupTempDir(stateDir);
+    }
+  },
+);
+
+test(
+  "real workerd runtime (Wrangler 4): [[ratelimits]] bindings enforce counts, return 429, isolate PUBLIC vs MCP and AUTH vs MCP buckets, and report ok in diagnostics",
+  { timeout: 60_000 },
+  async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-rl-"));
+    const ownerHeaders = {
+      authorization: `Bearer ${OWNER_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const mcpHeaders = {
+      authorization: `Bearer ${ALICE_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const worker = await startWranglerDev({
+      persistTo: stateDir,
+      vars: {
+        CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
+        CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
+      },
+    });
+    try {
+      await seedAgentAndEntry(worker, ownerHeaders);
+
+      // 1. Diagnostics confirms all 5 [[ratelimits]] bindings are wired in local Wrangler 4 runtime
+      const diagRes = await worker.fetch("/setup/diagnostics", { headers: ownerHeaders });
+      assert.equal(diagRes.status, 200);
+      const diagJson = (await diagRes.json()) as {
+        version: string;
+        r2: { ok: boolean };
+        durableObject: { ok: boolean; configured: boolean; mode: string };
+        rateLimitBindings: { ok: boolean; missing: string[] };
+      };
+      assert.equal(diagJson.version, VERSION);
+      assert.equal(diagJson.r2.ok, true);
+      assert.equal(diagJson.durableObject.ok, true);
+      assert.equal(diagJson.durableObject.configured, true);
+      assert.equal(diagJson.durableObject.mode, "durable_object");
+      assert.equal(diagJson.rateLimitBindings.ok, true);
+      assert.deepEqual(diagJson.rateLimitBindings.missing, []);
+
+      // 2. PUBLIC_RATE_LIMITER (limit=60/60s): 60 requests succeed, 61st returns 429 with Retry-After
+      const pubHeaders = { "cf-connecting-ip": "203.0.113.10" };
+      for (let i = 0; i < 60; i++) {
+        const res = await worker.fetch("/health", { headers: pubHeaders });
+        assert.equal(res.status, 200, `expected 200 on PUBLIC request #${i + 1}, got ${res.status}`);
+      }
+      const pubLimited = await worker.fetch("/health", { headers: pubHeaders });
+      assert.equal(pubLimited.status, 429, "61st PUBLIC request must be rate-limited with 429");
+      assert.ok(pubLimited.headers.get("retry-after"), "429 response must include Retry-After");
+      assert.ok(pubLimited.headers.get("x-request-id"), "429 response must include X-Request-Id");
+      const pubLimitedJson = (await pubLimited.json()) as { error?: string };
+      assert.equal(pubLimitedJson.error, "rate_limited");
+
+      // 3. Bucket isolation (PUBLIC exhausted -> authenticated MCP still succeeds in MCP_RATE_LIMITER)
+      const mcpAfterPub = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: { ...mcpHeaders, "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 501,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18" },
+        }),
+      });
+      assert.equal(
+        mcpAfterPub.status,
+        200,
+        "authenticated MCP call must not be blocked when PUBLIC_RATE_LIMITER is exhausted",
+      );
+
+      // 4. AUTH_RATE_LIMITER (limit=20/60s): 20 failed auth attempts return 401, 21st returns 429;
+      //    authenticated MCP bucket remains unaffected for valid credentials.
+      const badHeaders = {
+        authorization: "Bearer wrong-token-value",
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.11",
+      };
+      for (let i = 0; i < 20; i++) {
+        const res = await worker.fetch("/mcp/alice", {
+          method: "POST",
+          headers: badHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id: 600 + i, method: "initialize", params: {} }),
+        });
+        assert.equal(res.status, 401, `expected 401 on AUTH fail #${i + 1}, got ${res.status}`);
+      }
+      const authLimited = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: badHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 699, method: "initialize", params: {} }),
+      });
+      assert.equal(authLimited.status, 429, "21st failed auth attempt must hit AUTH_RATE_LIMITER (429)");
+      assert.ok(authLimited.headers.get("retry-after"));
+
+      const mcpAfterAuth = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: { ...mcpHeaders, "cf-connecting-ip": "203.0.113.11" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 700,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18" },
+        }),
+      });
+      assert.equal(
+        mcpAfterAuth.status,
+        200,
+        "valid authenticated MCP call must still succeed when AUTH_RATE_LIMITER is exhausted",
+      );
+    } finally {
+      await worker.stop();
+      await cleanupTempDir(stateDir);
     }
   },
 );

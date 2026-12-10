@@ -6,8 +6,9 @@
 
 ## 前提
 
-- Cloudflare アカウント（無料で始められます）
-- Node.js 20 以上
+- Cloudflare アカウント（無料で始められます。R2 未有効化の場合は Cloudflare ダッシュボードで R2 を有効化しておきます）
+- Node.js 22 LTS 以上（Wrangler 4 系は `npm install` で同梱されます）
+- 複数の Cloudflare アカウントに所属している場合は、環境変数 `CLOUDFLARE_ACCOUNT_ID`（または `--account-id`）で対象アカウントを固定します
 
 ## 手順
 
@@ -25,20 +26,24 @@
    npx wrangler login
    ```
 
-3. bootstrap を実行します。
+3. bootstrap を実行します（新規構築専用・既存保護）。まず確認したい場合は `npm run bootstrap -- --dry-run` を実行できます（トークン生成もリソース変更も行いません）。
 
    ```bash
    npm run bootstrap
    ```
 
-   このコマンドが自動で行うこと：
+   このコマンドは `wrangler.toml` を正本として自動で行います（`wrangler.toml` を書き換えることはありません）：
 
-   - R2 バケット `ctxbase` の確認（無ければ作成）
-   - オーナートークンと OAuth 署名鍵の自動生成
-   - Secret の登録（`CTXBASE_OWNER_TOKEN_HASH` ＝オーナートークンの SHA-256 ハッシュ、`CTXBASE_OAUTH_SECRET`）。平文のオーナートークンがサーバー側に保存されることはありません
+   - Node.js 22 LTS 以上・Wrangler 4 系・ログイン先アカウント・`wrangler deploy --dry-run` の事前確認
+   - R2 バケット・Worker・Secret・既存設定の有無を調査し、状態を「新規」「再開可能」「構築済み」「競合」に判定（構築済みや競合時は何も変更せず停止）
+   - R2 バケットの作成（未存在の場合のみ）
+   - 新しいオーナートークンの生成と **Secret 登録前の1回限り表示・保存確認**（保存確認後に `CTXBASE_OWNER_TOKEN_HASH` と `CTXBASE_OAUTH_SECRET` を登録。既存 Secret は作り直しません）
    - Worker のデプロイ
+   - デプロイ後の `GET /health`（`{"ok":true,"version":"..."}`）とオーナートークンによる `GET /setup/diagnostics` の検証（上限つき再試行）
 
-   完了時に、セットアップ画面の URL とオーナートークンが一度だけ表示されます。オーナートークンはパスワード管理ツールに保存してください。
+   すべて確認できて初めて完了となり、セットアップ画面の URL（`/setup`）が表示されます。途中失敗した場合は、保存したオーナートークンを `CTXBASE_OWNER_TOKEN` に設定して同じコマンドで再開できます（トークンが分からない場合は `npm run reset-owner-token` を明示実行してください）。
+
+   ※ 既存環境の更新には `npm run bootstrap` を使わず、単機能コマンド（`npm run backup` → `npm run deploy` → 必要時 `npm run migrate -- dry-run` / `apply` → `npm run admin -- diagnostics`）を順に進めます。
 
 4. 表示された URL（あなたの住所＋`/setup`）をブラウザで開き、オーナートークンを入力します。初回はセットアップウィザードが始まります。
 
@@ -57,13 +62,14 @@
 npm run reset-owner-token
 ```
 
-記憶と設定には触れず、オーナートークンだけを再発行します（以前のトークンは使えなくなります）。新しいトークンは一度だけ表示されます。
+記憶と設定には触れず、オーナートークンだけを再発行します（以前のトークンとサインイン済みブラウザセッションはすべて無効になります）。対話確認（非対話環境では `--yes`）のうえ、新しいトークンは Secret 登録前に一度だけ表示されます。
 
 ## 運用メモ
 
 - 実行時設定（AI 一覧・権限・禁止パターン・ルール文面）は R2 の `_system/config.json` に保存され、/setup からの変更は即時反映されます。再デプロイは要りません。
-- 正本は R2 上の `spaces/*.md` です。手元への一括バックアップは /setup の一括エクスポート、または `npm run pull`（環境変数 `CTXBASE_URL` と `CTXBASE_OWNER_TOKEN` が必要）。
+- 正本は R2 上の `spaces/*.md` です。設定・まとめ案・履歴を含むバックアップは `npm run backup`、空環境への復元は `npm run restore -- <バックアップディレクトリ> [--apply]`、記録だけの軽量取得は `npm run pull` を使用します（いずれも環境変数 `CTXBASE_URL` と `CTXBASE_OWNER_TOKEN` が必要）。
 - 個人用の NG ワードは /setup の「禁止パターン」から追加してください（リポジトリにコミットされません）。
+- 各単機能コマンドは `--help` で役割・オプション・安全な確認手順を確認できます（`bootstrap` / `backup` / `restore` / `migrate` / `reset-owner-token` / `admin` / `pull`）。
 
 ## v0.1.x から移行する場合
 
@@ -82,4 +88,4 @@ bootstrap を使わずに Secret を直接登録することもできます。
    - `CTXBASE_OAUTH_SECRET`：ランダムな長い文字列
    - （旧方式の互換用）`CTXBASE_CONFIG`：`presets/config.example.json` を土台にした設定 JSON 全体。登録した場合も、AI の追加や権限変更は /setup から行えます
 4. `npm run deploy`
-5. `curl https://<あなたの Worker の URL>/health` で `ok` を確認する
+5. `curl https://<あなたの Worker の URL>/health` で `{"ok":true,"version":"0.2.0"}` を確認し、続いて `CTXBASE_URL=https://<あなたの Worker の URL> CTXBASE_OWNER_TOKEN=<トークン> npm run admin -- diagnostics` で R2・Durable Object・binding を確認する
