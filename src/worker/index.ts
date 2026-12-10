@@ -21,6 +21,7 @@
 // credential created seconds earlier can never fail on a stale cache.
 
 import {
+  ConfigInvalidError,
   ConflictError,
   DataFormatError,
   MemoryService,
@@ -51,6 +52,7 @@ import {
   resolveIdentity,
   type ConfigCacheBox,
   type ConfigProvider,
+  type ConfigSnapshot,
   type WorkerDeps,
 } from "./config.js";
 import { isOwnerToken } from "./config.js";
@@ -75,6 +77,8 @@ import {
   handleSetupAgents,
   handleSetupBlocktest,
   handleSetupConfig,
+  handleSetupConfigHistory,
+  handleSetupDiagnostics,
   handleSetupExport,
   handleSetupHeader,
   handleSetupLogin,
@@ -85,6 +89,7 @@ import {
   handleSetupProposalPrompt,
   handleSetupProposalReject,
   handleSetupProposalSave,
+  handleSetupRecoveryConfig,
   handleSetupRevoke,
   handleSetupStatus,
   handleSetupTokenHash,
@@ -215,14 +220,24 @@ export function createWorker(deps: {
   const proposals = new ProposalStore(deps.storage);
 
   interface RequestContext {
+    snapshot: ConfigSnapshot;
     config: CtxbaseConfig;
     workerDeps: WorkerDeps;
     service: MemoryService;
     setup: SetupContext;
   }
 
-  async function buildContext(force = false): Promise<RequestContext> {
-    const config = await provider.get(force);
+  function contextFromSnapshot(snapshot: ConfigSnapshot): RequestContext {
+    if (snapshot.state === "invalid" || !snapshot.combined) {
+      throw (
+        snapshot.error ??
+        new ConfigInvalidError(
+          [{ path: "$", code: "config_invalid", message: "設定が破損しています。" }],
+          "r2",
+        )
+      );
+    }
+    const config = snapshot.combined;
     const workerDeps: WorkerDeps = {
       config,
       oauthSecret: deps.oauthSecret,
@@ -230,17 +245,54 @@ export function createWorker(deps: {
     };
     const service = new MemoryService(deps.storage, config, appends);
     return {
+      snapshot,
       config,
       workerDeps,
       service,
       setup: {
         deps: workerDeps,
         provider,
+        snapshot,
         service,
         proposals,
         proposalGenerator: deps.proposalGenerator ?? null,
       },
     };
+  }
+
+  async function buildContext(force = false): Promise<RequestContext> {
+    const snapshot = await provider.getSnapshot(force);
+    return contextFromSnapshot(snapshot);
+  }
+
+  function isAgentOrOAuthSurface(pathname: string): boolean {
+    return (
+      pathname === "/mcp" ||
+      MCP_AGENT_PATH_RE.test(pathname) ||
+      pathname.startsWith("/oauth/") ||
+      pathname.startsWith("/.well-known/oauth-")
+    );
+  }
+
+  function failClosedConfigResponse(pathname: string): Response {
+    if (isAgentOrOAuthSurface(pathname)) {
+      // Never expose config contents, field paths, or internal failure details to agents/OAuth clients.
+      return Response.json(
+        {
+          error: "service_unavailable",
+          message: "サーバー設定に問題があるため一時停止しています。オーナーに確認を依頼してください。",
+        },
+        { status: 503 },
+      );
+    }
+    return Response.json(
+      {
+        error: "config_invalid",
+        message:
+          "設定に問題があるため通常の管理操作を停止しています。オーナートークンで診断（GET /setup/diagnostics）を確認し、設定の退避または復元を行ってください。",
+      },
+      { status: 503 },
+    );
   }
 
   /**
@@ -381,14 +433,34 @@ export function createWorker(deps: {
     const url = new URL(request.url);
     const origin = url.origin;
     try {
-      // Zero-R2 fast paths: static / stateless endpoints never need to read `_system/config.json`.
+      // Public health check never reads or leaks config/R2 state.
       if (url.pathname === "/health" && request.method === "GET") {
         return new Response("ok");
       }
+
+      // Owner-token-only diagnostics & config recovery routes remain available
+      // even when `_system/config.json` or legacy config is `invalid`.
+      if (url.pathname === "/setup/diagnostics") {
+        if (request.method !== "GET") return new Response("not found", { status: 404 });
+        return await handleSetupDiagnostics(request, provider, deps.storage, deps.proposalGenerator);
+      }
+      if (url.pathname === "/setup/recovery/config/history") {
+        if (request.method !== "GET") return new Response("not found", { status: 404 });
+        return await handleSetupConfigHistory(request, provider);
+      }
+      if (url.pathname === "/setup/recovery/config") {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        return await handleSetupRecoveryConfig(request, provider);
+      }
+
+      // Static HTML shell for /setup carries no sensitive data or memory content.
       if (url.pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
         const authed = await hasOwnerSession(request, deps.oauthSecret);
         return renderSetupPageResponse(authed);
       }
+
+      // All /setup/status* routes (including ?preview=...) MUST validate config state
+      // via ConfigProvider so corrupt config never leaks memory content through a fast path.
       if (
         url.pathname === "/setup/status" &&
         request.method === "GET" &&
@@ -398,9 +470,12 @@ export function createWorker(deps: {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
         if (url.searchParams.has("preview")) {
+          const snap = await provider.getSnapshot();
+          if (snap.state === "invalid") {
+            return failClosedConfigResponse(url.pathname);
+          }
           return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "");
         }
-        // Load config and heartbeat status (plus listings on full status) concurrently in Wave 1.
         const isLiteOrBoot =
           url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
         if (isLiteOrBoot) {
@@ -425,7 +500,7 @@ export function createWorker(deps: {
         return Response.json(
           await buildStatus(
             ctxFast.setup,
-            await provider.getSystem(),
+            ctxFast.snapshot.system ?? (await provider.getSystem()),
             preloadedStatus,
             existing,
             preloadedProposals,
@@ -563,6 +638,9 @@ export function createWorker(deps: {
       }
       return new Response("not found", { status: 404 });
     } catch (err) {
+      if (err instanceof ConfigInvalidError) {
+        return failClosedConfigResponse(url.pathname);
+      }
       return Response.json(
         { error: "internal_error", message: err instanceof Error ? err.message : String(err) },
         { status: 500 },

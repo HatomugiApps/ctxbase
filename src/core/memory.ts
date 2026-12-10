@@ -216,7 +216,10 @@ export class MemoryService {
       ...(config.extraBlockPatterns ?? []),
       ...(config.extraBlockLiterals ?? []).filter((s) => s.length > 0).map(literalPattern),
     ]);
-    this.rulesText = config.rulesText ?? DEFAULT_RULES;
+    this.rulesText =
+      typeof config.rulesText === "string" && config.rulesText.trim().length > 0
+        ? config.rulesText
+        : DEFAULT_RULES;
     this.maxEntryChars = config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS;
   }
 

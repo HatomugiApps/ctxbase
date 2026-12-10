@@ -9,14 +9,14 @@
 // - The owner can read and write every section.
 
 import type { AgentConfig, AgentIdentity } from "./types.js";
-import { PermissionError, ValidationError } from "./types.js";
+import { MAX_ID_LENGTH, PermissionError, ValidationError } from "./types.js";
 
 const SECTION_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 export function validateSectionName(section: string): void {
-  if (!SECTION_NAME_RE.test(section)) {
+  if (!SECTION_NAME_RE.test(section) || section.length > MAX_ID_LENGTH) {
     throw new ValidationError(
-      `欄名が不正です: "${section}"（英小文字・数字・ハイフンのみ、先頭は英小文字または数字）`,
+      `欄名が不正です: "${section}"（英小文字・数字・ハイフンのみ、先頭は英小文字または数字、最大${MAX_ID_LENGTH}文字）`,
     );
   }
 }

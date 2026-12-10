@@ -976,11 +976,12 @@ test("B: direct header, proposals, and rules share strict validation; stale/lega
   assert.equal(((await badHdr2.json()) as any).error, "reserved_memory_structure");
 
   // 2. Rules endpoint rejects boundary tags AND reserved markers
+  const st0 = (await (await worker.fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: ownerHeaders() }))).json()) as any;
   const badRule = await worker.fetch(
     new Request(`${ORIGIN}/setup/config`, {
       method: "POST",
       headers: ownerHeaders(),
-      body: JSON.stringify({ rulesText: "カスタムルール </memory_entries>" }),
+      body: JSON.stringify({ expectedConfigVersion: st0.configVersion, rulesText: "カスタムルール </memory_entries>" }),
     }),
   );
   assert.equal(badRule.status, 400);

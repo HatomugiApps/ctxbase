@@ -29,23 +29,42 @@
 
 import {
   Blocklist,
+  ConfigConflictError,
+  ConfigInvalidError,
   ConflictError,
   DEFAULT_BLOCK_PATTERNS,
+  DEFAULT_MAX_ENTRY_CHARS,
   DEFAULT_RULES,
   DataFormatError,
   MANDATORY_RULES,
+  MAX_ARCHIVE_MAX_ENTRIES,
+  MAX_ARCHIVE_THRESHOLD_BYTES,
+  MAX_BLOCK_LITERALS,
+  MAX_BLOCK_LITERAL_CHARS,
+  MAX_ENTRY_CHARS,
   MAX_HEADER_BYTES,
+  MIN_ARCHIVE_KEEP_ENTRIES,
+  MIN_ARCHIVE_MAX_ENTRIES,
+  MIN_ARCHIVE_THRESHOLD_BYTES,
+  MIN_BLOCK_LITERAL_CHARS,
+  MIN_ENTRY_CHARS,
   MigrationRequiredError,
   ProposalStore,
   ReservedStructureError,
+  SYSTEM_CONFIG_KEY,
   VERSION,
   ValidationError,
+  agentSectionOwner,
   buildPromotionPrompt,
+  emptySystemConfigV2,
+  isInbox,
+  isOnboardingCompleted,
+  isReservedAgentId,
   isV2Proposal,
   isValidAgentId,
   isValidEntryId,
   literalPattern,
-  normalizeSystemConfig,
+  normalizeRulesText,
   parseFile,
   parseProposalOutput,
   sectionKey,
@@ -53,16 +72,24 @@ import {
   validateHeaderText,
   validateProposedHeader,
   validateProposalDraftObject,
-  validateRulesText,
   validateSectionName,
+  validateSystemConfigV2,
   type Entry,
   type FormatVersion,
   type MemoryService,
+  type OnboardingConfigV2,
   type PromotionProposal,
   type StoragePort,
   type SystemConfig,
+  type SystemConfigV2,
 } from "../core/index.js";
-import { isOwnerToken, type ConfigProvider, type WorkerDeps } from "./config.js";
+import {
+  isOwnerToken,
+  isOwnerTokenHash,
+  type ConfigProvider,
+  type ConfigSnapshot,
+  type WorkerDeps,
+} from "./config.js";
 import type { ProposalGenerator } from "./promotion-llm.js";
 import {
   hasOwnerSession,
@@ -74,6 +101,7 @@ import { setupPageHtml } from "./setup-page.js";
 export interface SetupContext {
   deps: WorkerDeps;
   provider: ConfigProvider;
+  snapshot: ConfigSnapshot;
   service: MemoryService;
   proposals: ProposalStore;
   proposalGenerator?: ProposalGenerator | null;
@@ -104,7 +132,7 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
 const BODY_PREVIEW_CHARS = 500;
 
 export function buildAgentsSummary(
-  system: SystemConfig,
+  system: SystemConfig | SystemConfigV2,
   status: { agents: Record<string, { lastSeenAt?: string }> },
   sharedEntries?: { at: string; via: string; body: string }[],
 ) {
@@ -132,19 +160,47 @@ export function buildAgentsSummary(
   });
 }
 
+function normalizedStatusRules(system: SystemConfig | SystemConfigV2): string | null {
+  return typeof system.rulesText === "string" && system.rulesText.trim().length > 0
+    ? system.rulesText
+    : null;
+}
+
+function statusOnboarding(system: SystemConfig | SystemConfigV2): OnboardingConfigV2 {
+  if ("schemaVersion" in system && system.schemaVersion === 2) {
+    return system.onboarding;
+  }
+  return { status: (system as SystemConfig).onboardingCompleted ? "completed" : "not_started" };
+}
+
+function statusConfigMeta(snapshot: ConfigSnapshot) {
+  return {
+    configVersion: snapshot.version,
+    configState: snapshot.state,
+    schemaVersion: snapshot.state === "v2" ? 2 : snapshot.state === "v1" ? 1 : null,
+    migrationRequired: snapshot.migrationRequired,
+  };
+}
+
 export async function buildLiteStatus(
   ctx: SetupContext,
-  preloadedSystem?: SystemConfig,
+  preloadedSystem?: SystemConfig | SystemConfigV2,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
+  overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
+  const snap = overrideSnapshot ?? ctx.snapshot;
   const [system, status] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
   ]);
+  const isV1OrLegacy = snap.state === "v1" || snap.state === "legacy";
   return {
     lite: true,
     version: VERSION,
-    onboardingCompleted: system.onboardingCompleted ?? false,
+    ...statusConfigMeta(snap),
+    onboarding: statusOnboarding(system),
+    onboardingCompleted: isOnboardingCompleted(system),
+    ownerSessionEpoch: "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0,
     agents: buildAgentsSummary(system, status),
     knownSections: system.knownSections,
     promotionLlm: {
@@ -152,11 +208,13 @@ export async function buildLiteStatus(
       provider: ctx.proposalGenerator?.provider ?? null,
     },
     archive: system.archive,
-    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? 4000,
-    rulesText: system.rulesText ?? null,
+    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
+    rulesText: normalizedStatusRules(system),
     defaultRules: DEFAULT_RULES,
     mandatoryRules: MANDATORY_RULES,
-    extraBlockPatterns: system.extraBlockPatterns ?? [],
+    ...(isV1OrLegacy && "extraBlockPatterns" in system
+      ? { extraBlockPatterns: system.extraBlockPatterns ?? [] }
+      : {}),
     extraBlockLiterals: system.extraBlockLiterals ?? [],
     builtinBlockLabels: DEFAULT_BLOCK_PATTERNS.map((p) => p.label),
   };
@@ -189,6 +247,26 @@ function mapSetupError(err: unknown): Response | null {
       { status: 409 },
     );
   }
+  if (err instanceof ConfigConflictError) {
+    return Response.json(
+      {
+        error: err.code,
+        message: err.message,
+        currentConfigVersion: err.currentVersion,
+      },
+      { status: 409 },
+    );
+  }
+  if (err instanceof ConfigInvalidError) {
+    return Response.json(
+      {
+        error: err.code,
+        message: err.message,
+        issues: err.issues,
+      },
+      { status: err.source === "input" ? 400 : 503 },
+    );
+  }
   if (err instanceof ConflictError) {
     return Response.json({ error: err.code, message: err.message }, { status: 409 });
   }
@@ -203,11 +281,13 @@ function mapSetupError(err: unknown): Response | null {
 
 export async function buildStatus(
   ctx: SetupContext,
-  preloadedSystem?: SystemConfig,
+  preloadedSystem?: SystemConfig | SystemConfigV2,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
   preloadedExisting?: string[],
   preloadedProposals?: PromotionProposal[],
+  overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
+  const snap = overrideSnapshot ?? ctx.snapshot;
   const [system, status, existing, proposals] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
@@ -281,9 +361,13 @@ export async function buildStatus(
     .slice(0, 10)
     .map((e) => ({ at: e.at, via: e.via, excerpt: e.body.slice(0, 80) }));
 
+  const isV1OrLegacy = snap.state === "v1" || snap.state === "legacy";
   return {
     version: VERSION,
-    onboardingCompleted: system.onboardingCompleted ?? false,
+    ...statusConfigMeta(snap),
+    onboarding: statusOnboarding(system),
+    onboardingCompleted: isOnboardingCompleted(system),
+    ownerSessionEpoch: "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0,
     agents,
     sections,
     knownSections: system.knownSections,
@@ -294,11 +378,13 @@ export async function buildStatus(
       provider: ctx.proposalGenerator?.provider ?? null,
     },
     archive: system.archive,
-    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? 4000,
-    rulesText: system.rulesText ?? null,
+    maxEntryChars: system.maxEntryChars ?? ctx.deps.config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
+    rulesText: normalizedStatusRules(system),
     defaultRules: DEFAULT_RULES,
     mandatoryRules: MANDATORY_RULES,
-    extraBlockPatterns: system.extraBlockPatterns ?? [],
+    ...(isV1OrLegacy && "extraBlockPatterns" in system
+      ? { extraBlockPatterns: system.extraBlockPatterns ?? [] }
+      : {}),
     extraBlockLiterals: system.extraBlockLiterals ?? [],
     builtinBlockLabels: DEFAULT_BLOCK_PATTERNS.map((p) => p.label),
   };
@@ -397,7 +483,7 @@ export async function handleSetupStatus(
       ctx.provider.getSystem(),
       preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     ]);
-    if (!system.onboardingCompleted) {
+    if (!isOnboardingCompleted(system)) {
       return Response.json(await buildLiteStatus(ctx, system, status));
     }
     return Response.json(await buildStatus(ctx, system, status));
@@ -443,7 +529,7 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       ctx.provider.getSystem(),
       ctx.provider.status.loadStatus(),
     ]);
-    const payload = !system.onboardingCompleted
+    const payload = !isOnboardingCompleted(system)
       ? await buildLiteStatus(ctx, system, status)
       : await buildStatus(ctx, system, status);
     return Response.json({ ok: true, status: payload }, { headers: { "set-cookie": cookie } });
@@ -460,49 +546,216 @@ export async function handleSetupLogout(request: Request, ctx: SetupContext): Pr
   );
 }
 
-// --- Mutations (each returns the fresh status JSON) ------------------------
+// --- Mutations (each requires expectedConfigVersion and returns fresh status JSON) ---
 
-type MutateError = string | { code: string; message: string; reason?: string };
+type MutateError = string | { code: string; message: string; reason?: string; status?: number };
+
+const CONFIG_MUTATION_ALLOWED_KEYS = new Set([
+  "expectedConfigVersion",
+  "agents",
+  "knownSections",
+  "onboardingCompleted",
+  "onboarding",
+  "archive",
+  "maxEntryChars",
+  "rulesText",
+  "extraBlockLiterals",
+]);
+
+const AGENTS_MUTATION_ALLOWED_KEYS = new Set(["expectedConfigVersion", "add", "remove"]);
+const TOKEN_HASH_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId", "tokenSha256"]);
+const REVOKE_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId"]);
+
+function extractExpectedConfigVersion(
+  body: Record<string, unknown>,
+): { ok: true; value: string | null } | { ok: false; response: Response } {
+  if (!("expectedConfigVersion" in body) || body.expectedConfigVersion === undefined) {
+    return {
+      ok: false,
+      response: Response.json(
+        {
+          error: "invalid_argument",
+          message:
+            "expectedConfigVersion を指定してください（新規作成時は null、既存設定は status の configVersion）。",
+        },
+        { status: 400 },
+      ),
+    };
+  }
+  const v = body.expectedConfigVersion;
+  if (v !== null && (typeof v !== "string" || v.length === 0)) {
+    return {
+      ok: false,
+      response: Response.json(
+        {
+          error: "invalid_argument",
+          message: "expectedConfigVersion は非空文字列または null である必要があります。",
+        },
+        { status: 400 },
+      ),
+    };
+  }
+  return { ok: true, value: v };
+}
+
+function rejectUnknownBodyKeys(body: Record<string, unknown>, allowed: Set<string>): Response | null {
+  for (const key of Object.keys(body)) {
+    if (!allowed.has(key)) {
+      if (key === "extraBlockPatterns") {
+        return Response.json(
+          {
+            error: "unsupported_custom_regex",
+            message:
+              "カスタム正規表現（extraBlockPatterns）は設定schema v2では利用できません。リテラル語句（extraBlockLiterals）のみ設定できます。",
+          },
+          { status: 400 },
+        );
+      }
+      return Response.json(
+        {
+          error: "unknown_field",
+          message: `未知のフィールド "${key}" は設定変更で許可されていません。`,
+        },
+        { status: 400 },
+      );
+    }
+  }
+  return null;
+}
 
 async function mutate(
   request: Request,
   ctx: SetupContext,
-  fn: (system: SystemConfig) => MutateError | null,
+  body: Record<string, unknown>,
+  fn: (system: SystemConfigV2) => MutateError | null,
 ): Promise<Response> {
   if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const system = structuredClone(await ctx.provider.getSystem());
-  const error = fn(system);
-  if (error) {
-    if (typeof error === "string") return Response.json({ error }, { status: 400 });
+  const verCheck = extractExpectedConfigVersion(body);
+  if (!verCheck.ok) return verCheck.response;
+  const expectedVersion = verCheck.value;
+
+  const snap = ctx.snapshot;
+  if (snap.state === "invalid") {
     return Response.json(
-      { error: error.code, message: error.message, ...(error.reason ? { reason: error.reason } : {}) },
-      { status: 400 },
+      {
+        error: "config_invalid",
+        message: "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
+      },
+      { status: 503 },
     );
   }
-  const normalized = normalizeSystemConfig(system);
-  const lite = new URL(request.url).searchParams.get("lite") === "1";
-  if (lite) {
-    const [, status] = await Promise.all([
-      ctx.provider.saveSystem(normalized),
-      ctx.provider.status.loadStatus(),
-    ]);
-    return Response.json(await buildLiteStatus(ctx, normalized, status));
+  if (snap.state === "v1" || snap.state === "legacy") {
+    return Response.json(
+      {
+        error: "migration_required",
+        message:
+          "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
+      },
+      { status: 409 },
+    );
   }
-  await ctx.provider.saveSystem(normalized);
-  return Response.json(await buildStatus(ctx, normalized));
+  if (snap.version !== expectedVersion) {
+    return Response.json(
+      {
+        error: "config_conflict",
+        message:
+          "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+        currentConfigVersion: snap.version,
+      },
+      { status: 409 },
+    );
+  }
+
+  const system = structuredClone(snap.systemV2 ?? emptySystemConfigV2());
+  const error = fn(system);
+  if (error) {
+    if (typeof error === "string") {
+      return Response.json({ error: "invalid_argument", message: error }, { status: 400 });
+    }
+    return Response.json(
+      { error: error.code, message: error.message, ...(error.reason ? { reason: error.reason } : {}) },
+      { status: error.status ?? 400 },
+    );
+  }
+
+  let validated: SystemConfigV2;
+  try {
+    validated = validateSystemConfigV2(system, {
+      ownerTokenSha256: snap.ownerTokenSha256,
+      source: "input",
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  const lite = new URL(request.url).searchParams.get("lite") === "1";
+  try {
+    if (lite) {
+      const [saved, status] = await Promise.all([
+        ctx.provider.saveSystemV2(validated, expectedVersion, snap),
+        ctx.provider.status.loadStatus(),
+      ]);
+      const nextSnap: ConfigSnapshot = {
+        ...snap,
+        state: "v2",
+        version: saved.version,
+        systemV2: validated,
+        system: validated,
+        migrationRequired: false,
+      };
+      return Response.json(await buildLiteStatus(ctx, validated, status, nextSnap));
+    }
+    const saved = await ctx.provider.saveSystemV2(validated, expectedVersion, snap);
+    const nextSnap: ConfigSnapshot = {
+      ...snap,
+      state: "v2",
+      version: saved.version,
+      systemV2: validated,
+      system: validated,
+      migrationRequired: false,
+    };
+    return Response.json(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap));
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
+  }
 }
 
-function addOneAgent(system: SystemConfig, raw: unknown): string | null {
-  const add = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
-  if (!isValidAgentId(add.id)) {
-    return "識別名は英小文字・数字・ハイフンで入力してください（先頭は英小文字または数字）。";
+const ADD_AGENT_ALLOWED_KEYS = new Set(["id", "label", "authKind"]);
+
+function addOneAgent(system: SystemConfigV2, raw: unknown): MutateError | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return "追加するAIの情報が不正です。";
   }
-  const id = add.id as string;
+  const add = raw as Record<string, unknown>;
+  for (const k of Object.keys(add)) {
+    if (!ADD_AGENT_ALLOWED_KEYS.has(k)) {
+      return { code: "unknown_field", message: `未知の agent フィールド "${k}" は許可されていません。` };
+    }
+  }
+  if (!isValidAgentId(add.id)) {
+    return "識別名は英小文字・数字・ハイフンで入力してください（先頭は英小文字または数字、最大64文字）。";
+  }
+  const id = add.id;
+  if (isReservedAgentId(id)) {
+    return {
+      code: "reserved_agent_id",
+      message: `予約された識別名（${id}）はAIのIDとして使えません。`,
+    };
+  }
   if (system.agents.some((a) => a.id === id)) return null; // idempotent re-add
+  if (add.authKind !== undefined && add.authKind !== "oauth" && add.authKind !== "bearer") {
+    return 'authKind は "oauth" または "bearer" を指定してください。';
+  }
   const authKind = add.authKind === "oauth" ? "oauth" : "bearer";
+  const label =
+    typeof add.label === "string" && add.label.trim().length > 0 ? add.label.trim() : undefined;
   system.agents.push({
     id,
-    ...(typeof add.label === "string" && add.label ? { label: add.label.slice(0, 60) } : {}),
+    ...(label !== undefined ? { label } : {}),
     authKind,
     tokenEpoch: 0,
     read: ["shared"],
@@ -515,9 +768,12 @@ function addOneAgent(system: SystemConfig, raw: unknown): string | null {
 }
 
 export async function handleSetupAgents(request: Request, ctx: SetupContext): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
-  return mutate(request, ctx, (system) => {
+  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+  const unknown = rejectUnknownBodyKeys(body, AGENTS_MUTATION_ALLOWED_KEYS);
+  if (unknown) return unknown;
+  return mutate(request, ctx, body, (system) => {
     if (typeof body.remove === "string") {
       const before = system.agents.length;
       system.agents = system.agents.filter((a) => a.id !== body.remove);
@@ -540,9 +796,12 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
 }
 
 export async function handleSetupTokenHash(request: Request, ctx: SetupContext): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
-  return mutate(request, ctx, (system) => {
+  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+  const unknown = rejectUnknownBodyKeys(body, TOKEN_HASH_ALLOWED_KEYS);
+  if (unknown) return unknown;
+  return mutate(request, ctx, body, (system) => {
     const agent = system.agents.find((a) => a.id === body.agentId);
     if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
     if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
@@ -554,9 +813,12 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
 }
 
 export async function handleSetupRevoke(request: Request, ctx: SetupContext): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
-  return mutate(request, ctx, (system) => {
+  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+  const unknown = rejectUnknownBodyKeys(body, REVOKE_ALLOWED_KEYS);
+  if (unknown) return unknown;
+  return mutate(request, ctx, body, (system) => {
     const agent = system.agents.find((a) => a.id === body.agentId);
     if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
     // One action revokes both credential kinds: OAuth tokens die by epoch,
@@ -583,61 +845,118 @@ function validSectionList(v: unknown): string[] | null {
 }
 
 export async function handleSetupConfig(request: Request, ctx: SetupContext): Promise<Response> {
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
   const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
-  return mutate(request, ctx, (system) => {
-    if (Array.isArray(body.agents)) {
+  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+  const unknown = rejectUnknownBodyKeys(body, CONFIG_MUTATION_ALLOWED_KEYS);
+  if (unknown) return unknown;
+
+  return mutate(request, ctx, body, (system) => {
+    if (body.agents !== undefined) {
+      if (!Array.isArray(body.agents)) return "agents は配列で指定してください。";
       for (const patchRaw of body.agents) {
-        const patch = patchRaw as { id?: unknown; read?: unknown; write?: unknown };
+        if (typeof patchRaw !== "object" || patchRaw === null || Array.isArray(patchRaw)) {
+          return "agents の要素が不正です。";
+        }
+        const patch = patchRaw as Record<string, unknown>;
+        for (const k of Object.keys(patch)) {
+          if (k !== "id" && k !== "read" && k !== "write") {
+            return { code: "unknown_field", message: `未知の agent 権限フィールド "${k}" は許可されていません。` };
+          }
+        }
         const agent = system.agents.find((a) => a.id === patch.id);
         if (!agent) return `指定されたAI（${String(patch.id)}）は登録されていません。`;
         const read = validSectionList(patch.read);
         const write = validSectionList(patch.write);
-        if (read === null || write === null) return "メモ欄の名前は英小文字・数字・ハイフンで入力してください。";
-        // Structural rules are normalized here too, so the stored config
-        // never claims a permission the ACL would silently ignore:
-        // inbox is never readable by agents, and agent-<id> sections belong
-        // to exactly that agent.
-        agent.read = read.filter((s) => s !== "inbox" && (!s.startsWith("agent-") || s === `agent-${agent.id}`));
-        agent.write = write.filter((s) => !s.startsWith("agent-") || s === `agent-${agent.id}`);
+        if (read === null || write === null) {
+          return "メモ欄の名前は英小文字・数字・ハイフン（最大64文字）で入力してください。";
+        }
+        // Strict ACL validation (spec §3.D): never silently drop invalid inbox reads or foreign private sections.
+        for (const s of read) {
+          if (isInbox(s)) {
+            return { code: "invalid_acl", message: "inbox に読み取り権限は設定できません。" };
+          }
+          const owner = agentSectionOwner(s);
+          if (owner !== null && owner !== agent.id) {
+            return { code: "invalid_acl", message: `他人の専用欄（${s}）を ${agent.id} の読み取り権限に設定できません。` };
+          }
+        }
+        for (const s of write) {
+          const owner = agentSectionOwner(s);
+          if (owner !== null && owner !== agent.id) {
+            return { code: "invalid_acl", message: `他人の専用欄（${s}）を ${agent.id} の書き込み権限に設定できません。` };
+          }
+        }
+        agent.read = read;
+        agent.write = write;
       }
     }
     if (body.knownSections !== undefined) {
       const sections = validSectionList(body.knownSections);
-      if (sections === null) return "メモ欄の名前は英小文字・数字・ハイフンで入力してください。";
+      if (sections === null) {
+        return "メモ欄の名前は英小文字・数字・ハイフン（最大64文字）で入力してください。";
+      }
       system.knownSections = sections;
     }
-    if (typeof body.onboardingCompleted === "boolean") {
-      system.onboardingCompleted = body.onboardingCompleted;
+    if (body.onboarding !== undefined) {
+      if (typeof body.onboarding !== "object" || body.onboarding === null || Array.isArray(body.onboarding)) {
+        return "onboarding はオブジェクトで指定してください。";
+      }
+      system.onboarding = body.onboarding as OnboardingConfigV2;
+    } else if (typeof body.onboardingCompleted === "boolean") {
+      system.onboarding = body.onboardingCompleted
+        ? { status: "completed", completedAt: new Date().toISOString() }
+        : { status: "in_progress" };
     }
-    if (typeof body.archive === "object" && body.archive !== null) {
+    if (body.archive !== undefined) {
+      if (typeof body.archive !== "object" || body.archive === null || Array.isArray(body.archive)) {
+        return "archive はオブジェクトで指定してください。";
+      }
       const a = body.archive as Record<string, unknown>;
+      for (const k of Object.keys(a)) {
+        if (k !== "thresholdBytes" && k !== "maxEntries" && k !== "keepEntries") {
+          return { code: "unknown_field", message: `未知の archive フィールド "${k}" は許可されていません。` };
+        }
+      }
       const thresholdBytes = Number(a.thresholdBytes);
       const maxEntries = Number(a.maxEntries);
       const keepEntries = Number(a.keepEntries);
-      if (!Number.isInteger(thresholdBytes) || thresholdBytes < 1024 || thresholdBytes > 10_000_000) {
-        return "サイズ上限は 1024〜10000000 の整数で入力してください。";
+      if (
+        !Number.isInteger(thresholdBytes) ||
+        thresholdBytes < MIN_ARCHIVE_THRESHOLD_BYTES ||
+        thresholdBytes > MAX_ARCHIVE_THRESHOLD_BYTES
+      ) {
+        return `サイズ上限は ${MIN_ARCHIVE_THRESHOLD_BYTES}〜${MAX_ARCHIVE_THRESHOLD_BYTES} の整数で入力してください。`;
       }
-      if (!Number.isInteger(maxEntries) || maxEntries < 10 || maxEntries > 10_000) {
-        return "件数上限は 10〜10000 の整数で入力してください。";
+      if (
+        !Number.isInteger(maxEntries) ||
+        maxEntries < MIN_ARCHIVE_MAX_ENTRIES ||
+        maxEntries > MAX_ARCHIVE_MAX_ENTRIES
+      ) {
+        return `件数上限は ${MIN_ARCHIVE_MAX_ENTRIES}〜${MAX_ARCHIVE_MAX_ENTRIES} の整数で入力してください。`;
       }
-      if (!Number.isInteger(keepEntries) || keepEntries < 0 || keepEntries > maxEntries) {
-        return "手元に残す件数は 0〜件数上限の整数で入力してください。";
+      if (
+        !Number.isInteger(keepEntries) ||
+        keepEntries < MIN_ARCHIVE_KEEP_ENTRIES ||
+        keepEntries >= maxEntries
+      ) {
+        return `手元に残す件数は ${MIN_ARCHIVE_KEEP_ENTRIES} 以上かつ件数上限未満の整数で入力してください。`;
       }
       system.archive = { thresholdBytes, maxEntries, keepEntries };
     }
     if (body.maxEntryChars !== undefined) {
       const n = Number(body.maxEntryChars);
-      if (!Number.isInteger(n) || n < 100 || n > 100_000) {
-        return "1回の最大文字数は 100〜100000 の整数で入力してください。";
+      if (!Number.isInteger(n) || n < MIN_ENTRY_CHARS || n > MAX_ENTRY_CHARS) {
+        return `1回の最大文字数は ${MIN_ENTRY_CHARS}〜${MAX_ENTRY_CHARS} の整数で入力してください。`;
       }
       system.maxEntryChars = n;
     }
     if (body.rulesText === null) {
-      delete system.rulesText;
+      system.rulesText = null;
     } else if (typeof body.rulesText === "string") {
       try {
-        system.rulesText = validateRulesText(body.rulesText);
+        // Empty or whitespace-only rulesText normalizes to null (standard rules).
+        system.rulesText = normalizeRulesText(body.rulesText);
       } catch (err) {
         if (err instanceof ReservedStructureError) {
           return { code: err.code, reason: err.reason, message: err.message };
@@ -647,43 +966,27 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
         }
         throw err;
       }
+    } else if (body.rulesText !== undefined) {
+      return "rulesText は文字列または null で指定してください。";
     }
-    if (Array.isArray(body.extraBlockPatterns)) {
-      const patterns: { label: string; pattern: string; flags?: string }[] = [];
-      for (const p of body.extraBlockPatterns as { label?: unknown; pattern?: unknown; flags?: unknown }[]) {
-        if (
-          typeof p?.label !== "string" ||
-          typeof p?.pattern !== "string" ||
-          (p.flags !== undefined && typeof p.flags !== "string")
-        ) {
-          return "禁止パターンの形式が不正です。";
-        }
-        if (p.label.trim().length === 0 || p.pattern.length === 0) {
-          return "禁止パターンのラベルと正規表現を入力してください。";
-        }
-        if (p.label.length > 100 || p.pattern.length > 1000) return "禁止パターンが長すぎます。";
-        try {
-          new RegExp(p.pattern, p.flags);
-        } catch {
-          return `正規表現が不正です: ${p.pattern}`;
-        }
-        patterns.push(
-          p.flags !== undefined
-            ? { label: p.label, pattern: p.pattern, flags: p.flags }
-            : { label: p.label, pattern: p.pattern },
-        );
+    if (body.extraBlockLiterals !== undefined) {
+      if (!Array.isArray(body.extraBlockLiterals)) {
+        return "extraBlockLiterals は配列で指定してください。";
       }
-      system.extraBlockPatterns = patterns;
-    }
-    if (Array.isArray(body.extraBlockLiterals)) {
       const literals: string[] = [];
       for (const s of body.extraBlockLiterals) {
-        if (typeof s !== "string" || s.length === 0 || s.length > 200) {
-          return "禁止ワードは1〜200文字の文字列にしてください。";
+        if (
+          typeof s !== "string" ||
+          s.length < MIN_BLOCK_LITERAL_CHARS ||
+          s.length > MAX_BLOCK_LITERAL_CHARS
+        ) {
+          return `禁止ワードは${MIN_BLOCK_LITERAL_CHARS}〜${MAX_BLOCK_LITERAL_CHARS}文字の文字列にしてください。`;
         }
-        literals.push(s);
+        if (!literals.includes(s)) literals.push(s);
       }
-      if (literals.length > 100) return "禁止ワードは最大100件です。";
+      if (literals.length > MAX_BLOCK_LITERALS) {
+        return `禁止ワードは最大${MAX_BLOCK_LITERALS}件です。`;
+      }
       system.extraBlockLiterals = literals;
     }
     return null;
@@ -1052,6 +1355,212 @@ export function renderSetupPageResponse(authed: boolean): Response {
     status: authed ? 200 : 401,
     headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp },
   });
+}
+
+// --- Owner-token-only diagnostics & config recovery (works even when config is invalid) ---
+
+export async function handleSetupDiagnostics(
+  request: Request,
+  provider: ConfigProvider,
+  storage: StoragePort,
+  proposalGenerator?: ProposalGenerator | null,
+): Promise<Response> {
+  const ownerHash = provider.ownerTokenSha256();
+  if (!ownerHash) {
+    return Response.json(
+      {
+        error: "config_invalid",
+        message: "オーナートークンハッシュを解決できないため診断できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
+      },
+      { status: 503 },
+    );
+  }
+  if (!(await isOwnerTokenHash(request, ownerHash))) {
+    return unauthorized();
+  }
+
+  const [snapshot, configHistory, spaceKeys] = await Promise.all([
+    provider.getSnapshot(true),
+    provider.store.listConfigHistory(),
+    storage.list("spaces/"),
+  ]);
+
+  const currentSections: string[] = [];
+  let archiveFileCount = 0;
+  for (const k of spaceKeys) {
+    const m = /^spaces\/([a-z0-9][a-z0-9-]*)\.md$/.exec(k);
+    if (m) currentSections.push(m[1] as string);
+    else if (k.startsWith("spaces/archive/")) archiveFileCount++;
+  }
+
+  const configTarget =
+    snapshot.state === "invalid"
+      ? snapshot.error?.source === "legacy"
+        ? "CTXBASE_CONFIG"
+        : SYSTEM_CONFIG_KEY
+      : snapshot.state === "legacy"
+        ? "CTXBASE_CONFIG"
+        : SYSTEM_CONFIG_KEY;
+
+  const recoverySteps: string[] = [];
+  if (snapshot.state === "invalid") {
+    if (snapshot.error?.source === "legacy") {
+      recoverySteps.push(
+        "Secret CTXBASE_CONFIG の JSON 構文または構造が壊れています。正しい CTXBASE_OWNER_TOKEN_HASH を設定した上で、バックアップまたは履歴から _system/config.json（v2）を復元してください。",
+      );
+    } else {
+      if (configHistory.length > 0) {
+        recoverySteps.push(
+          `直前の正常な設定履歴が ${configHistory.length} 件あります。POST /setup/recovery/config に action: "restore_history" と operationId（最新: ${configHistory[0]!.operationId}）、expectedConfigVersion を指定して復元できます。`,
+        );
+      }
+      recoverySteps.push(
+        '壊れた _system/config.json を退避するには、POST /setup/recovery/config に action: "quarantine" と expectedConfigVersion を指定してください（元の内容は _system/config-quarantine/ に保存されます）。',
+      );
+      recoverySteps.push(
+        '設定込みバックアップから戻すには、POST /setup/recovery/config に action: "restore_backup" と config（v2 JSON）、expectedConfigVersion を指定してください。',
+      );
+    }
+  } else if (snapshot.migrationRequired) {
+    recoverySteps.push(
+      "設定は旧形式（v1 / legacy）のため読み取り専用です。設定込みバックアップを取得し、移行 dry-run で確認してから v2 へ移行してください。",
+    );
+  }
+
+  return Response.json({
+    version: VERSION,
+    configState: snapshot.state,
+    configVersion: snapshot.version,
+    schemaVersion: snapshot.state === "v2" ? 2 : snapshot.state === "v1" ? 1 : null,
+    migrationRequired: snapshot.migrationRequired,
+    configTarget,
+    configIssues: snapshot.error?.issues ?? [],
+    configHistory,
+    storageSummary: {
+      currentSectionCount: currentSections.length,
+      currentSections: currentSections.sort(),
+      archiveFileCount,
+    },
+    promotionLlm: {
+      configured: Boolean(proposalGenerator),
+      provider: proposalGenerator?.provider ?? null,
+    },
+    recoverySteps,
+  });
+}
+
+export async function handleSetupConfigHistory(
+  request: Request,
+  provider: ConfigProvider,
+): Promise<Response> {
+  const ownerHash = provider.ownerTokenSha256();
+  if (!ownerHash) {
+    return Response.json(
+      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
+      { status: 503 },
+    );
+  }
+  if (!(await isOwnerTokenHash(request, ownerHash))) {
+    return unauthorized();
+  }
+  const configHistory = await provider.store.listConfigHistory();
+  return Response.json({ configHistory });
+}
+
+export async function handleSetupRecoveryConfig(
+  request: Request,
+  provider: ConfigProvider,
+): Promise<Response> {
+  const ownerHash = provider.ownerTokenSha256();
+  if (!ownerHash) {
+    return Response.json(
+      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
+      { status: 503 },
+    );
+  }
+  if (!(await isOwnerTokenHash(request, ownerHash))) {
+    return unauthorized();
+  }
+  const body = await readJsonBody(request);
+  if (!body) {
+    return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+  }
+  const verCheck = extractExpectedConfigVersion(body);
+  if (!verCheck.ok) return verCheck.response;
+  const expectedVersion = verCheck.value;
+  const action = body.action;
+
+  try {
+    if (action === "quarantine") {
+      const res = await provider.store.quarantineInvalidConfig(expectedVersion, {
+        ownerTokenSha256: ownerHash,
+      });
+      provider.invalidateCache();
+      const nextSnap = await provider.getSnapshot(true);
+      return Response.json({
+        ok: true,
+        action: "quarantine",
+        quarantineKey: res.quarantineKey,
+        operationId: res.operationId,
+        configState: nextSnap.state,
+        configVersion: nextSnap.version,
+      });
+    }
+    if (action === "restore_history") {
+      const target =
+        typeof body.operationId === "string" && body.operationId.length > 0
+          ? body.operationId
+          : typeof body.historyKey === "string" && body.historyKey.length > 0
+            ? body.historyKey
+            : "";
+      if (!target) {
+        return Response.json(
+          { error: "invalid_argument", message: "復元する履歴の operationId または historyKey を指定してください。" },
+          { status: 400 },
+        );
+      }
+      const res = await provider.store.restoreConfigFromHistory(target, expectedVersion, {
+        ownerTokenSha256: ownerHash,
+      });
+      provider.invalidateCache();
+      return Response.json({
+        ok: true,
+        action: "restore_history",
+        operationId: res.operationId,
+        quarantineKey: res.quarantineKey,
+        configState: "v2",
+        configVersion: res.version,
+      });
+    }
+    if (action === "restore_backup") {
+      if (typeof body.config !== "object" || body.config === null || Array.isArray(body.config)) {
+        return Response.json(
+          { error: "invalid_argument", message: "復元する config（v2 JSONオブジェクト）を指定してください。" },
+          { status: 400 },
+        );
+      }
+      const res = await provider.store.restoreConfigFromBackup(body.config, expectedVersion, {
+        ownerTokenSha256: ownerHash,
+      });
+      provider.invalidateCache();
+      return Response.json({
+        ok: true,
+        action: "restore_backup",
+        operationId: res.operationId,
+        quarantineKey: res.quarantineKey,
+        configState: "v2",
+        configVersion: res.version,
+      });
+    }
+    return Response.json(
+      { error: "invalid_argument", message: 'action は "quarantine" | "restore_history" | "restore_backup" を指定してください。' },
+      { status: 400 },
+    );
+  } catch (err) {
+    const mapped = mapSetupError(err);
+    if (mapped) return mapped;
+    throw err;
+  }
 }
 
 export async function handleSetupPage(request: Request, ctx: SetupContext): Promise<Response> {

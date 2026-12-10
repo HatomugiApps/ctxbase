@@ -26,8 +26,26 @@ export interface StoragePort {
  * structurally unreachable from any connected AI.
  */
 export const SYSTEM_CONFIG_KEY = "_system/config.json";
+export const SYSTEM_CONFIG_HISTORY_PREFIX = "_system/config-history/";
+export const SYSTEM_CONFIG_QUARANTINE_PREFIX = "_system/config-quarantine/";
 export const SYSTEM_STATUS_KEY = "_system/status.json";
 export const SYSTEM_PROPOSALS_PREFIX = "_system/proposals/";
+
+const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function configHistoryKey(operationId: string): string {
+  if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) {
+    throw new Error(`Invalid config history operationId: ${operationId}`);
+  }
+  return `${SYSTEM_CONFIG_HISTORY_PREFIX}${operationId}.json`;
+}
+
+export function configQuarantineKey(operationId: string): string {
+  if (!OPERATION_ID_RE.test(operationId) || operationId.includes("..")) {
+    throw new Error(`Invalid config quarantine operationId: ${operationId}`);
+  }
+  return `${SYSTEM_CONFIG_QUARANTINE_PREFIX}${operationId}.json`;
+}
 
 export function proposalKey(section: string): string {
   validateSectionName(section);

@@ -192,7 +192,7 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   return { send, evaluate, waitFor, close, pageErrors, consoleErrors, failedRequests };
 }
 
-test("real browser (Headless Chrome): /setup renders admin matrix on initial load and supports extraBlockPatterns display/add/blocktest/delete", async (t) => {
+test("real browser (Headless Chrome): /setup renders admin matrix on initial load and supports extraBlockLiterals display/add/blocktest/delete", async (t) => {
   const chromePath = findChromeBinary();
   if (!chromePath) {
     t.skip("Chrome/Chromium binary not found in this environment");
@@ -205,13 +205,16 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
   await storage.put(
     "_system/config.json",
     JSON.stringify({
-      onboardingCompleted: true,
+      schemaVersion: 2,
+      onboarding: { status: "completed", completedAt: "2026-12-10T00:00:00.000Z" },
+      ownerSessionEpoch: 0,
       agents: [
         {
           id: "alice",
           label: "Alice CLI",
           authKind: "bearer",
           tokenSha256: await sha256Hex(aliceToken),
+          tokenEpoch: 0,
           read: ["shared", "work"],
           write: ["shared", "work", "inbox"],
         },
@@ -219,6 +222,7 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
           id: "bob",
           label: "Bob Chat",
           authKind: "oauth",
+          tokenEpoch: 0,
           read: ["shared"],
           write: ["inbox"],
         },
@@ -226,7 +230,8 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
       knownSections: ["shared", "work", "inbox"],
       archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
       extraBlockLiterals: ["社外秘キーワード"],
-      extraBlockPatterns: [{ label: "顧客コード", pattern: "CUST-[0-9]+", flags: "i" }],
+      rulesText: null,
+      maxEntryChars: 4000,
     }),
   );
 
@@ -349,78 +354,56 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
     `);
     assert.deepEqual(thsAfterReturn, ["AI", "共有メモ", "work", "一時預かり", "AI別の専用メモ"]);
 
-    // 3. extraBlockPatterns UI: display existing object entry, add new regex, verify blocktest, reject invalid regex, delete.
+    // 3. extraBlockLiterals UI (v2: no custom regex checkbox): display, add, blocktest, delete, reload persistence.
     await browser.evaluate(`document.querySelector("#adm-block details.fold").open = true`);
+    const hasRegexCheckbox = await browser.evaluate<boolean>(
+      `Boolean(document.querySelector('#adm-block input[type="checkbox"]'))`,
+    );
+    assert.equal(hasRegexCheckbox, false, "v2 blocklist UI must not offer custom regex checkbox");
+
     const readBlockRows = () =>
-      browser.evaluate<{ code: string; tag: string | null }[]>(`
+      browser.evaluate<string[]>(`
         [...document.querySelectorAll("#adm-block details.fold .fold-in > .row-flex")]
           .filter((r) => r.querySelector("code"))
-          .map((r) => ({
-            code: r.querySelector("code").textContent,
-            tag: r.querySelector(".tag") ? r.querySelector(".tag").textContent : null,
-          }))
+          .map((r) => r.querySelector("code").textContent)
       `);
 
-    assert.deepEqual(await readBlockRows(), [
-      { code: "社外秘キーワード", tag: null },
-      { code: "CUST-[0-9]+", tag: "正規表現: 顧客コード" },
-    ]);
+    assert.deepEqual(await readBlockRows(), ["社外秘キーワード"]);
 
-    // Add regex pattern
+    // Add literal phrase
     await browser.evaluate(`(() => {
       const det = document.querySelector("#adm-block details.fold");
-      det.querySelector('input[aria-label="拒否したい語句"]').value = "PRJ-[0-9]{3}";
-      det.querySelector('input[type="checkbox"]').checked = true;
+      det.querySelector('input[aria-label="拒否したい語句"]').value = "PRJ-789";
       [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "追加する").click();
     })()`);
     await browser.waitFor(
-      `document.querySelector("#adm-block details.fold summary").textContent.includes("追加 3 件")`,
-      "regex pattern added",
+      `document.querySelector("#adm-block details.fold summary").textContent.includes("追加 2 件")`,
+      "literal phrase added",
     );
-    assert.deepEqual(await readBlockRows(), [
-      { code: "社外秘キーワード", tag: null },
-      { code: "CUST-[0-9]+", tag: "正規表現: 顧客コード" },
-      { code: "PRJ-[0-9]{3}", tag: "正規表現" },
-    ]);
+    assert.deepEqual(await readBlockRows(), ["社外秘キーワード", "PRJ-789"]);
 
-    // Blocktest matches the newly added regex immediately (no stale cache).
+    // Blocktest matches the newly added literal immediately (no stale cache).
     await browser.evaluate(`(() => {
       const det = document.querySelector("#adm-block details.fold");
       det.querySelector('input[aria-label="判定したい文章"]').value = "案件 PRJ-789 のメモ";
       [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "判定する").click();
     })()`);
     await browser.waitFor(
-      `document.querySelector("#adm-block").textContent.includes("保存を拒否します（一致: カスタム正規表現）")`,
+      `document.querySelector("#adm-block").textContent.includes("保存を拒否します（一致: カスタム禁止ワード）")`,
       "blocktest matched PRJ-789",
     );
 
-    // Invalid regex surfaces 400 error banner without corrupting existing rows.
+    // Delete PRJ-789
     await browser.evaluate(`(() => {
       const det = document.querySelector("#adm-block details.fold");
-      det.querySelector('input[aria-label="拒否したい語句"]').value = "[unclosed";
-      det.querySelector('input[type="checkbox"]').checked = true;
-      [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "追加する").click();
-    })()`);
-    await browser.waitFor(
-      `!document.getElementById("msg").hidden && document.getElementById("msg").classList.contains("err")`,
-      "invalid regex error shown",
-    );
-    assert.equal((await readBlockRows()).length, 3);
-
-    // Delete PRJ-[0-9]{3}
-    await browser.evaluate(`(() => {
-      const det = document.querySelector("#adm-block details.fold");
-      const row = [...det.querySelectorAll(".fold-in > .row-flex")].find((r) => r.querySelector("code")?.textContent === "PRJ-[0-9]{3}");
+      const row = [...det.querySelectorAll(".fold-in > .row-flex")].find((r) => r.querySelector("code")?.textContent === "PRJ-789");
       row.querySelector("button").click();
     })()`);
     await browser.waitFor(
-      `document.querySelector("#adm-block details.fold summary").textContent.includes("追加 2 件")`,
-      "PRJ-[0-9]{3} deleted",
+      `document.querySelector("#adm-block details.fold summary").textContent.includes("追加 1 件")`,
+      "PRJ-789 deleted",
     );
-    assert.deepEqual(await readBlockRows(), [
-      { code: "社外秘キーワード", tag: null },
-      { code: "CUST-[0-9]+", tag: "正規表現: 顧客コード" },
-    ]);
+    assert.deepEqual(await readBlockRows(), ["社外秘キーワード"]);
 
     // Blocktest now allows PRJ-789.
     await browser.evaluate(`(() => {
@@ -433,23 +416,13 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
       "blocktest allowed PRJ-789 after deletion",
     );
 
-    // Delete final regex CUST-[0-9]+ and reload to verify empty array persistence.
-    await browser.evaluate(`(() => {
-      const det = document.querySelector("#adm-block details.fold");
-      const row = [...det.querySelectorAll(".fold-in > .row-flex")].find((r) => r.querySelector("code")?.textContent === "CUST-[0-9]+");
-      row.querySelector("button").click();
-    })()`);
-    await browser.waitFor(
-      `document.querySelector("#adm-block details.fold summary").textContent.includes("追加 1 件")`,
-      "CUST-[0-9]+ deleted",
-    );
     await browser.send("Page.navigate", { url: `${base}/setup` });
     await browser.waitFor(
       `!document.getElementById("admin").hidden && document.querySelector("#adm-block details.fold summary").textContent.includes("追加 1 件")`,
-      "empty extraBlockPatterns persisted after reload",
+      "block literals persisted after reload",
     );
     await browser.evaluate(`document.querySelector("#adm-block details.fold").open = true`);
-    assert.deepEqual(await readBlockRows(), [{ code: "社外秘キーワード", tag: null }]);
+    assert.deepEqual(await readBlockRows(), ["社外秘キーワード"]);
 
     assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
     assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
@@ -473,19 +446,25 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
   await storage.put(
     "_system/config.json",
     JSON.stringify({
-      onboardingCompleted: true,
+      schemaVersion: 2,
+      onboarding: { status: "completed", completedAt: "2026-12-10T00:00:00.000Z" },
+      ownerSessionEpoch: 0,
       agents: [
         {
           id: "alice",
           label: "Alice CLI",
           authKind: "bearer",
           tokenSha256: await sha256Hex("alice-b-token"),
+          tokenEpoch: 0,
           read: ["shared"],
           write: ["shared", "inbox"],
         },
       ],
       knownSections: ["shared", "inbox"],
       archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
+      extraBlockLiterals: [],
+      rulesText: null,
+      maxEntryChars: 4000,
     }),
   );
   await storage.put(
@@ -679,6 +658,187 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
     await browser.waitFor(
       `!document.getElementById("msg").hidden && !document.getElementById("msg").classList.contains("err")`,
       "direct header with boundary tags saved successfully",
+    );
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads, wizard Step 1->Step 2 Bearer issue never self-conflicts, and blank rulesText resets to standard", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-d-owner-token";
+  const ownerHash = await sha256Hex(ownerToken);
+  const configProvider = new StorageConfigProvider(storage, { ownerTokenHash: ownerHash });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-d-oauth-secret-1234567890",
+  });
+
+  // Intentionally delay POST /setup/agents so Step 2 Bearer issue is clicked while Step 1 save is still in flight.
+  let delayAgentsPostMs = 350;
+  let agentsRequests = 0;
+  let tokenHashRequests = 0;
+  let config409Count = 0;
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const urlPath = req.url ?? "/";
+    if (req.method === "POST" && urlPath.startsWith("/setup/agents")) {
+      agentsRequests++;
+      if (delayAgentsPostMs > 0) await new Promise((r) => setTimeout(r, delayAgentsPostMs));
+    }
+    if (req.method === "POST" && urlPath.startsWith("/setup/token-hash")) {
+      tokenHashRequests++;
+    }
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://127.0.0.1${urlPath}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    if (response.status === 409) config409Count++;
+    const resHeaders: Record<string, string> = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k] = v;
+    });
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const browser = await launchHeadlessChrome(chromePath);
+  try {
+    // 1. Fresh environment (absent config): login -> wizard Step 1 -> click to-step2 -> immediately issue Bearer token in Step 2.
+    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock visible");
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wizard").hidden && !document.getElementById("wstep1").hidden`, "wizard step 1 visible");
+
+    // Click Step 1 -> Step 2 (optimistic transition; /setup/agents is delayed by 350ms),
+    // then IMMEDIATELY click Claude Code Bearer token issue in Step 2 before Step 1 save completes.
+    await browser.evaluate(`(() => {
+      document.getElementById("to-step2").click();
+      const details = [...document.querySelectorAll("#connect-list details.agent")];
+      const cc = details.find((d) => d.querySelector("summary").textContent.includes("Claude Code"));
+      if (!cc) throw new Error("Claude Code panel missing");
+      cc.open = true;
+      const btn = [...cc.querySelectorAll("button")].find((b) => b.textContent.includes("接続コマンドを発行する"));
+      if (!btn) throw new Error("Claude Code issue button missing");
+      btn.click();
+    })()`);
+
+    await browser.waitFor(
+      `(() => {
+        const slot = document.querySelector('[data-snippet="claude-code"] pre.code');
+        return slot && slot.textContent.includes("ctxb_claude-code_");
+      })()`,
+      "Bearer snippet issued cleanly after queued Step 1 save",
+    );
+    assert.equal(agentsRequests, 1);
+    assert.equal(tokenHashRequests, 1);
+    assert.equal(config409Count, 0, "wizard consecutive Step 1 -> Step 2 Bearer issue must NOT self-conflict with 409");
+
+    // Finish wizard to move into admin view.
+    delayAgentsPostMs = 0;
+    await browser.evaluate(`(() => {
+      document.getElementById("to-step3").click();
+      document.getElementById("to-step4").click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("wstep4").hidden`, "wizard step 4 visible");
+    await browser.evaluate(`document.getElementById("skip-finish").click()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "admin screen visible");
+
+    // 2. rulesText: save custom rule -> save whitespace-only -> resets cleanly to standard (null in R2, never empty string).
+    await browser.evaluate(`(() => {
+      const det = document.querySelector("#adm-rules details.fold");
+      det.open = true;
+      const ta = document.getElementById("rules-ta");
+      ta.value = "ブラウザからのカスタムルール";
+      [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "ルールを保存").click();
+    })()`);
+    await browser.waitFor(
+      `document.querySelector("#adm-rules details.fold summary").textContent.includes("カスタム設定中")`,
+      "custom rule saved",
+    );
+
+    await browser.evaluate(`(() => {
+      const det = document.querySelector("#adm-rules details.fold");
+      det.open = true;
+      const ta = document.getElementById("rules-ta");
+      ta.value = "   \\n\\t  ";
+      [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "ルールを保存").click();
+    })()`);
+    await browser.waitFor(
+      `document.querySelector("#adm-rules details.fold summary").textContent.includes("（標準）")`,
+      "blank rulesText normalized back to standard",
+    );
+    const savedConfigAfterBlank = JSON.parse((await storage.get("_system/config.json")) as string);
+    assert.equal(savedConfigAfterBlank.rulesText, null, "R2 config must store null (not empty string) for blank rulesText");
+
+    // 3. 409 config_conflict: another client updates config behind the browser's back.
+    // Browser edits rulesText and clicks save -> 409 keeps textarea value intact, shows reload banner, never overwrites newer server config.
+    const latestBeforeConflict = await configProvider.getSnapshot(true);
+    const concurrentNext = structuredClone(latestBeforeConflict.systemV2!);
+    concurrentNext.extraBlockLiterals = ["別画面で追加した禁止語句"];
+    concurrentNext.rulesText = "別画面で先に保存された最新ルール";
+    await configProvider.saveSystemV2(concurrentNext, latestBeforeConflict.version);
+
+    const unsavedDraft = "この画面で書きかけのルール（409でも消えてはいけない）";
+    await browser.evaluate(`(() => {
+      const det = document.querySelector("#adm-rules details.fold");
+      det.open = true;
+      const ta = document.getElementById("rules-ta");
+      ta.value = ${JSON.stringify(unsavedDraft)};
+      [...det.querySelectorAll("button")].find((b) => b.textContent.trim() === "ルールを保存").click();
+    })()`);
+
+    await browser.waitFor(
+      `!document.getElementById("conflict-bar").hidden && Boolean(document.getElementById("conflict-reload"))`,
+      "conflict banner with reload button visible after 409",
+    );
+    const after409 = await browser.evaluate<{ taValue: string; errText: string; bannerText: string }>(`(() => ({
+      taValue: document.getElementById("rules-ta").value,
+      errText: document.getElementById("rules-err").textContent,
+      bannerText: document.getElementById("conflict-bar").textContent,
+    }))()`);
+    assert.equal(after409.taValue, unsavedDraft, "409 conflict must preserve the user's unsaved textarea input");
+    assert.ok(after409.bannerText.includes("別の画面またはCLIで設定が変わりました"));
+    assert.equal(config409Count, 1, "must not auto-retry on 409");
+
+    // Server config must still hold the concurrent edit (not overwritten by stale browser data).
+    const serverConfigOnConflict = JSON.parse((await storage.get("_system/config.json")) as string);
+    assert.equal(serverConfigOnConflict.rulesText, "別画面で先に保存された最新ルール");
+    assert.deepEqual(serverConfigOnConflict.extraBlockLiterals, ["別画面で追加した禁止語句"]);
+
+    // Clicking "最新の設定を読み直す" reloads the latest server state and clears the banner.
+    await browser.evaluate(`document.getElementById("conflict-reload").click()`);
+    await browser.waitFor(
+      `document.getElementById("conflict-bar").hidden && document.getElementById("rules-ta").value === "別画面で先に保存された最新ルール"`,
+      "reload button loads latest server config",
     );
 
     assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);

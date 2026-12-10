@@ -61,14 +61,48 @@ export interface CtxbaseConfig {
   maxEntryChars?: number;
 }
 
+export type ConfigState = "absent" | "legacy" | "v1" | "v2" | "invalid";
+
+export type OnboardingStatus = "not_started" | "in_progress" | "completed" | "skipped";
+
+export interface OnboardingConfigV2 {
+  status: OnboardingStatus;
+  completedAt?: string;
+  legacy?: boolean;
+}
+
+/** Strict agent entry in SystemConfigV2 (schemaVersion: 2). */
+export interface AgentConfigV2 {
+  id: string;
+  label?: string;
+  authKind: "oauth" | "bearer";
+  tokenSha256?: string;
+  tokenEpoch: number;
+  read: string[];
+  write: string[];
+}
+
 /**
- * Runtime (operator-editable) configuration, stored at `_system/config.json`
- * in the same bucket as the memory files (v0.2). The key lives outside
- * `spaces/`, and section names can never contain `_` or `/`, so no connected
- * AI can reach this object through the MCP tools — structurally, not by ACL.
- * The owner credential is NOT part of this object: the owner token hash and
- * the OAuth signing secret stay in Worker secrets, so rewriting this file
- * can never grant owner rights.
+ * Runtime operator configuration (schemaVersion: 2), stored at `_system/config.json`.
+ * Custom regex patterns (`extraBlockPatterns`) and auto-draft settings are intentionally
+ * absent in v2 (spec §3.D, §3.E, §3.J, §6.1).
+ */
+export interface SystemConfigV2 {
+  schemaVersion: 2;
+  agents: AgentConfigV2[];
+  knownSections: string[];
+  archive: ArchiveOptions;
+  extraBlockLiterals: string[];
+  rulesText: string | null;
+  maxEntryChars: number;
+  onboarding: OnboardingConfigV2;
+  ownerSessionEpoch: number;
+}
+
+/**
+ * Legacy (v1) runtime configuration stored at `_system/config.json` without `schemaVersion`.
+ * Kept readable for migration dry-run/apply and read-only compatibility; mutations are refused
+ * with `migration_required`.
  */
 export interface SystemConfig {
   agents: AgentConfig[];
@@ -91,7 +125,24 @@ export const DEFAULT_ARCHIVE: ArchiveOptions = {
   keepEntries: 20,
 };
 
+// Shared configuration & input limits (spec §3.D & §3.J).
+export const MAX_AGENTS = 50;
+export const MAX_SECTIONS = 100;
+export const MAX_ID_LENGTH = 64;
+export const MAX_AGENT_LABEL_LENGTH = 60;
+export const RESERVED_AGENT_IDS = ["owner", "system", "ctxbase"] as const;
+export const MIN_ENTRY_CHARS = 100;
+export const MAX_ENTRY_CHARS = 20_000;
 export const DEFAULT_MAX_ENTRY_CHARS = 4000;
+export const MIN_ARCHIVE_THRESHOLD_BYTES = 16 * 1024;
+export const MAX_ARCHIVE_THRESHOLD_BYTES = 2 * 1024 * 1024;
+export const MIN_ARCHIVE_MAX_ENTRIES = 10;
+export const MAX_ARCHIVE_MAX_ENTRIES = 1_000;
+export const MIN_ARCHIVE_KEEP_ENTRIES = 1;
+export const MAX_BLOCK_LITERALS = 100;
+export const MIN_BLOCK_LITERAL_CHARS = 1;
+export const MAX_BLOCK_LITERAL_CHARS = 200;
+export const CONFIG_HISTORY_LIMIT = 5;
 export const MAX_HEADER_BYTES = 512 * 1024;
 
 export class CtxbaseError extends Error {
@@ -151,5 +202,46 @@ export class MigrationRequiredError extends CtxbaseError {
     );
     this.section = section;
     this.key = key;
+  }
+}
+
+export interface ConfigIssue {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export type ConfigErrorSource = "r2" | "legacy" | "input";
+
+export class ConfigInvalidError extends CtxbaseError {
+  readonly issues: ConfigIssue[];
+  readonly source: ConfigErrorSource;
+  constructor(
+    issues: ConfigIssue[],
+    source: ConfigErrorSource = "r2",
+    message?: string,
+  ) {
+    const summary =
+      message ??
+      (issues.length > 0
+        ? `設定に問題があります（${issues[0]!.path}: ${issues[0]!.message}${issues.length > 1 ? ` ほか ${issues.length - 1} 件` : ""}）。`
+        : "設定に問題があります。");
+    super("config_invalid", summary);
+    this.issues = issues;
+    this.source = source;
+  }
+}
+
+export class ConfigConflictError extends CtxbaseError {
+  readonly expectedVersion: string | null;
+  readonly currentVersion: string | null;
+  constructor(expectedVersion: string | null, currentVersion: string | null, message?: string) {
+    super(
+      "config_conflict",
+      message ??
+        "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+    );
+    this.expectedVersion = expectedVersion;
+    this.currentVersion = currentVersion;
   }
 }

@@ -23,6 +23,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 
 コマンド:
   npm run admin -- status
+  npm run admin -- diagnostics
   npm run admin -- inbox
   npm run admin -- recent [<欄名>]
   npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>]
@@ -34,7 +35,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- acl --preset <standard|careful>
   npm run admin -- acl <id> [--read shared,work] [--write shared,inbox]
   npm run admin -- block list
-  npm run admin -- block add <語句> [--regex]
+  npm run admin -- block add <語句>
   npm run admin -- block remove <語句>
   npm run admin -- block test <判定したい文字列>
   npm run admin -- proposal list
@@ -129,9 +130,18 @@ async function callSetup(path, method = "GET", body = undefined) {
   if (!res.ok) {
     const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
     console.error(`失敗 (${path}): ${msg}`);
+    if (res.status === 409 && json?.error === "config_conflict") {
+      console.error("再実行する前に `npm run admin -- status` で最新の設定を確認してください。");
+    } else if (res.status === 503 && json?.error === "config_invalid") {
+      console.error("`npm run admin -- diagnostics` で壊れた設定の詳細と復旧手順を確認してください。");
+    }
     process.exit(1);
   }
   return json;
+}
+
+function versionOf(st) {
+  return st && Object.prototype.hasOwnProperty.call(st, "configVersion") ? st.configVersion : null;
 }
 
 function snippetFor(agentId, token) {
@@ -149,10 +159,11 @@ function snippetFor(agentId, token) {
   return `接続URL: ${url}\nAuthorization: Bearer ${token}`;
 }
 
-async function issueLocalBearerToken(agentId) {
+async function issueLocalBearerToken(agentId, expectedConfigVersion) {
   const b64 = randomBytes(32).toString("base64url");
   const token = `ctxb_${agentId}_${b64}`;
   await callSetup("/setup/token-hash?lite=1", "POST", {
+    expectedConfigVersion,
     agentId,
     tokenSha256: sha256Hex(token),
   });
@@ -172,6 +183,9 @@ const cmd = args.shift();
 if (cmd === "status") {
   const st = await callSetup("/setup/status");
   console.log(`ctxbase v${st.version} (${base})`);
+  console.log(
+    `設定状態: ${st.configState ?? "unknown"} / configVersion=${st.configVersion ?? "null"}${st.migrationRequired ? "（移行が必要）" : ""}`,
+  );
   console.log("\n[つないでいるAI]");
   if (!st.agents || st.agents.length === 0) {
     console.log("  （なし）");
@@ -192,6 +206,29 @@ if (cmd === "status") {
   console.log(`\n[確認待ちのまとめ案] ${props.length} 件`);
   for (const p of props) {
     console.log(`  - ${p.section}: 対象 ${p.sourceEntryCount} 件 (${p.model}) — ${p.summary}`);
+  }
+} else if (cmd === "diagnostics") {
+  const diag = await callSetup("/setup/diagnostics");
+  console.log(`ctxbase v${diag.version} 診断 (${base})`);
+  console.log(`設定状態: ${diag.configState} / 対象: ${diag.configTarget} / configVersion=${diag.configVersion ?? "null"}`);
+  if (diag.migrationRequired) console.log("移行要否: 必要");
+  if (Array.isArray(diag.configIssues) && diag.configIssues.length > 0) {
+    console.log("\n[設定の問題]");
+    for (const issue of diag.configIssues) {
+      console.log(`  - ${issue.path} [${issue.code}]: ${issue.message}`);
+    }
+  }
+  if (Array.isArray(diag.configHistory) && diag.configHistory.length > 0) {
+    console.log(`\n[設定履歴] ${diag.configHistory.length} 件`);
+    for (const h of diag.configHistory) {
+      console.log(`  - ${h.operationId} (${h.savedAt ?? "日時不明"})`);
+    }
+  }
+  if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
+    console.log("\n[復旧手順]");
+    for (const step of diag.recoverySteps) {
+      console.log(`  - ${step}`);
+    }
   }
 } else if (cmd === "inbox") {
   const exp = await callSetup("/export");
@@ -216,12 +253,16 @@ if (cmd === "status") {
     const authKind = isOAuth ? "oauth" : "bearer";
     const addPayload = { id, authKind };
     if (label) addPayload.label = label;
-    await callSetup("/setup/agents?lite=1", "POST", { add: addPayload });
+    const st = await callSetup("/setup/status?lite=1");
+    const addedRes = await callSetup("/setup/agents?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      add: addPayload,
+    });
     console.log(`追加しました: ${label ? `${label} (${id})` : id} [${authKind}]`);
     if (authKind === "oauth") {
       console.log(`専用接続URL: ${base}/mcp/${id}`);
     } else {
-      const token = await issueLocalBearerToken(id);
+      const token = await issueLocalBearerToken(id, versionOf(addedRes));
       console.log("接続設定（キーの再表示はできません）:\n");
       console.log(snippetFor(id, token));
     }
@@ -231,7 +272,8 @@ if (cmd === "status") {
       console.error("使い方: npm run admin -- agent issue-token <id>");
       process.exit(1);
     }
-    const token = await issueLocalBearerToken(id);
+    const st = await callSetup("/setup/status?lite=1");
+    const token = await issueLocalBearerToken(id, versionOf(st));
     console.log(`${id} の接続キーを発行しました（キーの再表示はできません）:\n`);
     console.log(snippetFor(id, token));
   } else if (sub === "revoke") {
@@ -240,7 +282,11 @@ if (cmd === "status") {
       console.error("使い方: npm run admin -- agent revoke <id>");
       process.exit(1);
     }
-    await callSetup("/setup/revoke?lite=1", "POST", { agentId: id });
+    const st = await callSetup("/setup/status?lite=1");
+    await callSetup("/setup/revoke?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      agentId: id,
+    });
     console.log(`${id} の接続を無効にしました。`);
   } else if (sub === "remove") {
     const id = args.shift();
@@ -248,7 +294,11 @@ if (cmd === "status") {
       console.error("使い方: npm run admin -- agent remove <id>");
       process.exit(1);
     }
-    await callSetup("/setup/agents?lite=1", "POST", { remove: id });
+    const st = await callSetup("/setup/status?lite=1");
+    await callSetup("/setup/agents?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      remove: id,
+    });
     console.log(`${id} を一覧から削除しました（過去の記録は残っています）。`);
   } else {
     console.error(`不明な agent サブコマンドです: ${sub ?? ""}`);
@@ -265,7 +315,7 @@ if (cmd === "status") {
     }
     const st = await callSetup("/setup/status?lite=1");
     const known = [...new Set(["shared", "inbox", ...(st.knownSections || []), name])];
-    const patch = { knownSections: known };
+    const patch = { expectedConfigVersion: versionOf(st), knownSections: known };
     if (!noGrant) {
       patch.agents = (st.agents || []).map((a) => ({
         id: a.id,
@@ -289,6 +339,7 @@ if (cmd === "status") {
       write: (a.write || []).filter((s) => s !== name),
     }));
     await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
       knownSections: known,
       agents: patchAgents,
     });
@@ -315,7 +366,10 @@ if (cmd === "status") {
         write: [...new Set([...sharedWrite, "inbox", ...othersWrite])],
       };
     });
-    await callSetup("/setup/config?lite=1", "POST", { agents: patchAgents });
+    await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      agents: patchAgents,
+    });
     console.log(
       presetOpt === "careful"
         ? "共有範囲を更新しました: ブラウザ承認のAIは共有メモを読むだけ＋一時預かり送信のみ、接続キーのAIは読み書き"
@@ -345,6 +399,7 @@ if (cmd === "status") {
       a.id === id ? { id: a.id, read: nextRead, write: nextWrite } : { id: a.id, read: a.read, write: a.write },
     );
     await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
       agents: patchAgents,
       knownSections: [...known],
     });
@@ -356,26 +411,27 @@ if (cmd === "status") {
     const st = await callSetup("/setup/status?lite=1");
     console.log("最初から拒否:", (st.builtinBlockLabels || []).join("、"));
     console.log("追加語句:", (st.extraBlockLiterals || []).join(", ") || "（なし）");
-    console.log(
-      "追加正規表現:",
-      (st.extraBlockPatterns || []).map((p) => p.pattern).join(", ") || "（なし）",
-    );
+    if (Array.isArray(st.extraBlockPatterns) && st.extraBlockPatterns.length > 0) {
+      console.log(`旧設定のカスタム正規表現: ${st.extraBlockPatterns.length} 件（v2では廃止）`);
+    }
   } else if (sub === "add") {
     const isRegex = takeBool(args, "--regex");
+    if (isRegex) {
+      console.error("エラー: カスタム正規表現（--regex）は設定schema v2で廃止されました。リテラル語句のみ追加できます。");
+      process.exit(1);
+    }
     const word = args.join(" ").trim();
     if (!word) {
-      console.error("使い方: npm run admin -- block add <語句> [--regex]");
+      console.error("使い方: npm run admin -- block add <語句>");
       process.exit(1);
     }
     const st = await callSetup("/setup/status?lite=1");
-    if (isRegex) {
-      const next = [...(st.extraBlockPatterns || []), { label: "カスタム正規表現", pattern: word }];
-      await callSetup("/setup/config?lite=1", "POST", { extraBlockPatterns: next });
-    } else {
-      const next = [...new Set([...(st.extraBlockLiterals || []), word])];
-      await callSetup("/setup/config?lite=1", "POST", { extraBlockLiterals: next });
-    }
-    console.log(`拒否語句を追加しました: ${word}${isRegex ? " (正規表現)" : ""}`);
+    const next = [...new Set([...(st.extraBlockLiterals || []), word])];
+    await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      extraBlockLiterals: next,
+    });
+    console.log(`拒否語句を追加しました: ${word}`);
   } else if (sub === "remove") {
     const word = args.join(" ").trim();
     if (!word) {
@@ -384,10 +440,9 @@ if (cmd === "status") {
     }
     const st = await callSetup("/setup/status?lite=1");
     const nextLit = (st.extraBlockLiterals || []).filter((x) => x !== word);
-    const nextPat = (st.extraBlockPatterns || []).filter((p) => p.pattern !== word);
     await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
       extraBlockLiterals: nextLit,
-      extraBlockPatterns: nextPat,
     });
     console.log(`拒否語句を削除しました: ${word}`);
   } else if (sub === "test") {
@@ -533,11 +588,20 @@ if (cmd === "status") {
       console.error("使い方: npm run admin -- rules set <テキストファイルパス>");
       process.exit(1);
     }
-    const rulesText = readFileSync(filePath, "utf8");
-    await callSetup("/setup/config?lite=1", "POST", { rulesText });
-    console.log("共通ルールを更新しました。");
+    const rawRules = readFileSync(filePath, "utf8");
+    const rulesText = rawRules.trim().length === 0 ? null : rawRules;
+    const st = await callSetup("/setup/status?lite=1");
+    await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      rulesText,
+    });
+    console.log(rulesText === null ? "空欄のため標準ルールに戻しました。" : "共通ルールを更新しました。");
   } else if (sub === "reset") {
-    await callSetup("/setup/config?lite=1", "POST", { rulesText: null });
+    const st = await callSetup("/setup/status?lite=1");
+    await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      rulesText: null,
+    });
     console.log("標準ルールに戻しました。");
   } else {
     console.error(`不明な rules サブコマンドです: ${sub ?? ""}`);
@@ -576,7 +640,11 @@ if (cmd === "status") {
       keepEntries: kpOpt !== undefined ? Number(kpOpt) : st.archive.keepEntries,
     };
     const maxEntryChars = mcOpt !== undefined ? Number(mcOpt) : st.maxEntryChars;
-    const updated = await callSetup("/setup/config?lite=1", "POST", { archive, maxEntryChars });
+    const updated = await callSetup("/setup/config?lite=1", "POST", {
+      expectedConfigVersion: versionOf(st),
+      archive,
+      maxEntryChars,
+    });
     console.log(
       `上限を更新しました: thresholdBytes=${updated.archive.thresholdBytes} maxEntries=${updated.archive.maxEntries} keepEntries=${updated.archive.keepEntries} maxEntryChars=${updated.maxEntryChars}`,
     );

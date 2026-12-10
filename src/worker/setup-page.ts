@@ -79,6 +79,8 @@ table.matrix th{background:#f7f7f7;vertical-align:top}
 table.matrix select{width:auto;min-width:128px}
 .msg{margin:0 0 16px;padding:12px 16px;border-radius:8px;background:#e6f4ec;border:1px solid var(--ok)}
 .msg.err{background:#fdecec;border-color:var(--error)}
+.conflict-bar{margin:0 0 16px;padding:12px 16px;border-radius:8px;background:#fdecec;border:1px solid var(--error);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.conflict-bar[hidden]{display:none}
 .muted{color:var(--gray)}
 .row-flex{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .row-between{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 12px}
@@ -108,6 +110,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <header class="top"><div class="top-in"><span class="wordmark">ctxbase</span><div class="top-right"><span id="save-state" class="save-pill" hidden aria-live="polite"></span><span id="top-actions"></span></div></div></header>
 <main>
 <div id="msg" class="msg" hidden role="status"></div>
+<div id="conflict-bar" class="conflict-bar" hidden role="alert"></div>
 
 <section id="boot-loading" class="card" aria-live="polite"${authed ? "" : " hidden"}>
 <div class="busy-line"><span class="spin" aria-hidden="true"></span><span>状態を読み込んでいます…</span></div>
@@ -217,6 +220,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 "use strict";
 var INITIAL_AUTHED = ${authed ? "true" : "false"};
 var S = null;
+var currentConfigVersion = null;
 var W = {
   step: 1,
   selected: {},
@@ -253,6 +257,42 @@ function busyLine(text) {
 }
 function showMsg(text, isErr) { var m = $("msg"); m.textContent = text; m.className = isErr ? "msg err" : "msg"; m.hidden = false; window.scrollTo(0, 0); }
 function hideMsg() { $("msg").hidden = true; }
+function hideConflictBanner() { var cb = $("conflict-bar"); if (cb) { cb.hidden = true; cb.textContent = ""; } }
+function isConfigConflict(r) { return !!(r && r.status === 409 && r.json && r.json.error === "config_conflict"); }
+function showConflictBanner(message) {
+  var cb = $("conflict-bar");
+  if (!cb) return;
+  cb.textContent = "";
+  cb.appendChild(el("span", null, message || "別の画面またはCLIで設定が変わりました。古い内容は保存していません。"));
+  var btn = el("button", "btn-sub", "最新の設定を読み直す");
+  btn.id = "conflict-reload";
+  btn.type = "button";
+  btn.addEventListener("click", function () {
+    withBusy(btn, "読み込み中…", function () {
+      return loadStatus(false).then(function (loaded) {
+        if (!loaded) return;
+        hideConflictBanner();
+        hideMsg();
+        showMsg("最新の設定を読み込みました。");
+        if (!$("admin").hidden) renderAllAdminSections();
+        else if (!$("wizard").hidden) gotoStep(W.step || 1);
+      });
+    });
+  });
+  cb.appendChild(btn);
+  cb.hidden = false;
+  window.scrollTo(0, 0);
+}
+function handleConfigFailure(r, fallback, errEl, inputEl) {
+  var text = errText(r, fallback);
+  if (isConfigConflict(r)) {
+    if (errEl) setFieldError(errEl, inputEl, text);
+    showConflictBanner(text);
+    return;
+  }
+  if (errEl) setFieldError(errEl, inputEl, text);
+  else showMsg(text, true);
+}
 function errText(r, fallback) { return (r && r.json && (r.json.message || r.json.error)) || fallback; }
 function setFieldError(errEl, inputEl, text) {
   if (!errEl) return;
@@ -364,6 +404,24 @@ function api(path, body) {
     return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, json: j }; });
   });
 }
+function apiConfig(path, bodyOrFn) {
+  // Always read the single latest currentConfigVersion at execution time,
+  // never capturing a stale version when the request was enqueued.
+  var raw = typeof bodyOrFn === "function" ? bodyOrFn() : bodyOrFn;
+  var payload = {};
+  if (raw && typeof raw === "object") {
+    Object.keys(raw).forEach(function (k) { payload[k] = raw[k]; });
+  }
+  payload.expectedConfigVersion = currentConfigVersion;
+  return api(path, payload);
+}
+function runAfterQueue(fn) {
+  var next = W.pendingSave.catch(function () { return false; }).then(function () {
+    return fn();
+  });
+  W.pendingSave = next.then(function () { return true; }, function () { return false; });
+  return next;
+}
 function ensureSectionEntries(target) {
   if (!target) return;
   if (!Array.isArray(target.sections)) target.sections = [];
@@ -404,6 +462,9 @@ function mergeStatus(j) {
     mergePreview(j.preview);
     return S;
   }
+  if (Object.prototype.hasOwnProperty.call(j, "configVersion")) {
+    currentConfigVersion = j.configVersion;
+  }
   if (!j.lite) {
     S = j;
     S.lite = false;
@@ -421,7 +482,13 @@ function mergeStatus(j) {
   var prevById = {};
   (S.agents || []).forEach(function (a) { prevById[a.id] = a; });
   S.version = j.version;
+  if (Object.prototype.hasOwnProperty.call(j, "configVersion")) S.configVersion = j.configVersion;
+  if (j.configState !== undefined) S.configState = j.configState;
+  if (j.schemaVersion !== undefined) S.schemaVersion = j.schemaVersion;
+  if (j.migrationRequired !== undefined) S.migrationRequired = j.migrationRequired;
+  if (j.onboarding !== undefined) S.onboarding = j.onboarding;
   S.onboardingCompleted = j.onboardingCompleted;
+  if (j.ownerSessionEpoch !== undefined) S.ownerSessionEpoch = j.ownerSessionEpoch;
   S.agents = (j.agents || []).map(function (a) {
     var prev = prevById[a.id];
     return {
@@ -444,6 +511,7 @@ function mergeStatus(j) {
   if (j.maxEntryChars !== undefined) S.maxEntryChars = j.maxEntryChars;
   S.rulesText = j.rulesText;
   if (j.extraBlockPatterns) S.extraBlockPatterns = j.extraBlockPatterns;
+  else delete S.extraBlockPatterns;
   if (j.extraBlockLiterals) S.extraBlockLiterals = j.extraBlockLiterals;
   if (j.builtinBlockLabels) S.builtinBlockLabels = j.builtinBlockLabels;
   if (j.defaultRules !== undefined) S.defaultRules = j.defaultRules;
@@ -458,7 +526,20 @@ function loadStatus(mode) {
   else if (mode === true) url = "/setup/status?lite=1";
   else if (typeof mode === "string" && mode.indexOf("preview:") === 0) url = "/setup/status?preview=" + encodeURIComponent(mode.slice(8));
   return fetch(url).then(function (r) {
-    if (r.status === 401) { S = null; renderBoot(); return null; }
+    if (r.status === 401) { S = null; currentConfigVersion = null; renderBoot(); return null; }
+    if (r.status === 503) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        $("boot-loading").hidden = true;
+        showMsg((j && (j.message || j.error)) || "設定に問題があるため管理操作を一時停止しています。オーナートークンで診断を確認してください。", true);
+        return null;
+      });
+    }
+    if (!r.ok) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        showMsg((j && (j.message || j.error)) || "サーバーの状態を読み込めませんでした。", true);
+        return null;
+      });
+    }
     return r.json().then(function (j) { return mergeStatus(j); });
   });
 }
@@ -487,6 +568,10 @@ $("login-form").addEventListener("submit", function (ev) {
   $("login-err").hidden = true;
   withBusy(b, "開いています…", function () {
     return api("/setup/login?boot=1", { token: tok }).then(function (r) {
+      if (r.status === 503) {
+        showMsg(errText(r, "設定に問題があるため開けません。オーナートークンで診断を確認してください。"), true);
+        return;
+      }
       if (r.status !== 200 || !r.json) {
         $("login-err").hidden = false;
         return;
@@ -516,7 +601,7 @@ function renderTopActions() {
   b.addEventListener("click", function () {
     withBusy(b, "サインアウト中…", function () {
       return fetch("/setup/logout", { method: "POST" }).then(function () {
-        S = null; hideMsg(); renderBoot();
+        S = null; currentConfigVersion = null; hideConflictBanner(); hideMsg(); renderBoot();
       });
     });
   });
@@ -643,12 +728,15 @@ $("custom-add").addEventListener("click", function () {
   var id = $("custom-id").value.trim(); var label = $("custom-label").value.trim(); var kind = $("custom-kind").value;
   if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) { showMsg("識別名は英小文字・数字・ハイフンで入力してください（例: cursor）。", true); return; }
   withBusy($("custom-add"), "追加中…", function () {
-    var item = { id: id, authKind: kind };
-    if (label) item.label = label;
-    return api("/setup/agents?lite=1", { add: item }).then(function (r) {
-      if (r.status !== 200) { showMsg((r.json && r.json.error) || "追加できませんでした。", true); return; }
-      W.selected[id] = true;
-      mergeStatus(r.json); $("custom-id").value = ""; $("custom-label").value = ""; renderStep1(); showMsg((label || id) + " を追加しました。");
+    return runAfterQueue(function () {
+      var item = { id: id, authKind: kind };
+      if (label) item.label = label;
+      return apiConfig("/setup/agents?lite=1", { add: item }).then(function (r) {
+        if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。"); return; }
+        hideConflictBanner();
+        W.selected[id] = true;
+        mergeStatus(r.json); $("custom-id").value = ""; $("custom-label").value = ""; renderStep1(); showMsg((label || id) + " を追加しました。");
+      });
     });
   });
 });
@@ -693,11 +781,12 @@ $("to-step2").addEventListener("click", function () {
     var reqBody = {};
     if (removals.length > 0) reqBody.remove = removals;
     if (targets.length > 0) reqBody.add = targets.map(function (a) { return { id: a.id, label: a.label, authKind: a.authKind }; });
-    return api("/setup/agents?lite=1", reqBody).then(function (r) {
+    return apiConfig("/setup/agents?lite=1", reqBody).then(function (r) {
       if (r.status !== 200 || !r.json) {
-        showMsg((r.json && r.json.error) || "AIの登録を保存できませんでした。もう一度お試しください。", true);
+        handleConfigFailure(r, "AIの登録を保存できませんでした。もう一度お試しください。");
         return false;
       }
+      hideConflictBanner();
       mergeStatus(r.json);
       if (W.step === 2) updateBadges();
       return true;
@@ -779,16 +868,17 @@ function issueToken(a, slot, triggerBtn) {
   var guide = bearerGuideFor(a);
   var issued = false;
   return withBusy(triggerBtn, "発行中…", function () {
-    return W.pendingSave.catch(function () {}).then(function () {
+    return runAfterQueue(function () {
       var rnd = new Uint8Array(32); crypto.getRandomValues(rnd);
       var b64 = btoa(String.fromCharCode.apply(null, rnd)).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
       var token = "ctxb_" + a.id + "_" + b64;
       return crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)).then(function (buf) {
         var hex = Array.prototype.map.call(new Uint8Array(buf), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
-        return api("/setup/token-hash?lite=1", { agentId: a.id, tokenSha256: hex }).then(function (r) {
-          if (r.status !== 200) { showMsg((r.json && r.json.error) || "接続キーの登録に失敗しました。", true); return; }
+        return apiConfig("/setup/token-hash?lite=1", { agentId: a.id, tokenSha256: hex }).then(function (r) {
+          if (r.status !== 200 || !r.json) { handleConfigFailure(r, "接続キーの登録に失敗しました。"); return; }
+          hideConflictBanner();
           issued = true;
-          if (r.json) mergeStatus(r.json);
+          mergeStatus(r.json);
           slot.textContent = "";
           slot.style.marginTop = "10px";
           slot.appendChild(el("p", "kv", guide.lead));
@@ -992,11 +1082,12 @@ $("to-step4").addEventListener("click", function () {
   initSections();
   gotoStep(4);
   queueSave(function () {
-    return api("/setup/config?lite=1", body).then(function (r) {
+    return apiConfig("/setup/config?lite=1", body).then(function (r) {
       if (r.status !== 200 || !r.json) {
-        showMsg((r.json && r.json.error) || "共有の範囲を保存できませんでした。", true);
+        handleConfigFailure(r, "共有の範囲を保存できませんでした。");
         return false;
       }
+      hideConflictBanner();
       mergeStatus(r.json);
       return true;
     });
@@ -1092,9 +1183,10 @@ function finishWizard(btn) {
   var other = btn === $("finish") ? $("skip-finish") : $("finish");
   if (other) other.disabled = true;
   withBusy(btn, "完了しています…", function () {
-    return W.pendingSave.catch(function () {}).then(function () {
-      return api("/setup/config?lite=1", { onboardingCompleted: true }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "完了処理に失敗しました。", true); return; }
+    return runAfterQueue(function () {
+      return apiConfig("/setup/config?lite=1", { onboardingCompleted: true }).then(function (r) {
+        if (r.status !== 200 || !r.json) { handleConfigFailure(r, "完了処理に失敗しました。"); return; }
+        hideConflictBanner();
         mergeStatus(r.json);
         hideMsg();
         showMsg("セットアップが完了しました。これからの記録や過去ログの保管は自動で進むため、普段はこの画面を開く必要はありません。");
@@ -1206,9 +1298,12 @@ function renderAdminAgents() {
     rv.addEventListener("click", function () {
       if (!window.confirm(agentLabel(a) + " の接続を無効にしますか？発行済みのキーや承認はすぐ使えなくなります。これまでの記録は消えません。")) return;
       withBusy(rv, "無効化中…", function () {
-        return api("/setup/revoke?lite=1", { agentId: a.id }).then(function (r) {
-          if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "接続を無効にできませんでした。", true); return; }
-          mergeStatus(r.json); showMsg(agentLabel(a) + " の接続を無効にしました。"); renderAllAdminSections();
+        return runAfterQueue(function () {
+          return apiConfig("/setup/revoke?lite=1", { agentId: a.id }).then(function (r) {
+            if (r.status !== 200 || !r.json) { handleConfigFailure(r, "接続を無効にできませんでした。"); return; }
+            hideConflictBanner();
+            mergeStatus(r.json); showMsg(agentLabel(a) + " の接続を無効にしました。"); renderAllAdminSections();
+          });
         });
       });
     });
@@ -1217,9 +1312,12 @@ function renderAdminAgents() {
     del.addEventListener("click", function () {
       if (!window.confirm(agentLabel(a) + " を一覧から削除しますか？これまでの記録はそのまま残ります。")) return;
       withBusy(del, "削除中…", function () {
-        return api("/setup/agents?lite=1", { remove: a.id }).then(function (r) {
-          if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "削除できませんでした。", true); return; }
-          mergeStatus(r.json); showMsg(agentLabel(a) + " を一覧から削除しました。"); renderAllAdminSections();
+        return runAfterQueue(function () {
+          return apiConfig("/setup/agents?lite=1", { remove: a.id }).then(function (r) {
+            if (r.status !== 200 || !r.json) { handleConfigFailure(r, "削除できませんでした。"); return; }
+            hideConflictBanner();
+            mergeStatus(r.json); showMsg(agentLabel(a) + " を一覧から削除しました。"); renderAllAdminSections();
+          });
         });
       });
     });
@@ -1242,11 +1340,14 @@ function renderAdminAgents() {
     var label = labelIn.value.trim();
     if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) { showMsg("識別名は英小文字・数字・ハイフンで入力してください（例: cursor）。", true); return; }
     withBusy(addBtn, "追加中…", function () {
-      var item = { id: id, authKind: kindSel.value };
-      if (label) item.label = label;
-      return api("/setup/agents?lite=1", { add: item }).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "追加できませんでした。", true); return; }
-        mergeStatus(r.json); showMsg((label || id) + " を追加しました。"); renderAllAdminSections();
+      return runAfterQueue(function () {
+        var item = { id: id, authKind: kindSel.value };
+        if (label) item.label = label;
+        return apiConfig("/setup/agents?lite=1", { add: item }).then(function (r) {
+          if (r.status !== 200 || !r.json) { handleConfigFailure(r, "追加できませんでした。"); return; }
+          hideConflictBanner();
+          mergeStatus(r.json); showMsg((label || id) + " を追加しました。"); renderAllAdminSections();
+        });
       });
     });
   });
@@ -1283,9 +1384,12 @@ function renderAdminMatrix() {
   var save = el("button", hasPendingProposal ? "btn-sub" : "btn-primary", "共有の範囲を保存"); save.type = "button";
   save.addEventListener("click", function () {
     withBusy(save, "保存中…", function () {
-      return api("/setup/config?lite=1", adminMatrix.collect()).then(function (r) {
-        if (r.status !== 200 || !r.json) { showMsg((r.json && r.json.error) || "保存できませんでした。", true); return; }
-        mergeStatus(r.json); showMsg("共有の範囲を保存しました。"); renderAllAdminSections();
+      return runAfterQueue(function () {
+        return apiConfig("/setup/config?lite=1", function () { return adminMatrix.collect(); }).then(function (r) {
+          if (r.status !== 200 || !r.json) { handleConfigFailure(r, "保存できませんでした。"); return; }
+          hideConflictBanner();
+          mergeStatus(r.json); showMsg("共有の範囲を保存しました。"); renderAllAdminSections();
+        });
       });
     });
   });
@@ -1582,56 +1686,50 @@ function renderAdminHeader() {
 function postConfigThen(btn, busyText, body, msg, errEl, inputEl) {
   if (errEl) setFieldError(errEl, inputEl, "");
   return withBusy(btn, busyText || "保存中…", function () {
-    return api("/setup/config?lite=1", body).then(function (r) {
-      if (r.status !== 200 || !r.json) {
-        var text = errText(r, "保存できませんでした。");
-        if (errEl) setFieldError(errEl, inputEl, text);
-        else showMsg(text, true);
-        return;
-      }
-      mergeStatus(r.json); if (msg) showMsg(msg); renderAllAdminSections();
+    return runAfterQueue(function () {
+      return apiConfig("/setup/config?lite=1", body).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          handleConfigFailure(r, "保存できませんでした。", errEl, inputEl);
+          return;
+        }
+        hideConflictBanner();
+        mergeStatus(r.json); if (msg) showMsg(msg); renderAllAdminSections();
+      });
     });
   });
 }
 function renderAdminBlock() {
   var c = $("adm-block"); var keepOpen = wasFoldOpen(c); c.textContent = "";
   var det = el("details", "fold"); det.open = keepOpen;
-  var customCount = (S.extraBlockLiterals || []).length + (S.extraBlockPatterns || []).length;
+  var literals = S.extraBlockLiterals || [];
+  var legacyPatterns = S.extraBlockPatterns || [];
+  var customCount = literals.length + legacyPatterns.length;
   det.appendChild(el("summary", null, "保存を拒否する語句（追加 " + customCount + " 件）"));
   var body = el("div", "fold-in");
   body.appendChild(el("p", "kv", "最初から自動で拒否される項目: " + (S.builtinBlockLabels || []).join("、")));
-  function wordRow(item, isRegex, idx) {
-    var display = isRegex && typeof item === "object" && item !== null ? item.pattern : String(item);
-    var customLabel = isRegex && typeof item === "object" && item !== null && typeof item.label === "string" && item.label && item.label !== "カスタム正規表現" ? item.label : "";
+  literals.forEach(function (w, i) {
     var row = el("div", "row-flex"); row.style.marginBottom = "6px";
-    row.appendChild(el("code", null, display));
-    if (isRegex) row.appendChild(el("span", "tag", customLabel ? "正規表現: " + customLabel : "正規表現"));
+    row.appendChild(el("code", null, String(w)));
     var del = el("button", "btn-quiet", "削除"); del.type = "button";
     del.addEventListener("click", function () {
-      var patch = {};
-      if (isRegex) {
-        patch.extraBlockPatterns = (S.extraBlockPatterns || []).filter(function (_, i) { return i !== idx; });
-      } else {
-        patch.extraBlockLiterals = (S.extraBlockLiterals || []).filter(function (_, i) { return i !== idx; });
-      }
+      var patch = { extraBlockLiterals: (S.extraBlockLiterals || []).filter(function (_, idx) { return idx !== i; }) };
       postConfigThen(del, "削除中…", patch, "拒否語句を削除しました。");
     });
-    row.appendChild(del); return row;
+    row.appendChild(del);
+    body.appendChild(row);
+  });
+  if (legacyPatterns.length > 0) {
+    body.appendChild(el("p", "muted", "旧設定のカスタム正規表現（" + legacyPatterns.length + " 件）は読み取り専用です。v2 移行時に無効化を確認します。"));
   }
-  (S.extraBlockLiterals || []).forEach(function (w, i) { body.appendChild(wordRow(w, false, i)); });
-  (S.extraBlockPatterns || []).forEach(function (w, i) { body.appendChild(wordRow(w, true, i)); });
   var row = el("div", "row-flex"); row.style.marginTop = "10px";
   var input = document.createElement("input"); input.type = "text"; input.placeholder = "残したくない社名や案件名"; input.setAttribute("aria-label", "拒否したい語句"); input.style.maxWidth = "280px";
-  var rxLab = el("label", "chk-inline"); var rx = document.createElement("input"); rx.type = "checkbox"; rxLab.appendChild(rx); rxLab.appendChild(document.createTextNode("正規表現で指定する"));
   var add = el("button", "btn-sub", "追加する"); add.type = "button";
   add.addEventListener("click", function () {
     var v = input.value.trim(); if (!v) return;
-    var patch = {};
-    if (rx.checked) patch.extraBlockPatterns = (S.extraBlockPatterns || []).concat([{ label: "カスタム正規表現", pattern: v }]);
-    else patch.extraBlockLiterals = (S.extraBlockLiterals || []).concat([v]);
+    var patch = { extraBlockLiterals: (S.extraBlockLiterals || []).concat([v]) };
     postConfigThen(add, "追加中…", patch, "拒否語句を追加しました。");
   });
-  row.appendChild(input); row.appendChild(rxLab); row.appendChild(add); body.appendChild(row);
+  row.appendChild(input); row.appendChild(add); body.appendChild(row);
   var trow = el("div", "row-flex"); trow.style.marginTop = "14px";
   var tinput = document.createElement("input"); tinput.type = "text"; tinput.placeholder = "判定したい文章を入力"; tinput.setAttribute("aria-label", "判定したい文章"); tinput.style.maxWidth = "280px";
   var tbtn = el("button", "btn-quiet", "判定する"); tbtn.type = "button";
@@ -1655,7 +1753,7 @@ function renderAdminRules() {
   var body = el("div", "fold-in");
   body.appendChild(el("p", "muted", "サーバーが必ず添える注意事項（変更不可）"));
   body.appendChild(el("pre", "entry", S.mandatoryRules || ""));
-  var lab = el("label", "fl", "追加・変更するルール（空欄なら標準ルールを配布）"); lab.htmlFor = "rules-ta"; lab.style.marginTop = "14px";
+  var lab = el("label", "fl", "追加・変更するルール（空欄なら標準ルールに戻ります）"); lab.htmlFor = "rules-ta"; lab.style.marginTop = "14px";
   body.appendChild(lab);
   var ta = document.createElement("textarea"); ta.id = "rules-ta"; ta.rows = 8; ta.value = S.rulesText || ""; ta.placeholder = S.defaultRules || "";
   body.appendChild(ta);
@@ -1664,7 +1762,14 @@ function renderAdminRules() {
   ta.addEventListener("input", function () { setFieldError(rulesErr, ta, ""); });
   var row = el("div", "row-flex"); row.style.marginTop = "10px";
   var save = el("button", "btn-sub", "ルールを保存"); save.type = "button";
-  save.addEventListener("click", function () { postConfigThen(save, "保存中…", { rulesText: ta.value }, "共通ルールを保存しました。", rulesErr, ta); });
+  save.addEventListener("click", function () {
+    var trimmed = ta.value.trim();
+    if (trimmed.length === 0) {
+      postConfigThen(save, "戻しています…", { rulesText: null }, "標準ルールに戻しました。", rulesErr, ta);
+      return;
+    }
+    postConfigThen(save, "保存中…", { rulesText: ta.value }, "共通ルールを保存しました。", rulesErr, ta);
+  });
   var reset = el("button", "btn-quiet", "標準ルールに戻す"); reset.type = "button";
   reset.addEventListener("click", function () { postConfigThen(reset, "戻しています…", { rulesText: null }, "標準ルールに戻しました。", rulesErr, ta); });
   row.appendChild(save); row.appendChild(reset); body.appendChild(row);

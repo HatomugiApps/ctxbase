@@ -87,17 +87,29 @@ async function seedAgentAndEntry(
   worker: Awaited<ReturnType<typeof unstable_dev>>,
   ownerHeaders: Record<string, string>,
 ): Promise<void> {
+  const stRes = await worker.fetch("/setup/status?lite=1", { headers: ownerHeaders });
+  assert.equal(stRes.status, 200);
+  const stJson = (await stRes.json()) as { configVersion: string | null };
+
   const addRes = await worker.fetch("/setup/agents", {
     method: "POST",
     headers: ownerHeaders,
-    body: JSON.stringify({ add: { id: "alice", label: "Alice" } }),
+    body: JSON.stringify({
+      expectedConfigVersion: stJson.configVersion,
+      add: { id: "alice", label: "Alice" },
+    }),
   });
   assert.equal(addRes.status, 200);
+  const addJson = (await addRes.json()) as { configVersion: string | null };
 
   const hashRes = await worker.fetch("/setup/token-hash", {
     method: "POST",
     headers: ownerHeaders,
-    body: JSON.stringify({ agentId: "alice", tokenSha256: await sha256Hex(ALICE_TOKEN) }),
+    body: JSON.stringify({
+      expectedConfigVersion: addJson.configVersion,
+      agentId: "alice",
+      tokenSha256: await sha256Hex(ALICE_TOKEN),
+    }),
   });
   assert.equal(hashRes.status, 200);
 

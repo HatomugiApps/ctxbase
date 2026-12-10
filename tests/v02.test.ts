@@ -15,11 +15,13 @@ const execFileAsync = promisify(execFile);
 import {
   InMemoryStorage,
   SYSTEM_CONFIG_KEY,
+  convertLegacyOrV1ConfigToV2,
   parseFile,
   renderFile,
   sha256Hex,
   type CtxbaseConfig,
   type StoragePort,
+  type SystemConfigV2,
 } from "../src/core/index.js";
 import { SectionAppender } from "../src/worker/append-do.js";
 import {
@@ -126,7 +128,7 @@ test("system config in R2 is structurally unreachable from the MCP tools", async
 
 // ---------- legacy fallback + migration ----------
 
-test("legacy CTXBASE_CONFIG is the fallback until the first GUI save writes _system/config.json", async () => {
+test("legacy CTXBASE_CONFIG is readable until migrated to v2; mutations require explicit migration", async () => {
   const storage = new InMemoryStorage();
   const legacy: CtxbaseConfig = {
     ownerTokenSha256: await sha256Hex("owner-token"),
@@ -143,14 +145,36 @@ test("legacy CTXBASE_CONFIG is the fallback until the first GUI save writes _sys
   assert.equal(init.status, 200);
   assert.equal(await storage.get(SYSTEM_CONFIG_KEY), null);
 
-  // First save migrates: _system/config.json now exists and wins.
-  const system = await provider.getSystem();
-  system.agents.push({ id: "carol", read: ["shared"], write: ["shared"] });
-  await provider.saveSystem(system);
-  const raw = await storage.get(SYSTEM_CONFIG_KEY);
-  assert.ok(raw !== null && raw.includes('"carol"'));
+  // Legacy config is read-only: direct mutation is blocked with 409 migration_required.
+  const blockedAdd = await worker.fetch(
+    new Request(`${ORIGIN}/setup/agents`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner-token", "content-type": "application/json" },
+      body: JSON.stringify({
+        expectedConfigVersion: null,
+        add: { id: "carol", authKind: "oauth" },
+      }),
+    }),
+  );
+  assert.equal(blockedAdd.status, 409);
+  assert.equal(((await blockedAdd.json()) as any).error, "migration_required");
 
-  // A fresh provider with NO legacy secret at all reads the migrated config.
+  // Pure conversion migrates legacy -> v2 cleanly; once stored as v2, a fresh provider works without legacy secret.
+  const converted = convertLegacyOrV1ConfigToV2(legacy as unknown as Record<string, unknown>, {
+    source: "legacy",
+    ownerTokenSha256: legacy.ownerTokenSha256,
+  });
+  assert.equal(converted.ok, true);
+  assert.ok(converted.config);
+  converted.config.agents.push({
+    id: "carol",
+    authKind: "oauth",
+    tokenEpoch: 0,
+    read: ["shared"],
+    write: ["shared"],
+  });
+  await storage.put(SYSTEM_CONFIG_KEY, JSON.stringify(converted.config));
+
   const provider2 = new StorageConfigProvider(storage, {
     ownerTokenHash: await sha256Hex("owner-token"),
   });
@@ -263,10 +287,11 @@ test("OAuth issues a refresh token; refresh rotates; epoch bump revokes both tok
   assert.equal(garbage.status, 400);
 
   // Revoke bob (epoch bump): the outstanding refresh AND access tokens die.
-  const system = await provider.getSystem();
-  const bob = system.agents.find((a) => a.id === "bob") as { tokenEpoch?: number };
-  bob.tokenEpoch = (bob.tokenEpoch ?? 0) + 1;
-  await provider.saveSystem(system);
+  const snap = await provider.getSnapshot();
+  const system = structuredClone(snap.systemV2 as SystemConfigV2);
+  const bob = system.agents.find((a) => a.id === "bob")!;
+  bob.tokenEpoch = bob.tokenEpoch + 1;
+  await provider.saveSystemV2(system, snap.version);
 
   const afterRevoke = await tokenRequest(worker, {
     grant_type: "refresh_token",
@@ -448,12 +473,12 @@ test("GUI: /setup inline script parses cleanly as JavaScript and matches CSP non
         `${label}: inline script #${idx} expected renderEntryCard definition + calls in wizard and admin`,
       );
       assert.ok(
-        script.body.includes('{ label: "カスタム正規表現", pattern: v }'),
-        `${label}: inline script #${idx} must send extraBlockPatterns as { label, pattern } objects`,
+        script.body.includes("expectedConfigVersion = currentConfigVersion"),
+        `${label}: inline script #${idx} must read currentConfigVersion at execution time for CAS saves`,
       );
       assert.ok(
-        !script.body.includes("extraBlockPatterns || []).concat([v])"),
-        `${label}: inline script #${idx} must not send string array for extraBlockPatterns`,
+        !script.body.includes("patch.extraBlockPatterns"),
+        `${label}: inline script #${idx} must not send deprecated extraBlockPatterns in v2`,
       );
       assert.ok(
         /function mergeStatus[\s\S]*?initSections\(\);/.test(script.body),
@@ -540,24 +565,31 @@ test("GUI: browser-issued Bearer token (hash only) connects; revoke kills it; ma
   const provider = new StaticConfigProvider(await baseConfig(), new InMemoryStorage());
   const worker = createWorker({ storage: new InMemoryStorage(), configProvider: provider, oauthSecret: OAUTH_SECRET });
 
+  const st0 = (await (await worker.fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: ownerHeaders() }))).json()) as any;
   // The GUI adds a bearer agent and registers only the token's hash.
   const add = await worker.fetch(
     new Request(`${ORIGIN}/setup/agents`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ add: { id: "newcli", authKind: "bearer" } }),
+      body: JSON.stringify({ expectedConfigVersion: st0.configVersion, add: { id: "newcli", authKind: "bearer" } }),
     }),
   );
   assert.equal(add.status, 200);
+  const addJson = (await add.json()) as any;
   const token = "ctxb_newcli_browser-generated-secret";
   const hashRes = await worker.fetch(
     new Request(`${ORIGIN}/setup/token-hash`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ agentId: "newcli", tokenSha256: await sha256Hex(token) }),
+      body: JSON.stringify({
+        expectedConfigVersion: addJson.configVersion,
+        agentId: "newcli",
+        tokenSha256: await sha256Hex(token),
+      }),
     }),
   );
   assert.equal(hashRes.status, 200);
+  const hashJson = (await hashRes.json()) as any;
   const init = await rpc(worker, "/mcp/newcli", 1, "initialize", {}, token);
   assert.equal(init.status, 200);
 
@@ -566,10 +598,14 @@ test("GUI: browser-issued Bearer token (hash only) connects; revoke kills it; ma
     new Request(`${ORIGIN}/setup/config`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ agents: [{ id: "bob", read: ["shared"], write: ["inbox"] }] }),
+      body: JSON.stringify({
+        expectedConfigVersion: hashJson.configVersion,
+        agents: [{ id: "bob", read: ["shared"], write: ["inbox"] }],
+      }),
     }),
   );
   assert.equal(cfg.status, 200);
+  const cfgJson = (await cfg.json()) as any;
   const bobWrite = await rpc(worker, "/mcp", 2, "tools/call",
     { name: "remember", arguments: { section: "shared", text: "書けないはず" } }, "bob-token");
   assert.equal(bobWrite.json.result.isError, true);
@@ -585,7 +621,7 @@ test("GUI: browser-issued Bearer token (hash only) connects; revoke kills it; ma
     new Request(`${ORIGIN}/setup/revoke`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ agentId: "newcli" }),
+      body: JSON.stringify({ expectedConfigVersion: cfgJson.configVersion, agentId: "newcli" }),
     }),
   );
   assert.equal(revoke.status, 200);
@@ -595,11 +631,12 @@ test("GUI: browser-issued Bearer token (hash only) connects; revoke kills it; ma
 
 test("GUI: a custom block word added in the GUI blocks remember and matches blocktest", async () => {
   const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const st0 = (await (await worker.fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: ownerHeaders() }))).json()) as any;
   const add = await worker.fetch(
     new Request(`${ORIGIN}/setup/config`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ extraBlockLiterals: ["社外秘ワードXYZ"] }),
+      body: JSON.stringify({ expectedConfigVersion: st0.configVersion, extraBlockLiterals: ["社外秘ワードXYZ"] }),
     }),
   );
   assert.equal(add.status, 200);
@@ -617,57 +654,38 @@ test("GUI: a custom block word added in the GUI blocks remember and matches bloc
   assert.equal(rem.json.result.isError, true);
 });
 
-test("GUI: extraBlockPatterns ({ label, pattern, flags? }) supports add, blocktest, remember block, delete, and rejects invalid shapes", async () => {
+test("GUI: v2 refuses custom regex (extraBlockPatterns) and supports literal add, blocktest, remember block, and delete", async () => {
   const worker = createWorker({ storage: new InMemoryStorage(), config: await baseConfig(), oauthSecret: OAUTH_SECRET });
+  const st0 = (await (await worker.fetch(new Request(`${ORIGIN}/setup/status?lite=1`, { headers: ownerHeaders() }))).json()) as any;
 
-  // String array (old broken UI shape) must be rejected with 400.
-  const badShape = await worker.fetch(
+  // Custom regexes are rejected in config schema v2 (spec §3.D, §3.J, §6.1).
+  const regexRes = await worker.fetch(
     new Request(`${ORIGIN}/setup/config?lite=1`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ extraBlockPatterns: ["CUST-\\d+"] }),
+      body: JSON.stringify({
+        expectedConfigVersion: st0.configVersion,
+        extraBlockPatterns: [{ label: "顧客コード", pattern: "CUST-[0-9]+" }],
+      }),
     }),
   );
-  assert.equal(badShape.status, 400);
+  assert.equal(regexRes.status, 400);
+  assert.equal(((await regexRes.json()) as any).error, "unsupported_custom_regex");
 
-  // Empty pattern or invalid regex must be rejected with 400.
-  const emptyPat = await worker.fetch(
-    new Request(`${ORIGIN}/setup/config?lite=1`, {
-      method: "POST",
-      headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ extraBlockPatterns: [{ label: "空", pattern: "" }] }),
-    }),
-  );
-  assert.equal(emptyPat.status, 400);
-
-  const badRegex = await worker.fetch(
-    new Request(`${ORIGIN}/setup/config?lite=1`, {
-      method: "POST",
-      headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ extraBlockPatterns: [{ label: "壊れた正規表現", pattern: "[unclosed" }] }),
-    }),
-  );
-  assert.equal(badRegex.status, 400);
-
-  // Valid { label, pattern, flags? } entries succeed and round-trip through status + blocktest + MCP remember.
+  // Literal phrases work end-to-end across status, blocktest, MCP remember, and deletion.
   const add = await worker.fetch(
     new Request(`${ORIGIN}/setup/config?lite=1`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
       body: JSON.stringify({
-        extraBlockPatterns: [
-          { label: "カスタム正規表現", pattern: "PRJ-[0-9]{3}" },
-          { label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" },
-        ],
+        expectedConfigVersion: st0.configVersion,
+        extraBlockLiterals: ["PRJ-456", "CUST-999"],
       }),
     }),
   );
   assert.equal(add.status, 200);
   const addJson = (await add.json()) as any;
-  assert.deepEqual(addJson.extraBlockPatterns, [
-    { label: "カスタム正規表現", pattern: "PRJ-[0-9]{3}" },
-    { label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" },
-  ]);
+  assert.deepEqual(addJson.extraBlockLiterals, ["PRJ-456", "CUST-999"]);
 
   const bt1 = await worker.fetch(
     new Request(`${ORIGIN}/setup/blocktest`, {
@@ -676,16 +694,7 @@ test("GUI: extraBlockPatterns ({ label, pattern, flags? }) supports add, blockte
       body: JSON.stringify({ text: "案件 PRJ-456 について" }),
     }),
   );
-  assert.equal(((await bt1.json()) as any).matched, "カスタム正規表現");
-
-  const bt2 = await worker.fetch(
-    new Request(`${ORIGIN}/setup/blocktest`, {
-      method: "POST",
-      headers: { ...ownerHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ text: "顧客 CUST-999 の情報" }),
-    }),
-  );
-  assert.equal(((await bt2.json()) as any).matched, "顧客コード");
+  assert.equal(((await bt1.json()) as any).matched, "カスタム禁止ワード");
 
   const blocked = await rpc(
     worker,
@@ -697,19 +706,19 @@ test("GUI: extraBlockPatterns ({ label, pattern, flags? }) supports add, blockte
   );
   assert.equal(blocked.json.result.isError, true);
 
-  // Removing the first pattern leaves the second intact and unblocks PRJ-456.
   const del = await worker.fetch(
     new Request(`${ORIGIN}/setup/config?lite=1`, {
       method: "POST",
       headers: { ...ownerHeaders(), "content-type": "application/json" },
       body: JSON.stringify({
-        extraBlockPatterns: [{ label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" }],
+        expectedConfigVersion: addJson.configVersion,
+        extraBlockLiterals: ["CUST-999"],
       }),
     }),
   );
   assert.equal(del.status, 200);
   const delJson = (await del.json()) as any;
-  assert.deepEqual(delJson.extraBlockPatterns, [{ label: "顧客コード", pattern: "cust-[0-9]+", flags: "i" }]);
+  assert.deepEqual(delJson.extraBlockLiterals, ["CUST-999"]);
 
   const btAfter = await worker.fetch(
     new Request(`${ORIGIN}/setup/blocktest`, {
@@ -1047,6 +1056,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
       method: "POST",
       headers: { cookie, "content-type": "application/json" },
       body: JSON.stringify({
+        expectedConfigVersion: null,
         add: [
           { id: "claude-web", label: "Claude", authKind: "oauth" },
           { id: "chatgpt", label: "ChatGPT", authKind: "oauth" },
@@ -1059,11 +1069,13 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.equal(batchRes.status, 200);
   const batchJson = (await batchRes.json()) as any;
   assert.equal(batchJson.lite, true);
+  assert.equal(batchJson.configState, "v2");
+  assert.ok(typeof batchJson.configVersion === "string" && batchJson.configVersion.length > 0);
   assert.deepEqual(
     batchJson.agents.map((a: any) => a.id),
     ["claude-web", "chatgpt", "claude-code", "gemini-cli"],
   );
-  assert.equal(ops.length, 3, `expected 3 R2 ops for batch add, got ${ops.length}: ${ops.join(", ")}`);
+  assert.equal(ops.length, 3, `expected 3 R2 ops for initial batch add, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
 
   // 3. Step 2 background poll GET /setup/status?lite=1 does 2 R2 reads and 0 spaces/* reads.
@@ -1073,13 +1085,14 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.equal(ops.length, 2, `expected 2 R2 ops for lite status poll, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")));
 
-  // 4. Combined remove + add in a single lite batch request (Step 1 back-and-uncheck consistency).
+  // 4. Combined remove + add in a single lite batch request saves previous healthy config to history and avoids spaces/* reads.
   ops.splice(0);
   const syncRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/agents?lite=1`, {
       method: "POST",
       headers: { cookie, "content-type": "application/json" },
       body: JSON.stringify({
+        expectedConfigVersion: batchJson.configVersion,
         remove: ["chatgpt", "gemini-cli"],
         add: [{ id: "cursor", label: "Cursor", authKind: "bearer" }],
       }),
@@ -1091,9 +1104,10 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
     syncJson.agents.map((a: any) => a.id),
     ["claude-web", "claude-code", "cursor"],
   );
-  assert.equal(ops.length, 3, `expected 3 R2 ops for combined remove+add, got ${ops.length}`);
+  assert.ok(ops.some((o: string) => o.startsWith("PUT _system/config-history/")), "updating existing config must save history");
+  assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
 
-  // 5. Step 4 single-section preview poll GET /setup/status?preview=shared does 1 R2 GET only.
+  // 5. Step 4 single-section preview poll GET /setup/status?preview=shared validates config state before reading spaces/shared.md.
   ops.splice(0);
   const previewRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/status?preview=shared`, { headers: { cookie } }),
@@ -1102,7 +1116,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const previewJson = (await previewRes.json()) as any;
   assert.equal(previewJson.preview.name, "shared");
   assert.equal(previewJson.preview.entryCount, 1);
-  assert.deepEqual(ops, ["GET spaces/shared.md"]);
+  assert.deepEqual(ops, ["GET_V _system/config.json", "GET spaces/shared.md"]);
 
   // 6. POST /setup/login?boot=1 returns session cookie + boot status in a single round trip.
   ops.splice(0);
