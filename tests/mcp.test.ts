@@ -135,9 +135,14 @@ test("OAuth flow: register -> owner-approved authorize -> token (PKCE) -> MCP ca
   authUrl.searchParams.set("resource", `${ORIGIN}/mcp/bob`);
   const form = await worker.fetch(new Request(authUrl));
   assert.equal(form.status, 200);
-  assert.ok((await form.text()).includes("bob"));
+  const formHtml = await form.text();
+  assert.ok(formHtml.includes("bob"));
+  const csrfMatch = /name="csrf_token" value="([^"]+)"/.exec(formHtml);
+  assert.ok(csrfMatch?.[1]);
+  const oauthCsrfCookie = (form.headers.get("set-cookie") ?? "").split(";")[0] as string;
 
   const approveBody = new URLSearchParams({
+    csrf_token: csrfMatch[1],
     client_id,
     redirect_uri: "https://client.example/callback",
     state: "st1",
@@ -148,7 +153,11 @@ test("OAuth flow: register -> owner-approved authorize -> token (PKCE) -> MCP ca
   const approve = await worker.fetch(
     new Request(`${ORIGIN}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: ORIGIN,
+        cookie: oauthCsrfCookie,
+      },
       body: approveBody.toString(),
       redirect: "manual",
     }),

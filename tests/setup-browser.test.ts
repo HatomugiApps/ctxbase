@@ -61,6 +61,13 @@ async function waitForCdpTarget(port: number, timeoutMs = 10_000): Promise<strin
   throw new Error("Timed out waiting for Chrome DevTools Protocol endpoint");
 }
 
+interface CapturedNetworkResponse {
+  url: string;
+  status: number;
+  headers: Record<string, string>;
+  fromDiskCache: boolean;
+}
+
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
   evaluate<T = unknown>(expr: string): Promise<T>;
@@ -69,6 +76,7 @@ interface CdpSession {
   pageErrors: string[];
   consoleErrors: string[];
   failedRequests: string[];
+  networkResponses: CapturedNetworkResponse[];
 }
 
 async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
@@ -101,6 +109,7 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   const failedRequests: string[] = [];
+  const networkResponses: CapturedNetworkResponse[] = [];
 
   const send = (method: string, params: Record<string, unknown> = {}) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -138,6 +147,22 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
       consoleErrors.push(args.map((a) => a.description ?? String(a.value ?? a.type ?? "")).join(" "));
     } else if (msg.method === "Network.loadingFailed" && !msg.params?.canceled) {
       failedRequests.push(String(msg.params?.errorText ?? "loadingFailed"));
+    } else if (msg.method === "Network.responseReceived") {
+      const resp = msg.params?.response as
+        | { url?: string; status?: number; headers?: Record<string, string>; fromDiskCache?: boolean }
+        | undefined;
+      if (resp?.url) {
+        const lowerHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(resp.headers ?? {})) {
+          lowerHeaders[k.toLowerCase()] = String(v);
+        }
+        networkResponses.push({
+          url: resp.url,
+          status: resp.status ?? 0,
+          headers: lowerHeaders,
+          fromDiskCache: Boolean(resp.fromDiskCache),
+        });
+      }
     }
   });
 
@@ -189,7 +214,7 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
     } catch {}
   }
 
-  return { send, evaluate, waitFor, close, pageErrors, consoleErrors, failedRequests };
+  return { send, evaluate, waitFor, close, pageErrors, consoleErrors, failedRequests, networkResponses };
 }
 
 test("real browser (Headless Chrome): /setup renders admin matrix on initial load and supports extraBlockLiterals display/add/blocktest/delete", async (t) => {
@@ -253,16 +278,18 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
       if (Array.isArray(v)) headers.set(k, v.join(", "));
       else if (typeof v === "string") headers.set(k, v);
     }
-    const request = new Request(`http://127.0.0.1${req.url ?? "/"}`, {
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
       method: req.method ?? "GET",
       headers,
       body: body.length > 0 ? body : undefined,
     });
     const response = await worker.fetch(request);
-    const resHeaders: Record<string, string> = {};
+    const resHeaders: Record<string, string | string[]> = {};
     response.headers.forEach((v, k) => {
-      resHeaders[k] = v;
+      if (k !== "set-cookie") resHeaders[k] = v;
     });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
     res.writeHead(response.status, resHeaders);
     res.end(Buffer.from(await response.arrayBuffer()));
   });
@@ -512,16 +539,18 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
       if (Array.isArray(v)) headers.set(k, v.join(", "));
       else if (typeof v === "string") headers.set(k, v);
     }
-    const request = new Request(`http://127.0.0.1${req.url ?? "/"}`, {
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
       method: req.method ?? "GET",
       headers,
       body: body.length > 0 ? body : undefined,
     });
     const response = await worker.fetch(request);
-    const resHeaders: Record<string, string> = {};
+    const resHeaders: Record<string, string | string[]> = {};
     response.headers.forEach((v, k) => {
-      resHeaders[k] = v;
+      if (k !== "set-cookie") resHeaders[k] = v;
     });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
     res.writeHead(response.status, resHeaders);
     res.end(Buffer.from(await response.arrayBuffer()));
   });
@@ -709,17 +738,19 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
       if (Array.isArray(v)) headers.set(k, v.join(", "));
       else if (typeof v === "string") headers.set(k, v);
     }
-    const request = new Request(`http://127.0.0.1${urlPath}`, {
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${urlPath}`, {
       method: req.method ?? "GET",
       headers,
       body: body.length > 0 ? body : undefined,
     });
     const response = await worker.fetch(request);
     if (response.status === 409) config409Count++;
-    const resHeaders: Record<string, string> = {};
+    const resHeaders: Record<string, string | string[]> = {};
     response.headers.forEach((v, k) => {
-      resHeaders[k] = v;
+      if (k !== "set-cookie") resHeaders[k] = v;
     });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
     res.writeHead(response.status, resHeaders);
     res.end(Buffer.from(await response.arrayBuffer()));
   });
@@ -893,16 +924,18 @@ test("real browser (Headless Chrome): /setup direct header save supports allowBl
       if (Array.isArray(v)) headers.set(k, v.join(", "));
       else if (typeof v === "string") headers.set(k, v);
     }
-    const request = new Request(`http://127.0.0.1${req.url ?? "/"}`, {
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
       method: req.method ?? "GET",
       headers,
       body: body.length > 0 ? body : undefined,
     });
     const response = await worker.fetch(request);
-    const resHeaders: Record<string, string> = {};
+    const resHeaders: Record<string, string | string[]> = {};
     response.headers.forEach((v, k) => {
-      resHeaders[k] = v;
+      if (k !== "set-cookie") resHeaders[k] = v;
     });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
     res.writeHead(response.status, resHeaders);
     res.end(Buffer.from(await response.arrayBuffer()));
   });
@@ -970,5 +1003,313 @@ test("real browser (Headless Chrome): /setup direct header save supports allowBl
   } finally {
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old cookie rejected, zero CSP violations, frame blocking, cross-origin form blocked, and no-store caching", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-i-owner-token";
+  await storage.put(
+    "_system/config.json",
+    JSON.stringify({
+      schemaVersion: 2,
+      onboarding: { status: "completed", completedAt: "2026-12-10T00:00:00.000Z" },
+      ownerSessionEpoch: 0,
+      agents: [
+        {
+          id: "bob",
+          label: "Bob Chat",
+          authKind: "oauth",
+          tokenEpoch: 0,
+          read: ["shared"],
+          write: ["shared", "inbox"],
+        },
+      ],
+      knownSections: ["shared", "inbox"],
+      archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
+      extraBlockLiterals: ["初期禁止語句"],
+      rulesText: null,
+      maxEntryChars: 4000,
+    }),
+  );
+  await storage.put("spaces/shared.md", renderFile("# shared\n\nブラウザ検証用の機密記憶", []));
+
+  const configProvider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-i-oauth-secret-1234567890",
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  // Second server on a different origin (different port) to test iframe blocking and cross-origin form CSRF
+  let ctxBase = "";
+  const evilServer: Server = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (u.pathname === "/frame-test") {
+      const target = u.searchParams.get("target") ?? "";
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><body><iframe id="f" src="${target.replace(/"/g, "&quot;")}"></iframe></body></html>`,
+      );
+      return;
+    }
+    if (u.pathname === "/csrf-form") {
+      const action = u.searchParams.get("action") ?? `${ctxBase}/setup/logout`;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><body>` +
+          `<form id="attack" method="POST" action="${action.replace(/"/g, "&quot;")}">` +
+          `<input type="hidden" name="token" value="${ownerToken}">` +
+          `<button type="submit">go</button>` +
+          `</form></body></html>`,
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => evilServer.listen(0, "127.0.0.1", resolve));
+  ctxBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const evilBase = `http://127.0.0.1:${(evilServer.address() as AddressInfo).port}`;
+
+  const browser = await launchHeadlessChrome(chromePath);
+  try {
+    // 1. Navigate to /setup, install securitypolicyviolation listener, login, logout, re-login
+    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
+    await browser.evaluate(`(() => {
+      window.__cspViolations = [];
+      document.addEventListener("securitypolicyviolation", (e) => {
+        window.__cspViolations.push(e.violatedDirective + ":" + e.blockedURI);
+      });
+    })()`);
+
+    // Login
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "admin screen visible after login");
+
+    // Verify zero CSP violations on /setup
+    const setupViolations = await browser.evaluate<string[]>(`window.__cspViolations`);
+    assert.deepEqual(setupViolations, [], `CSP violations on /setup: ${setupViolations.join(", ")}`);
+
+    // Logout via "サインアウト" button (uses X-Ctxbase-CSRF)
+    await browser.evaluate(`(() => {
+      const btn = [...document.querySelectorAll("#top-actions button")].find((b) => b.textContent.trim() === "サインアウト");
+      if (!btn) throw new Error("Sign out button missing");
+      btn.click();
+    })()`);
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "returned to unlock screen after logout");
+
+    // Re-login cleanly in the same page (using refreshed loginCsrfToken from logout response)
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "re-logged in cleanly after logout");
+
+    // Capture the active session cookie via CDP Network.getCookies before revoking
+    const cookiesBeforeRevoke = (await browser.send("Network.getCookies", { urls: [ctxBase] })) as {
+      cookies?: Array<{ name: string; value: string; httpOnly: boolean; sameSite?: string }>;
+    };
+    const oldSessionCookie = cookiesBeforeRevoke.cookies?.find((c) => c.name === "ctxbase_owner_session");
+    assert.ok(oldSessionCookie && oldSessionCookie.value.startsWith("ctxs2."), "session cookie must be ctxs2");
+    assert.equal(oldSessionCookie.httpOnly, true);
+    assert.equal(oldSessionCookie.sameSite, "Lax");
+
+    // 2. Visit /oauth/authorize while signed in -> zero CSP violations, DADS rendered, explicit consent still shown
+    const oauthUrl =
+      `${ctxBase}/oauth/authorize?` +
+      new URLSearchParams({
+        response_type: "code",
+        client_id: "browser-oauth-client",
+        redirect_uri: "http://127.0.0.1:19999/callback",
+        state: "st-browser",
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        code_challenge_method: "S256",
+        resource: `${ctxBase}/mcp/bob`,
+      }).toString();
+    await browser.send("Page.navigate", { url: oauthUrl });
+    await browser.waitFor(`document.querySelector('form[action="/oauth/authorize"] button[type="submit"]') !== null`, "OAuth consent screen rendered");
+    const oauthCheck = await browser.evaluate<{ hasSubmit: boolean; signedIn: boolean; hasCsrf: boolean }>(`(() => ({
+      hasSubmit: Boolean(document.querySelector('button[type="submit"]')),
+      signedIn: document.body.textContent.includes("サインイン済み"),
+      hasCsrf: Boolean(document.querySelector('input[name="csrf_token"]')?.value),
+    }))()`);
+    assert.equal(oauthCheck.hasSubmit, true);
+    assert.equal(oauthCheck.signedIn, true);
+    assert.equal(oauthCheck.hasCsrf, true);
+
+    // 3. Return to /setup and execute "すべてのブラウザをサインアウト" (POST /setup/session/revoke-all)
+    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "admin screen ready for revoke-all");
+    await browser.evaluate(`(() => {
+      window.confirm = () => true;
+      const det = document.querySelector("#adm-sessions details.fold");
+      det.open = true;
+      document.getElementById("revoke-all-sessions").click();
+    })()`);
+    await browser.waitFor(
+      `!document.getElementById("unlock").hidden && document.getElementById("msg").textContent.includes("すべてのブラウザをサインアウトしました")`,
+      "revoke-all returned browser to unlock screen",
+    );
+
+    // Verify the previously captured old session cookie can NO LONGER authenticate /setup or /setup/status
+    await browser.send("Network.setCookie", {
+      name: "ctxbase_owner_session",
+      value: oldSessionCookie.value,
+      url: ctxBase,
+      path: "/",
+      httpOnly: true,
+    });
+    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "old cookie cannot auto-login to /setup");
+    const directOldStatus = await fetch(`${ctxBase}/setup/status?preview=shared`, {
+      headers: { cookie: `ctxbase_owner_session=${oldSessionCookie.value}` },
+    });
+    assert.equal(directOldStatus.status, 401);
+    assert.equal(((await directOldStatus.json()) as { error: string }).error, "session_expired");
+
+    // Re-login cleanly so we have an active session for the cross-origin form attack test
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "logged in before cross-origin checks");
+
+    // Verify all sensitive responses captured so far carry Cache-Control: no-store and were NEVER served from disk cache
+    const sensitiveResponses = browser.networkResponses.filter(
+      (r) =>
+        r.url.startsWith(`${ctxBase}/setup`) ||
+        r.url.startsWith(`${ctxBase}/oauth/authorize`),
+    );
+    assert.ok(sensitiveResponses.length >= 4, `expected >= 4 sensitive responses, got ${sensitiveResponses.length}`);
+    for (const r of sensitiveResponses) {
+      assert.equal(r.headers["cache-control"], "no-store", `no-store missing on ${r.url}`);
+      assert.equal(r.headers["x-frame-options"], "DENY", `X-Frame-Options missing on ${r.url}`);
+      assert.equal(r.headers["referrer-policy"], "no-referrer", `Referrer-Policy missing on ${r.url}`);
+      assert.equal(r.headers["x-content-type-options"], "nosniff", `X-Content-Type-Options missing on ${r.url}`);
+      assert.equal(r.fromDiskCache, false, `sensitive response must not be served from disk cache: ${r.url}`);
+    }
+
+    // Assert zero runtime/console/network errors across all legitimate /setup & /oauth flows
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+
+    // 4. Cross-origin <form method="POST"> from evilBase -> /setup/logout and /setup/login MUST be blocked!
+    const responsesBeforeAttack = browser.networkResponses.length;
+    await browser.send("Page.navigate", {
+      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/logout`)}`,
+    });
+    await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil form loaded");
+    await browser.evaluate(`document.getElementById("attack").submit()`);
+    await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/logout`)})`, "cross-origin form navigated");
+    const logoutAttackResp = browser.networkResponses
+      .slice(responsesBeforeAttack)
+      .find((r) => r.url === `${ctxBase}/setup/logout`);
+    assert.ok(logoutAttackResp, "expected captured response for cross-origin POST /setup/logout");
+    assert.ok(
+      logoutAttackResp.status === 401 || logoutAttackResp.status === 403,
+      `cross-origin form POST /setup/logout must be 401 or 403, got ${logoutAttackResp.status}`,
+    );
+
+    // Cross-origin form POST /setup/login MUST be 403 origin_mismatch
+    const responsesBeforeLoginAttack = browser.networkResponses.length;
+    await browser.send("Page.navigate", {
+      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/login`)}`,
+    });
+    await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil login form loaded");
+    await browser.evaluate(`document.getElementById("attack").submit()`);
+    await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/login`)})`, "cross-origin login form navigated");
+    const loginAttackResp = browser.networkResponses
+      .slice(responsesBeforeLoginAttack)
+      .find((r) => r.url === `${ctxBase}/setup/login`);
+    assert.ok(loginAttackResp, "expected captured response for cross-origin POST /setup/login");
+    assert.equal(loginAttackResp.status, 403, "cross-origin form POST /setup/login must be 403 origin_mismatch");
+
+    // Cross-origin form POST /setup/config MUST be blocked and leave R2 config unchanged
+    const responsesBeforeCfgAttack = browser.networkResponses.length;
+    await browser.send("Page.navigate", {
+      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/config`)}`,
+    });
+    await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil config form loaded");
+    await browser.evaluate(`document.getElementById("attack").submit()`);
+    await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/config`)})`, "cross-origin config form navigated");
+    const cfgAttackResp = browser.networkResponses
+      .slice(responsesBeforeCfgAttack)
+      .find((r) => r.url === `${ctxBase}/setup/config`);
+    assert.ok(cfgAttackResp, "expected captured response for cross-origin POST /setup/config");
+    assert.ok(
+      cfgAttackResp.status === 401 || cfgAttackResp.status === 403,
+      `cross-origin form POST /setup/config must be 401 or 403, got ${cfgAttackResp.status}`,
+    );
+    const cfgAfterAttack = JSON.parse((await storage.get("_system/config.json")) as string) as {
+      extraBlockLiterals: string[];
+    };
+    assert.deepEqual(cfgAfterAttack.extraBlockLiterals, ["初期禁止語句"]);
+
+    // Victim browser session is STILL alive after cross-origin logout & config attacks!
+    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.waitFor(`!document.getElementById("admin").hidden`, "victim session survived cross-origin logout form");
+
+    // 5. Framing /setup and /oauth/authorize inside an <iframe> on evilBase MUST be blocked by Chrome!
+    for (const frameTarget of [`${ctxBase}/setup`, oauthUrl]) {
+      const failedBefore = browser.failedRequests.length;
+      await browser.send("Page.navigate", {
+        url: `${evilBase}/frame-test?target=${encodeURIComponent(frameTarget)}`,
+      });
+      await browser.waitFor(`Boolean(document.getElementById("f"))`, "iframe host page loaded");
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && browser.failedRequests.length === failedBefore) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const newFailures: string[] = (browser.failedRequests as string[]).slice(failedBefore);
+      assert.ok(
+        newFailures.some((e) => e.includes("ERR_BLOCKED_BY_RESPONSE")),
+        `iframe for ${frameTarget} must be blocked with ERR_BLOCKED_BY_RESPONSE, got: ${newFailures.join(", ")}`,
+      );
+    }
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await new Promise<void>((resolve, reject) => evilServer.close((err) => (err ? reject(err) : resolve())));
   }
 });

@@ -99,11 +99,24 @@ test("rate limits enforce 429 + Retry-After: 60 on login, OAuth, admin API, expo
   });
 
   // 1. Login -> AUTH_RATE_LIMITER (limit 2)
+  const loginPage = await worker.fetch(
+    new Request(`${ORIGIN}/setup`, { headers: { "cf-connecting-ip": "198.51.100.1" } }),
+  );
+  const loginHtml = await loginPage.text();
+  const loginCsrfMatch = /name="csrf_token" id="login-csrf" value="([^"]+)"/.exec(loginHtml);
+  assert.ok(loginCsrfMatch?.[1]);
+  const loginCsrfCookie = (loginPage.headers.get("set-cookie") ?? "").split(";")[0] as string;
   for (let i = 0; i < 2; i++) {
     const r = await worker.fetch(
       new Request(`${ORIGIN}/setup/login`, {
         method: "POST",
-        headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.1" },
+        headers: {
+          "content-type": "application/json",
+          origin: ORIGIN,
+          cookie: loginCsrfCookie,
+          "x-ctxbase-csrf": loginCsrfMatch[1],
+          "cf-connecting-ip": "198.51.100.1",
+        },
         body: JSON.stringify({ token: "wrong" }),
       }),
     );
@@ -112,7 +125,13 @@ test("rate limits enforce 429 + Retry-After: 60 on login, OAuth, admin API, expo
   const login429 = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.1" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrfCookie,
+        "x-ctxbase-csrf": loginCsrfMatch[1],
+        "cf-connecting-ip": "198.51.100.1",
+      },
       body: JSON.stringify({ token: "wrong" }),
     }),
   );

@@ -87,6 +87,7 @@ import {
   type ErrorSurface,
   type StructuredLogger,
 } from "./http.js";
+import { applySecurityHeaders } from "./http-security.js";
 import { handleMcp } from "./mcp.js";
 import {
   authorizationServerMetadata,
@@ -108,10 +109,10 @@ import {
   type RateLimitBucket,
   type RateLimiterBindings,
 } from "./rate-limit.js";
-import { hasOwnerSession } from "./session.js";
+import { hasOwnerSessionCookie, issueFormCsrfCookie } from "./session.js";
 import {
-  buildPreviewResponse,
-  buildStatus,
+  authenticateOwner,
+  enforceCookieCsrf,
   handleSetupAgents,
   handleSetupBlocktest,
   handleSetupConfig,
@@ -130,10 +131,11 @@ import {
   handleSetupRecoveryConfig,
   handleSetupRecoveryTransactions,
   handleSetupRevoke,
+  handleSetupSessionRevokeAll,
   handleSetupStatus,
   handleSetupTokenHash,
-  isOwnerRequest,
   renderSetupPageResponse,
+  sessionExpiredResponse,
   type SetupContext,
 } from "./setup.js";
 import { R2Storage } from "./r2-storage.js";
@@ -368,6 +370,7 @@ function routeKindForPath(pathname: string): string {
   if (pathname === "/export" || pathname === "/setup/export") return "export";
   if (pathname === "/setup/login") return "setup_login";
   if (pathname === "/setup/logout") return "setup_logout";
+  if (pathname === "/setup/session/revoke-all") return "setup_session_revoke_all";
   if (pathname === "/setup/diagnostics") return "setup_diagnostics";
   if (pathname === "/setup/proposals/generate") return "setup_proposal_generate";
   if (isOwnerTransferPath(pathname)) return "owner_transfer";
@@ -780,8 +783,19 @@ export function createWorker(deps: {
     bucket: "mcp" | "expensive";
     routeKind: string;
     requestId: string;
-  }): Promise<Response | null> {
-    if (!(await isOwnerRequest(opts.request, opts.ctx.workerDeps))) {
+    requireCsrf?: boolean;
+  }): Promise<{ ok: true; ctx: RequestContext } | { ok: false; response: Response }> {
+    let effectiveCtx = opts.ctx;
+    let auth = await authenticateOwner(opts.request, effectiveCtx.workerDeps);
+    if (auth.kind === "expired" && auth.newerEpoch) {
+      // A fresh epoch bump / login from another isolate may outpace this isolate's 3s cache:
+      // reload once before rejecting as session_expired.
+      const fresh = await buildContext(opts.requestId, true);
+      effectiveCtx = fresh;
+      auth = await authenticateOwner(opts.request, effectiveCtx.workerDeps);
+    }
+
+    if (auth.kind === "unauthenticated") {
       const clientIp = extractUnauthClientKey(opts.request);
       const authFailed = hasAuthAttemptHeader(opts.request);
       const limited = await enforceLimit({
@@ -793,10 +807,44 @@ export function createWorker(deps: {
         method: opts.request.method,
         surface: "admin",
       });
-      if (limited) return limited;
-      return apiError(401, "unauthorized", "オーナー認証が必要です。", opts.requestId);
+      if (limited) return { ok: false, response: limited };
+      return {
+        ok: false,
+        response: apiError(401, "unauthorized", "オーナー認証が必要です。", opts.requestId),
+      };
     }
-    return enforceLimit({
+
+    if (auth.kind === "expired") {
+      const clientIp = extractUnauthClientKey(opts.request);
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host: opts.host,
+        routeKind: "auth_fail",
+        actor: clientIp,
+        requestId: opts.requestId,
+        method: opts.request.method,
+        surface: "admin",
+      });
+      if (limited) return { ok: false, response: limited };
+      const loginCsrf = await issueFormCsrfCookie({
+        oauthSecret: effectiveCtx.workerDeps.oauthSecret,
+        ownerTokenSha256: effectiveCtx.workerDeps.config.ownerTokenSha256,
+        scope: "login",
+      });
+      return { ok: false, response: sessionExpiredResponse(opts.requestId, loginCsrf) };
+    }
+
+    if (opts.requireCsrf && auth.kind === "cookie") {
+      const csrfErr = await enforceCookieCsrf(
+        opts.request,
+        auth,
+        effectiveCtx.workerDeps,
+        opts.requestId,
+      );
+      if (csrfErr) return { ok: false, response: csrfErr };
+    }
+
+    const limited = await enforceLimit({
       bucket: opts.bucket,
       host: opts.host,
       routeKind: opts.routeKind,
@@ -805,6 +853,10 @@ export function createWorker(deps: {
       method: opts.request.method,
       surface: "admin",
     });
+    if (limited) return { ok: false, response: limited };
+
+    effectiveCtx.setup.auth = auth;
+    return { ok: true, ctx: effectiveCtx };
   }
 
   async function requireOwnerTokenWithRateLimit(opts: {
@@ -1007,31 +1059,69 @@ export function createWorker(deps: {
       });
     }
 
-    // Static HTML shell for /setup carries no sensitive data or memory content (0 R2 ops).
-    if (pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
-      const authed = await hasOwnerSession(request, deps.oauthSecret);
+    // Unauthenticated static HTML shell for GET /setup carries no sensitive data (0 R2 ops).
+    // Any request carrying a session cookie or Authorization header MUST go through
+    // ConfigProvider below to verify config health and ownerSessionEpoch (spec §3.I).
+    if (
+      pathname === "/setup" &&
+      request.method === "GET" &&
+      !request.headers.get("authorization") &&
+      !hasOwnerSessionCookie(request)
+    ) {
       const limited = await enforceLimit({
-        bucket: authed ? "mcp" : "public",
+        bucket: "public",
         host,
-        routeKind: authed ? "admin" : "public",
-        actor: authed ? "owner" : clientIp,
+        routeKind: "public",
+        actor: clientIp,
         requestId,
         method: request.method,
         surface: "admin",
       });
       if (limited) return limited;
-      return renderSetupPageResponse(authed);
+      const loginCsrf = await issueFormCsrfCookie({
+        oauthSecret: deps.oauthSecret,
+        ownerTokenSha256: provider.ownerTokenSha256(),
+        scope: "login",
+      });
+      return renderSetupPageResponse({
+        authed: false,
+        loginCsrfToken: loginCsrf.token,
+        loginCsrfSetCookie: loginCsrf.setCookie,
+      });
     }
 
-    // All /setup/status* routes (including ?preview=...) MUST validate config state
-    // via ConfigProvider so corrupt config never leaks memory content through a fast path.
-    if (pathname === "/setup/status" && request.method === "GET" && !request.headers.get("authorization")) {
-      if (!(await hasOwnerSession(request, deps.oauthSecret))) {
-        const authFailed = Boolean(request.headers.get("cookie"));
+    // Unauthenticated GET /setup/status with no credentials at all rejects immediately
+    // without touching R2 or leaking config health. Any Cookie or Authorization header
+    // goes through ConfigProvider below (no zero-R2 Cookie fast path, spec §3.I).
+    if (
+      pathname === "/setup/status" &&
+      request.method === "GET" &&
+      !request.headers.get("authorization") &&
+      !hasOwnerSessionCookie(request)
+    ) {
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "public",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
+    }
+
+    if (pathname === "/setup/logout") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "admin");
+      }
+      assertContentLengthWithinLimit(request, BODY_LIMITS.login);
+      if (!request.headers.get("authorization") && !hasOwnerSessionCookie(request)) {
         const limited = await enforceLimit({
-          bucket: authFailed ? "auth" : "public",
+          bucket: "public",
           host,
-          routeKind: authFailed ? "auth_fail" : "public",
+          routeKind: "public",
           actor: clientIp,
           requestId,
           method: request.method,
@@ -1040,72 +1130,18 @@ export function createWorker(deps: {
         if (limited) return limited;
         return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
       }
-      const limited = await enforceLimit({
+      const ctx = await buildContext(requestId);
+      const gate = await requireOwnerWithRateLimit({
+        request,
+        ctx,
+        host,
         bucket: "mcp",
-        host,
         routeKind: "admin",
-        actor: "owner",
         requestId,
-        method: request.method,
-        surface: "admin",
+        requireCsrf: true,
       });
-      if (limited) return limited;
-
-      if (url.searchParams.has("preview")) {
-        const snap = await provider.getSnapshot();
-        if (snap.state === "invalid") {
-          return failClosedConfigResponse(pathname, requestId);
-        }
-        return await buildPreviewResponse(
-          deps.storage,
-          url.searchParams.get("preview") ?? "",
-          appends,
-          requestId,
-        );
-      }
-      const isLiteOrBoot =
-        url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
-      if (isLiteOrBoot) {
-        const [ctxFast, preloadedStatus] = await Promise.all([
-          buildContext(requestId),
-          provider.status.loadStatus(),
-        ]);
-        return await handleSetupStatus(request, ctxFast.setup, preloadedStatus);
-      }
-      const [ctxFast, preloadedStatus, rawSpaceKeys, preloadedProposals] = await Promise.all([
-        buildContext(requestId),
-        provider.status.loadStatus(),
-        deps.storage.list("spaces/"),
-        proposals.list(),
-      ]);
-      return Response.json(
-        await buildStatus(
-          ctxFast.setup,
-          ctxFast.snapshot.system ?? (await provider.getSystem()),
-          preloadedStatus,
-          rawSpaceKeys,
-          preloadedProposals,
-        ),
-      );
-    }
-
-    if (pathname === "/setup/logout") {
-      if (request.method !== "POST") {
-        return methodNotAllowedResponse(["POST"], requestId, "admin");
-      }
-      assertContentLengthWithinLimit(request, BODY_LIMITS.login);
-      const authed = await hasOwnerSession(request, deps.oauthSecret);
-      const limited = await enforceLimit({
-        bucket: authed ? "mcp" : "public",
-        host,
-        routeKind: authed ? "admin" : "public",
-        actor: authed ? "owner" : clientIp,
-        requestId,
-        method: request.method,
-        surface: "admin",
-      });
-      if (limited) return limited;
-      return await handleSetupLogout(request, {} as SetupContext);
+      if (!gate.ok) return gate.response;
+      return await handleSetupLogout(request, gate.ctx.setup);
     }
 
     // OAuth discovery metadata (public).
@@ -1206,7 +1242,7 @@ export function createWorker(deps: {
       if (request.method === "POST") {
         assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
       }
-      const ctx = await buildContext(requestId);
+      const ctx = await buildContext(requestId, request.method === "POST");
       if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps);
       return await handleAuthorizePost(request, ctx.workerDeps, requestId);
     }
@@ -1253,6 +1289,7 @@ export function createWorker(deps: {
     const setupRouteMethodMap: Record<string, { method: "GET" | "POST"; maxBytes?: number; bucket: "mcp" | "expensive" }> = {
       "/setup": { method: "GET", bucket: "mcp" },
       "/setup/status": { method: "GET", bucket: "mcp" },
+      "/setup/session/revoke-all": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/agents": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/token-hash": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
       "/setup/config": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
@@ -1278,11 +1315,11 @@ export function createWorker(deps: {
       }
 
       const isSetupMutation = pathname.startsWith("/setup/") && request.method === "POST";
-      const ctx = await buildContext(requestId, isSetupMutation);
+      let ctx = await buildContext(requestId, isSetupMutation);
 
       if (pathname === "/export") {
-        // Owner token only: OAuth access tokens and agent tokens are refused,
-        // so /export can never become an ACL bypass for connected AIs.
+        // Owner token only: OAuth access tokens, agent tokens, and browser cookies are refused,
+        // so /export can never become an ACL bypass for connected AIs or browsers.
         const gate = await requireOwnerTokenWithRateLimit({
           request,
           ownerHash: ctx.config.ownerTokenSha256,
@@ -1298,17 +1335,23 @@ export function createWorker(deps: {
       }
 
       if (pathname === "/setup") {
-        const authed = await isOwnerRequest(request, ctx.workerDeps);
+        let auth = await authenticateOwner(request, ctx.workerDeps);
+        if (auth.kind === "expired" && auth.newerEpoch) {
+          ctx = await buildContext(requestId, true);
+          auth = await authenticateOwner(request, ctx.workerDeps);
+        }
+        const authed = auth.kind === "bearer" || auth.kind === "cookie";
         const limited = await enforceLimit({
-          bucket: authed ? "mcp" : "public",
+          bucket: authed ? "mcp" : auth.kind === "expired" ? "auth" : "public",
           host,
-          routeKind: authed ? "admin" : "public",
+          routeKind: authed ? "admin" : auth.kind === "expired" ? "auth_fail" : "public",
           actor: authed ? "owner" : clientIp,
           requestId,
           method: request.method,
           surface: "admin",
         });
         if (limited) return limited;
+        ctx.setup.auth = auth;
         return await handleSetupPage(request, ctx.setup);
       }
 
@@ -1319,40 +1362,44 @@ export function createWorker(deps: {
         bucket: routeSpec.bucket,
         routeKind: routeSpec.bucket === "expensive" ? "expensive" : "admin",
         requestId,
+        requireCsrf: isSetupMutation,
       });
-      if (gate) return gate;
+      if (!gate.ok) return gate.response;
+      const setupCtx = gate.ctx.setup;
 
       switch (pathname) {
         case "/setup/status":
-          return await handleSetupStatus(request, ctx.setup);
+          return await handleSetupStatus(request, setupCtx);
+        case "/setup/session/revoke-all":
+          return await handleSetupSessionRevokeAll(request, setupCtx);
         case "/setup/agents":
-          return await handleSetupAgents(request, ctx.setup);
+          return await handleSetupAgents(request, setupCtx);
         case "/setup/token-hash":
-          return await handleSetupTokenHash(request, ctx.setup);
+          return await handleSetupTokenHash(request, setupCtx);
         case "/setup/config":
-          return await handleSetupConfig(request, ctx.setup);
+          return await handleSetupConfig(request, setupCtx);
         case "/setup/revoke":
-          return await handleSetupRevoke(request, ctx.setup);
+          return await handleSetupRevoke(request, setupCtx);
         case "/setup/blocktest":
-          return await handleSetupBlocktest(request, ctx.setup);
+          return await handleSetupBlocktest(request, setupCtx);
         case "/setup/header":
-          return await handleSetupHeader(request, ctx.setup);
+          return await handleSetupHeader(request, setupCtx);
         case "/setup/proposals/prompt":
-          return await handleSetupProposalPrompt(request, ctx.setup);
+          return await handleSetupProposalPrompt(request, setupCtx);
         case "/setup/proposals/generate":
-          return await handleSetupProposalGenerate(request, ctx.setup);
+          return await handleSetupProposalGenerate(request, setupCtx);
         case "/setup/proposals":
-          return await handleSetupProposalSave(request, ctx.setup);
+          return await handleSetupProposalSave(request, setupCtx);
         case "/setup/proposals/approve":
-          return await handleSetupProposalApprove(request, ctx.setup);
+          return await handleSetupProposalApprove(request, setupCtx);
         case "/setup/proposals/reject":
-          return await handleSetupProposalReject(request, ctx.setup);
+          return await handleSetupProposalReject(request, setupCtx);
         case "/setup/export":
-          return await handleSetupExport(request, ctx.setup);
+          return await handleSetupExport(request, setupCtx);
       }
     }
 
-    // Unknown route -> PUBLIC_RATE_LIMITER + 404.
+    // Unknown route -> PUBLIC_RATE_LIMITER + 405 for OPTIONS (no CORS) or 404.
     const limited = await enforceLimit({
       bucket: "public",
       host,
@@ -1363,6 +1410,9 @@ export function createWorker(deps: {
       surface: "admin",
     });
     if (limited) return limited;
+    if (request.method === "OPTIONS") {
+      return methodNotAllowedResponse(["GET", "POST"], requestId, "admin");
+    }
     return notFoundResponse(requestId, "admin");
   }
 
@@ -1373,43 +1423,43 @@ export function createWorker(deps: {
     const surface = surfaceForPath(url.pathname);
     const routeKind = routeKindForPath(url.pathname);
 
+    let response: Response;
     try {
-      const response = await dispatch(request, url, requestId);
-      return withRequestId(response, requestId);
+      response = await dispatch(request, url, requestId);
     } catch (err) {
       if (err instanceof HttpRequestError) {
-        return withRequestId(httpRequestErrorResponse(err, requestId, surface), requestId);
-      }
-      if (err instanceof ConfigInvalidError) {
-        return withRequestId(failClosedConfigResponse(url.pathname, requestId), requestId);
-      }
-      if (
+        response = httpRequestErrorResponse(err, requestId, surface);
+      } else if (err instanceof ConfigInvalidError) {
+        response = failClosedConfigResponse(url.pathname, requestId);
+      } else if (
         err instanceof StorageUnavailableError ||
         err instanceof TransactionInvalidError ||
         err instanceof TransactionConflictError
       ) {
-        return apiError(503, err.code, err.message, requestId, {
+        response = apiError(503, err.code, err.message, requestId, {
           ...(err instanceof TransactionConflictError
             ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
             : {}),
           ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
           ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
         });
+      } else {
+        // Log only §4.2 safe metadata — NEVER err.message, stack, body, headers, secrets, or IP.
+        emitLog(deps.logger, {
+          level: "error",
+          event: "internal_error",
+          requestId,
+          routeKind,
+          method: request.method,
+          status: 500,
+          errorCode: "internal_error",
+          durationMs: Date.now() - startedAt,
+          errorName: err instanceof Error ? err.name : "UnknownError",
+        });
+        response = internalErrorResponse(requestId, surface);
       }
-      // Log only §4.2 safe metadata — NEVER err.message, stack, body, headers, secrets, or IP.
-      emitLog(deps.logger, {
-        level: "error",
-        event: "internal_error",
-        requestId,
-        routeKind,
-        method: request.method,
-        status: 500,
-        errorCode: "internal_error",
-        durationMs: Date.now() - startedAt,
-        errorName: err instanceof Error ? err.name : "UnknownError",
-      });
-      return internalErrorResponse(requestId, surface);
     }
+    return applySecurityHeaders(response, { url, requestId });
   }
 
   return { fetch };

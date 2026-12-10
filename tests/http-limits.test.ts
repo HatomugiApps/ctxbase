@@ -130,11 +130,23 @@ test("per-route body limits enforce exact boundaries and return 413 without echo
   const sentinel = "SECRET_BODY_MARKER_DO_NOT_ECHO";
 
   // 1. Login: 8 KiB
+  const loginPage = await worker.fetch(new Request(`${ORIGIN}/setup`));
+  const loginPageHtml = await loginPage.text();
+  const loginCsrfMatch = /name="csrf_token" id="login-csrf" value="([^"]+)"/.exec(loginPageHtml);
+  assert.ok(loginCsrfMatch?.[1]);
+  const loginCsrfCookie = (loginPage.headers.get("set-cookie") ?? "").split(";")[0] as string;
+  const loginHeaders = {
+    "content-type": "application/json",
+    origin: ORIGIN,
+    cookie: loginCsrfCookie,
+    "x-ctxbase-csrf": loginCsrfMatch[1],
+  };
+
   const loginExactPad = BODY_LIMITS.login - Buffer.byteLength(`{"token":""}`, "utf8");
   const loginOk = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: loginHeaders,
       body: `{"token":"${"x".repeat(loginExactPad)}"}`,
     }),
   );
@@ -143,7 +155,7 @@ test("per-route body limits enforce exact boundaries and return 413 without echo
   const loginOver = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: loginHeaders,
       body: `{"token":"${sentinel}${"x".repeat(BODY_LIMITS.login)}"}`,
     }),
   );
@@ -155,7 +167,7 @@ test("per-route body limits enforce exact boundaries and return 413 without echo
   // Chunked stream without Content-Length on /setup/login -> 413
   const { request: loginChunked, chunksRead: loginChunks } = chunkedRequest(
     `${ORIGIN}/setup/login`,
-    { "content-type": "application/json" },
+    loginHeaders,
     Array.from({ length: 50 }, () => 1024),
   );
   const loginChunkedRes = await worker.fetch(loginChunked);
@@ -339,7 +351,7 @@ test("Content-Type enforcement, malformed JSON, type mismatches, and unknown fie
   const unknownLogin = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: ORIGIN },
       body: JSON.stringify({ token: "owner-token", extra: true }),
     }),
   );

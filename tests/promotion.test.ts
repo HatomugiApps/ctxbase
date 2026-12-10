@@ -62,16 +62,31 @@ async function rpc(
   return { status: res.status, json: (await res.json().catch(() => null)) as any };
 }
 
-async function loginCookie(worker: WorkerHandle): Promise<string> {
+async function loginSession(worker: WorkerHandle): Promise<{ cookie: string; csrfToken: string }> {
+  const page = await worker.fetch(new Request(`${ORIGIN}/setup`));
+  const html = await page.text();
+  const m = /name="csrf_token" id="login-csrf" value="([^"]+)"/.exec(html);
+  assert.ok(m?.[1], "expected login csrf_token on GET /setup");
+  const loginCsrfCookie = (page.headers.get("set-cookie") ?? "").split(";")[0] as string;
   const res = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrfCookie,
+        "x-ctxbase-csrf": m[1],
+      },
       body: JSON.stringify({ token: "owner-token" }),
     }),
   );
   assert.equal(res.status, 200);
-  return (res.headers.get("set-cookie") ?? "").split(";")[0] as string;
+  const json = (await res.json()) as { csrfToken: string };
+  assert.ok(typeof json.csrfToken === "string" && json.csrfToken.length > 0);
+  return {
+    cookie: (res.headers.get("set-cookie") ?? "").split(";")[0] as string,
+    csrfToken: json.csrfToken,
+  };
 }
 
 async function pkceChallenge(verifier: string): Promise<string> {
@@ -84,11 +99,34 @@ async function pkceChallenge(verifier: string): Promise<string> {
 async function oauthAccessToken(worker: WorkerHandle, agentId: string): Promise<string> {
   const verifier = `verifier-${agentId}-0123456789-abcdefghijklmnopqrstuvwxyz`;
   const challenge = await pkceChallenge(verifier);
+  const formRes = await worker.fetch(
+    new Request(
+      `${ORIGIN}/oauth/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: "client-1",
+        redirect_uri: "https://client.example/callback",
+        state: "st",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        resource: `${ORIGIN}/mcp/${agentId}`,
+      }).toString()}`,
+    ),
+  );
+  assert.equal(formRes.status, 200);
+  const formHtml = await formRes.text();
+  const csrfMatch = /name="csrf_token" value="([^"]+)"/.exec(formHtml);
+  assert.ok(csrfMatch?.[1]);
+  const oauthCsrfCookie = (formRes.headers.get("set-cookie") ?? "").split(";")[0] as string;
   const approve = await worker.fetch(
     new Request(`${ORIGIN}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: ORIGIN,
+        cookie: oauthCsrfCookie,
+      },
       body: new URLSearchParams({
+        csrf_token: csrfMatch[1],
         client_id: "client-1",
         redirect_uri: "https://client.example/callback",
         state: "st",
@@ -221,11 +259,17 @@ test("promotion full flow: generate saves draft without mutating header, approve
   assert.equal(entriesBefore.length, 2);
 
   // 1. Generate proposal (manual owner trigger)
-  const cookie = await loginCookie(worker);
+  const { cookie, csrfToken } = await loginSession(worker);
+  const cookiePostHeaders = {
+    cookie,
+    origin: ORIGIN,
+    "x-ctxbase-csrf": csrfToken,
+    "content-type": "application/json",
+  };
   const gen = await worker.fetch(
     new Request(`${ORIGIN}/setup/proposals/generate`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: cookiePostHeaders,
       body: JSON.stringify({ section: "shared" }),
     }),
   );
@@ -258,7 +302,7 @@ test("promotion full flow: generate saves draft without mutating header, approve
   const approve = await worker.fetch(
     new Request(`${ORIGIN}/setup/proposals/approve`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: cookiePostHeaders,
       body: JSON.stringify({
         section: "shared",
         proposalId: genJson.proposal.id,
@@ -297,7 +341,7 @@ test("promotion full flow: generate saves draft without mutating header, approve
   const again = await worker.fetch(
     new Request(`${ORIGIN}/setup/proposals/approve`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: cookiePostHeaders,
       body: JSON.stringify({ section: "shared", proposalId: genJson.proposal.id }),
     }),
   );

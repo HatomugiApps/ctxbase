@@ -24,6 +24,7 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 コマンド:
   npm run admin -- status
   npm run admin -- diagnostics
+  npm run admin -- session revoke-all
   npm run admin -- recovery transactions [<欄名>]
   npm run admin -- inbox
   npm run admin -- recent [<欄名>]
@@ -255,6 +256,20 @@ if (cmd === "status") {
     for (const step of diag.recoverySteps) {
       console.log(`  - ${step}`);
     }
+  }
+} else if (cmd === "session") {
+  const sub = args.shift();
+  if (sub === "revoke-all") {
+    const st = await callSetup("/setup/status?lite=1");
+    const res = await callSetup("/setup/session/revoke-all", "POST", {
+      expectedConfigVersion: versionOf(st),
+    });
+    console.log(
+      `すべてのオーナーセッションを無効にしました（ownerSessionEpoch=${res.ownerSessionEpoch}）。サインイン済みのブラウザは再ログインが必要です。`,
+    );
+  } else {
+    console.error("使い方: npm run admin -- session revoke-all");
+    process.exit(1);
   }
 } else if (cmd === "recovery") {
   const sub = args.shift();

@@ -9,7 +9,20 @@
  * No external assets; all dynamic strings are rendered with textContent;
  * the inline script is nonce-bound under a strict CSP set by the handler.
  */
-export function setupPageHtml(nonce: string, authed = true): string {
+function escAttr(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function setupPageHtml(
+  nonce: string,
+  authed = true,
+  csrfToken: string | null = null,
+  loginCsrfToken = "",
+): string {
   return `<!doctype html>
 <html lang="ja">
 <head>
@@ -119,6 +132,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section id="unlock" class="card"${authed ? " hidden" : ""}>
 <h1>オーナートークンで開く</h1>
 <form id="login-form" method="post" action="/setup/login">
+<input type="hidden" name="csrf_token" id="login-csrf" value="${escAttr(loginCsrfToken)}">
 <input type="text" name="username" value="owner" autocomplete="username" hidden>
 <div class="field"><label class="fl" for="tok">オーナートークン</label>
 <input type="password" id="tok" name="token" autocomplete="current-password" style="width:100%"></div>
@@ -213,14 +227,18 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section class="card" id="adm-block"></section>
 <section class="card" id="adm-rules"></section>
 <section class="card" id="adm-misc"></section>
+<section class="card" id="adm-sessions"></section>
 </div>
 </div>
 </main>
 <script nonce="${nonce}">
 "use strict";
 var INITIAL_AUTHED = ${authed ? "true" : "false"};
+var INITIAL_CSRF = ${csrfToken ? JSON.stringify(csrfToken) : "null"};
 var S = null;
 var currentConfigVersion = null;
+var currentCsrfToken = INITIAL_CSRF;
+var savedDrafts = null;
 var W = {
   step: 1,
   selected: {},
@@ -399,9 +417,68 @@ function queueSave(taskFn, onRollback) {
   W.pendingSave = next;
   return next;
 }
-function api(path, body) {
-  return fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then(function (r) {
-    return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, json: j }; });
+function setLoginCsrf(token) {
+  var inp = $("login-csrf");
+  if (inp && typeof token === "string" && token) inp.value = token;
+}
+function captureDrafts() {
+  var drafts = {};
+  var hdrTa = $("hdr-body");
+  var hdrDet = document.querySelector("#adm-header details.fold");
+  if (hdrTa && hdrDet && hdrDet.open) {
+    drafts.hdrBody = hdrTa.value;
+    drafts.hdrSection = hdrSelected;
+  }
+  var rulesTa = $("rules-ta");
+  var rulesDet = document.querySelector("#adm-rules details.fold");
+  if (rulesTa && rulesDet && rulesDet.open) {
+    drafts.rulesTa = rulesTa.value;
+  }
+  savedDrafts = Object.keys(drafts).length > 0 ? drafts : null;
+}
+function restoreDrafts() {
+  if (!savedDrafts) return;
+  if (savedDrafts.hdrBody !== undefined) {
+    var hdrDet = document.querySelector("#adm-header details.fold");
+    if (hdrDet) hdrDet.open = true;
+    var hdrSel = $("hdr-section");
+    if (hdrSel && savedDrafts.hdrSection) {
+      hdrSel.value = savedDrafts.hdrSection;
+      hdrSelected = savedDrafts.hdrSection;
+    }
+    var hdrTa = $("hdr-body");
+    if (hdrTa) hdrTa.value = savedDrafts.hdrBody;
+  }
+  if (savedDrafts.rulesTa !== undefined) {
+    var rulesDet = document.querySelector("#adm-rules details.fold");
+    if (rulesDet) rulesDet.open = true;
+    var rulesTa = $("rules-ta");
+    if (rulesTa) rulesTa.value = savedDrafts.rulesTa;
+  }
+  savedDrafts = null;
+}
+function handleSessionExpired(r) {
+  captureDrafts();
+  if (r && r.json && r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
+  S = null;
+  currentConfigVersion = null;
+  currentCsrfToken = null;
+  hideConflictBanner();
+  renderBoot();
+  showMsg(errText(r, "セッションの有効期限が切れたか、無効化されています。もう一度オーナートークンで開いてください。"), true);
+}
+function api(path, body, opts) {
+  var headers = { "content-type": "application/json" };
+  var csrf = opts && opts.csrfToken !== undefined ? opts.csrfToken : currentCsrfToken;
+  if (csrf) headers["x-ctxbase-csrf"] = csrf;
+  return fetch(path, { method: "POST", headers: headers, body: JSON.stringify(body || {}) }).then(function (r) {
+    return r.json().catch(function () { return null; }).then(function (j) {
+      var res = { status: r.status, json: j };
+      if (res.status === 401 && !(opts && opts.skipExpiredHandler) && res.json && res.json.error === "session_expired") {
+        handleSessionExpired(res);
+      }
+      return res;
+    });
   });
 }
 function apiConfig(path, bodyOrFn) {
@@ -458,6 +535,9 @@ function mergePreview(preview) {
 }
 function mergeStatus(j) {
   if (!j) return null;
+  if (typeof j.csrfToken === "string" && j.csrfToken) {
+    currentCsrfToken = j.csrfToken;
+  }
   if (j.preview) {
     mergePreview(j.preview);
     return S;
@@ -526,7 +606,17 @@ function loadStatus(mode) {
   else if (mode === true) url = "/setup/status?lite=1";
   else if (typeof mode === "string" && mode.indexOf("preview:") === 0) url = "/setup/status?preview=" + encodeURIComponent(mode.slice(8));
   return fetch(url).then(function (r) {
-    if (r.status === 401) { S = null; currentConfigVersion = null; renderBoot(); return null; }
+    if (r.status === 401) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        if (j && j.loginCsrfToken) setLoginCsrf(j.loginCsrfToken);
+        if (j && j.error === "session_expired") {
+          handleSessionExpired({ status: 401, json: j });
+        } else {
+          S = null; currentConfigVersion = null; currentCsrfToken = null; renderBoot();
+        }
+        return null;
+      });
+    }
     if (r.status === 503) {
       return r.json().catch(function () { return null; }).then(function (j) {
         $("boot-loading").hidden = true;
@@ -565,24 +655,31 @@ $("login-form").addEventListener("submit", function (ev) {
   ev.preventDefault();
   var b = $("login-btn");
   var tok = $("tok").value;
+  var loginCsrf = $("login-csrf") ? $("login-csrf").value : "";
   $("login-err").hidden = true;
   withBusy(b, "開いています…", function () {
-    return api("/setup/login?boot=1", { token: tok }).then(function (r) {
+    return api("/setup/login?boot=1", { token: tok }, { csrfToken: loginCsrf, skipExpiredHandler: true }).then(function (r) {
       if (r.status === 503) {
         showMsg(errText(r, "設定に問題があるため開けません。オーナートークンで診断を確認してください。"), true);
         return;
       }
       if (r.status !== 200 || !r.json) {
+        $("login-err").textContent = r.status === 401 ? "オーナートークンが違います。" : errText(r, "開けませんでした。ページを再読み込みしてからもう一度お試しください。");
         $("login-err").hidden = false;
         return;
       }
+      if (typeof r.json.csrfToken === "string" && r.json.csrfToken) {
+        currentCsrfToken = r.json.csrfToken;
+      }
+      hideMsg();
       if (r.json.status) {
         mergeStatus(r.json.status);
         $("tok").value = "";
         renderBoot();
+        restoreDrafts();
         return;
       }
-      return loadStatus("boot").then(function () { $("tok").value = ""; renderBoot(); });
+      return loadStatus("boot").then(function () { $("tok").value = ""; renderBoot(); restoreDrafts(); });
     });
   });
 });
@@ -600,8 +697,14 @@ function renderTopActions() {
   var b = el("button", "btn-quiet", "サインアウト"); b.type = "button";
   b.addEventListener("click", function () {
     withBusy(b, "サインアウト中…", function () {
-      return fetch("/setup/logout", { method: "POST" }).then(function () {
-        S = null; currentConfigVersion = null; hideConflictBanner(); hideMsg(); renderBoot();
+      return api("/setup/logout", {}).then(function (r) {
+        if (r.status !== 200 || !r.json) {
+          if (r.status !== 401) showMsg(errText(r, "サインアウトに失敗しました。ページを再読み込みしてからもう一度お試しください。"), true);
+          return;
+        }
+        if (r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
+        S = null; currentConfigVersion = null; currentCsrfToken = null; savedDrafts = null;
+        hideConflictBanner(); hideMsg(); renderBoot();
       });
     });
   });
@@ -1208,6 +1311,7 @@ function renderAllAdminSections() {
   renderAdminBlock();
   renderAdminRules();
   renderAdminMisc();
+  renderAdminSessions();
 }
 function showAdmin() {
   stopPoll();
@@ -1705,6 +1809,36 @@ function renderAdminHeader() {
   det.appendChild(body);
   c.appendChild(det);
 }
+function renderAdminSessions() {
+  var c = $("adm-sessions"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
+  det.appendChild(el("summary", null, "ブラウザのサインイン管理"));
+  var body = el("div", "fold-in");
+  var revAll = el("button", "btn-danger", "すべてのブラウザをサインアウト");
+  revAll.id = "revoke-all-sessions";
+  revAll.type = "button";
+  revAll.addEventListener("click", function () {
+    if (!window.confirm("このブラウザを含むすべてのサインイン済みブラウザをサインアウトしますか？再度開くにはオーナートークンが必要です。")) return;
+    withBusy(revAll, "処理中…", function () {
+      return runAfterQueue(function () {
+        return apiConfig("/setup/session/revoke-all", {}).then(function (r) {
+          if (r.status !== 200 || !r.json) {
+            if (r.status !== 401) handleConfigFailure(r, "すべてのブラウザのサインアウトに失敗しました。");
+            return;
+          }
+          if (r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
+          S = null; currentConfigVersion = null; currentCsrfToken = null; savedDrafts = null;
+          hideConflictBanner();
+          renderBoot();
+          showMsg("すべてのブラウザをサインアウトしました。もう一度オーナートークンで開いてください。");
+        });
+      });
+    });
+  });
+  body.appendChild(revAll);
+  det.appendChild(body);
+  c.appendChild(det);
+}
 function postConfigThen(btn, busyText, body, msg, errEl, inputEl) {
   if (errEl) setFieldError(errEl, inputEl, "");
   return withBusy(btn, busyText || "保存中…", function () {
@@ -1809,7 +1943,14 @@ function renderAdminMisc() {
   exp.addEventListener("click", function () {
     withBusy(exp, "準備中…", function () {
       return fetch("/setup/export").then(function (r) {
-        if (r.status === 401) { S = null; renderBoot(); return null; }
+        if (r.status === 401) {
+          return r.json().catch(function () { return null; }).then(function (j) {
+            if (j && j.loginCsrfToken) setLoginCsrf(j.loginCsrfToken);
+            if (j && j.error === "session_expired") handleSessionExpired({ status: 401, json: j });
+            else { S = null; currentConfigVersion = null; currentCsrfToken = null; renderBoot(); }
+            return null;
+          });
+        }
         if (!r.ok) { showMsg("記録のダウンロードに失敗しました。", true); return null; }
         return r.blob();
       }).then(function (blob) {
@@ -1839,6 +1980,36 @@ function renderAdminMisc() {
     postConfigThen(save, "保存中…", { archive: { thresholdBytes: Number(th.value), maxEntries: Number(mx.value), keepEntries: Number(kp.value) }, maxEntryChars: Number(mc.value) }, "上限の設定を保存しました。");
   });
   body.appendChild(save);
+  det.appendChild(body);
+  c.appendChild(det);
+}
+function renderAdminSessions() {
+  var c = $("adm-sessions"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var det = el("details", "fold"); det.open = keepOpen;
+  det.appendChild(el("summary", null, "ブラウザのサインイン管理"));
+  var body = el("div", "fold-in");
+  var revAll = el("button", "btn-danger", "すべてのブラウザをサインアウト");
+  revAll.id = "revoke-all-sessions";
+  revAll.type = "button";
+  revAll.addEventListener("click", function () {
+    if (!window.confirm("このブラウザを含むすべてのサインイン済みブラウザをサインアウトしますか？再度開くにはオーナートークンが必要です。")) return;
+    withBusy(revAll, "処理中…", function () {
+      return runAfterQueue(function () {
+        return apiConfig("/setup/session/revoke-all", {}).then(function (r) {
+          if (r.status !== 200 || !r.json) {
+            if (r.status !== 401) handleConfigFailure(r, "すべてのブラウザのサインアウトに失敗しました。");
+            return;
+          }
+          if (r.json.loginCsrfToken) setLoginCsrf(r.json.loginCsrfToken);
+          S = null; currentConfigVersion = null; currentCsrfToken = null; savedDrafts = null;
+          hideConflictBanner();
+          renderBoot();
+          showMsg("すべてのブラウザをサインアウトしました。もう一度オーナートークンで開いてください。");
+        });
+      });
+    });
+  });
+  body.appendChild(revAll);
   det.appendChild(body);
   c.appendChild(det);
 }

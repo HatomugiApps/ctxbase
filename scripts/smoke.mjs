@@ -46,13 +46,19 @@ const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const body = Buffer.concat(chunks);
-  const request = new Request(`http://127.0.0.1${req.url}`, {
+  const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url}`, {
     method: req.method,
     headers: req.headers,
     body: body.length ? body : undefined,
   });
   const response = await worker.fetch(request);
-  res.writeHead(response.status, Object.fromEntries(response.headers));
+  const resHeaders = {};
+  response.headers.forEach((v, k) => {
+    if (k !== "set-cookie") resHeaders[k] = v;
+  });
+  const setCookies = response.headers.getSetCookie?.() ?? [];
+  if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+  res.writeHead(response.status, resHeaders);
   res.end(Buffer.from(await response.arrayBuffer()));
 });
 

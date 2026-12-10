@@ -66,6 +66,7 @@ import {
   agentSectionOwner,
   buildPromotionPrompt,
   classifyArchiveKeys,
+  deriveSessionCsrfToken,
   emptySystemConfigV2,
   hasDisallowedControlChars,
   inspectPendingTransactions,
@@ -92,6 +93,7 @@ import {
   type FormatVersion,
   type MemoryService,
   type OnboardingConfigV2,
+  type OwnerSessionPayload,
   type PromotionProposal,
   type StoragePort,
   type SystemConfig,
@@ -113,14 +115,28 @@ import {
   readLimitedFormUrlEncoded,
   readLimitedJsonObject,
 } from "./http.js";
+import {
+  CSRF_HEADER_NAME,
+  buildSetupCsp,
+  verifySameOrigin,
+  verifySessionCsrfHeader,
+} from "./http-security.js";
 import type { ProposalGenerator } from "./promotion-llm.js";
 import { inspectRateLimitBindings, type RateLimiterBindings } from "./rate-limit.js";
 import {
-  hasOwnerSession,
+  issueFormCsrfCookie,
+  issueOwnerSessionCookie,
   ownerSessionClearCookie,
-  ownerSessionSetCookie,
+  verifyFormCsrfDoubleSubmit,
+  verifyOwnerSessionRequest,
 } from "./session.js";
 import { setupPageHtml } from "./setup-page.js";
+
+export type OwnerAuthResult =
+  | { kind: "bearer" }
+  | { kind: "cookie"; session: OwnerSessionPayload; csrfToken: string }
+  | { kind: "expired"; newerEpoch: boolean }
+  | { kind: "unauthenticated" };
 
 export interface SetupContext {
   deps: WorkerDeps;
@@ -132,12 +148,48 @@ export interface SetupContext {
   proposals: ProposalStore;
   proposalGenerator?: ProposalGenerator | null;
   requestId?: string;
+  auth?: OwnerAuthResult;
 }
 
-/** Owner gate for every /setup* route: token header or session cookie. */
+/**
+ * Resolve owner authentication for `/setup*` routes (spec §3.I):
+ * - Valid owner Bearer token ALWAYS wins (CLI mode, CSRF-exempt), even if a Cookie is also present.
+ * - Invalid/agent Bearer token NEVER grants CLI exemption: fall through to Cookie evaluation.
+ * - Cookie session is verified against derived key (oauthSecret + ownerTokenSha256) and ownerSessionEpoch.
+ */
+export async function authenticateOwner(request: Request, deps: WorkerDeps): Promise<OwnerAuthResult> {
+  if (await isOwnerToken(request, deps)) {
+    return { kind: "bearer" };
+  }
+  const expectedEpoch = deps.config.ownerSessionEpoch ?? 0;
+  const sessionRes = await verifyOwnerSessionRequest(request, {
+    oauthSecret: deps.oauthSecret,
+    ownerTokenSha256: deps.config.ownerTokenSha256,
+    expectedEpoch,
+  });
+  if (sessionRes.ok) {
+    const csrfToken = await deriveSessionCsrfToken({
+      oauthSecret: deps.oauthSecret,
+      ownerTokenSha256: deps.config.ownerTokenSha256,
+      jti: sessionRes.payload.jti,
+      ownerSessionEpoch: sessionRes.payload.ownerSessionEpoch,
+    });
+    return { kind: "cookie", session: sessionRes.payload, csrfToken };
+  }
+  if (sessionRes.reason === "missing") {
+    return { kind: "unauthenticated" };
+  }
+  const newerEpoch =
+    sessionRes.reason === "epoch_mismatch" &&
+    sessionRes.payload !== undefined &&
+    sessionRes.payload.ownerSessionEpoch > expectedEpoch;
+  return { kind: "expired", newerEpoch };
+}
+
+/** Owner gate for every /setup* route: token header or valid session cookie. */
 export async function isOwnerRequest(request: Request, deps: WorkerDeps): Promise<boolean> {
-  if (await isOwnerToken(request, deps)) return true;
-  return hasOwnerSession(request, deps.oauthSecret);
+  const auth = await authenticateOwner(request, deps);
+  return auth.kind === "bearer" || auth.kind === "cookie";
 }
 
 function reqIdOf(ctx?: { requestId?: string }): string {
@@ -146,6 +198,101 @@ function reqIdOf(ctx?: { requestId?: string }): string {
 
 function unauthorized(requestId = ""): Response {
   return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
+}
+
+export function sessionExpiredResponse(
+  requestId = "",
+  loginCsrf?: { token: string; setCookie: string },
+): Response {
+  const res = apiError(
+    401,
+    "session_expired",
+    "セッションの有効期限が切れたか、無効化されています。もう一度オーナートークンで開いてください。",
+    requestId,
+    loginCsrf ? { loginCsrfToken: loginCsrf.token } : undefined,
+  );
+  const headers = new Headers(res.headers);
+  headers.append("set-cookie", ownerSessionClearCookie());
+  if (loginCsrf) {
+    headers.append("set-cookie", loginCsrf.setCookie);
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+export function originMismatchResponse(requestId = ""): Response {
+  return apiError(
+    403,
+    "origin_mismatch",
+    "送信元のオリジンが一致しないため処理を拒否しました。",
+    requestId,
+  );
+}
+
+export function csrfFailedResponse(requestId = ""): Response {
+  return apiError(
+    403,
+    "csrf_failed",
+    "CSRF トークンの検証に失敗しました。ページを再読み込みしてからもう一度お試しください。",
+    requestId,
+  );
+}
+
+export async function enforceCookieCsrf(
+  request: Request,
+  auth: OwnerAuthResult,
+  deps: WorkerDeps,
+  requestId = "",
+): Promise<Response | null> {
+  if (auth.kind === "bearer") return null;
+  if (auth.kind !== "cookie") return unauthorized(requestId);
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) {
+    return originMismatchResponse(requestId);
+  }
+  const csrfOk = await verifySessionCsrfHeader(request, {
+    oauthSecret: deps.oauthSecret,
+    ownerTokenSha256: deps.config.ownerTokenSha256,
+    session: auth.session,
+  });
+  if (!csrfOk) {
+    return csrfFailedResponse(requestId);
+  }
+  return null;
+}
+
+async function resolveOwnerForHandler(
+  request: Request,
+  ctx: SetupContext,
+  opts: { requireCsrf?: boolean } = {},
+): Promise<{ ok: true; auth: Extract<OwnerAuthResult, { kind: "bearer" | "cookie" }> } | { ok: false; response: Response }> {
+  const requestId = reqIdOf(ctx);
+  const auth = ctx.auth ?? (await authenticateOwner(request, ctx.deps));
+  if (auth.kind === "unauthenticated") {
+    return { ok: false, response: unauthorized(requestId) };
+  }
+  if (auth.kind === "expired") {
+    const loginCsrf = await issueFormCsrfCookie({
+      oauthSecret: ctx.deps.oauthSecret,
+      ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+      scope: "login",
+    });
+    return { ok: false, response: sessionExpiredResponse(requestId, loginCsrf) };
+  }
+  if (opts.requireCsrf && auth.kind === "cookie") {
+    const csrfErr = await enforceCookieCsrf(request, auth, ctx.deps, requestId);
+    if (csrfErr) return { ok: false, response: csrfErr };
+  }
+  return { ok: true, auth };
+}
+
+function attachCsrf<T extends Record<string, unknown>>(
+  payload: T,
+  auth: Extract<OwnerAuthResult, { kind: "bearer" | "cookie" }>,
+): T {
+  if (auth.kind === "cookie") {
+    return { ...payload, csrfToken: auth.csrfToken };
+  }
+  return payload;
 }
 
 async function readSetupJsonBody(
@@ -622,7 +769,9 @@ export async function handleSetupStatus(
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx);
+  if (!gate.ok) return gate.response;
+  const auth = gate.auth;
   const params = new URL(request.url).searchParams;
   const preview = params.get("preview");
   if (preview) {
@@ -653,29 +802,34 @@ export async function handleSetupStatus(
     }
     const headerSha256 = await sha256Hex(header);
     const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
-    return Response.json({
-      preview: {
-        name: preview,
-        kind,
-        ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
-        exists: header.length > 0 || entries.length > 0,
-        header,
-        headerSha256,
-        entryCount: entries.length,
-        recent: entries
-          .slice(-10)
-          .reverse()
-          .map((e) => ({
-            ...(e.id ? { id: e.id } : {}),
-            at: e.at,
-            via: e.via,
-            body: e.body.slice(0, BODY_PREVIEW_CHARS),
-          })),
-      },
-    });
+    return Response.json(
+      attachCsrf(
+        {
+          preview: {
+            name: preview,
+            kind,
+            ownerAgent: kind === "agent" ? preview.slice("agent-".length) : null,
+            exists: header.length > 0 || entries.length > 0,
+            header,
+            headerSha256,
+            entryCount: entries.length,
+            recent: entries
+              .slice(-10)
+              .reverse()
+              .map((e) => ({
+                ...(e.id ? { id: e.id } : {}),
+                at: e.at,
+                via: e.via,
+                body: e.body.slice(0, BODY_PREVIEW_CHARS),
+              })),
+          },
+        },
+        auth,
+      ),
+    );
   }
   if (params.get("lite") === "1") {
-    return Response.json(await buildLiteStatus(ctx, undefined, preloadedStatus));
+    return Response.json(attachCsrf(await buildLiteStatus(ctx, undefined, preloadedStatus), auth));
   }
   if (params.get("boot") === "1") {
     const [system, status] = await Promise.all([
@@ -683,21 +837,27 @@ export async function handleSetupStatus(
       preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     ]);
     if (!isOnboardingCompleted(system)) {
-      return Response.json(await buildLiteStatus(ctx, system, status));
+      return Response.json(attachCsrf(await buildLiteStatus(ctx, system, status), auth));
     }
-    return Response.json(await buildStatus(ctx, system, status));
+    return Response.json(attachCsrf(await buildStatus(ctx, system, status), auth));
   }
-  return Response.json(await buildStatus(ctx, undefined, preloadedStatus));
+  return Response.json(attachCsrf(await buildStatus(ctx, undefined, preloadedStatus), auth));
 }
 
 // --- Session ---------------------------------------------------------------
 
 const LOGIN_JSON_ALLOWED_KEYS = new Set(["token", "owner_token"]);
+const REVOKE_ALL_SESSIONS_ALLOWED_KEYS = new Set(["expectedConfigVersion"]);
 
 export async function handleSetupLogin(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) {
+    return originMismatchResponse(requestId);
+  }
   const mediaType = parseMediaType(request.headers.get("content-type"));
   let ownerToken = "";
+  let submittedCsrf = "";
   let isForm = false;
   if (mediaType === "application/json") {
     const read = await readSetupJsonBody(request, BODY_LIMITS.login, requestId);
@@ -709,6 +869,7 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       return apiError(400, "invalid_argument", "token は文字列で指定してください。", requestId);
     }
     ownerToken = typeof rawTok === "string" ? rawTok : "";
+    submittedCsrf = request.headers.get(CSRF_HEADER_NAME) ?? "";
   } else if (mediaType === "application/x-www-form-urlencoded") {
     isForm = true;
     let form: URLSearchParams;
@@ -721,6 +882,7 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       throw err;
     }
     ownerToken = form.get("token") ?? form.get("password") ?? form.get("owner_token") ?? "";
+    submittedCsrf = form.get("csrf_token") ?? request.headers.get(CSRF_HEADER_NAME) ?? "";
   } else {
     return apiError(
       415,
@@ -729,6 +891,15 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
       requestId,
     );
   }
+  const csrfOk = await verifyFormCsrfDoubleSubmit(request, {
+    submittedToken: submittedCsrf,
+    oauthSecret: ctx.deps.oauthSecret,
+    ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+    scope: "login",
+  });
+  if (!csrfOk) {
+    return csrfFailedResponse(requestId);
+  }
   const probe = new Request(request.url, {
     headers: { authorization: `Bearer ${ownerToken}` },
   });
@@ -736,11 +907,15 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
     if (isForm) return new Response(null, { status: 302, headers: { location: "/setup?login=failed" } });
     return unauthorized(requestId);
   }
-  const cookie = await ownerSessionSetCookie(ctx.deps.oauthSecret);
+  const issued = await issueOwnerSessionCookie({
+    oauthSecret: ctx.deps.oauthSecret,
+    ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+    ownerSessionEpoch: ctx.deps.config.ownerSessionEpoch ?? 0,
+  });
   if (isForm) {
     return new Response(null, {
       status: 302,
-      headers: { location: "/setup", "set-cookie": cookie },
+      headers: { location: "/setup", "set-cookie": issued.setCookie },
     });
   }
   if (new URL(request.url).searchParams.get("boot") === "1") {
@@ -751,18 +926,121 @@ export async function handleSetupLogin(request: Request, ctx: SetupContext): Pro
     const payload = !isOnboardingCompleted(system)
       ? await buildLiteStatus(ctx, system, status)
       : await buildStatus(ctx, system, status);
-    return Response.json({ ok: true, status: payload }, { headers: { "set-cookie": cookie } });
+    return Response.json(
+      { ok: true, csrfToken: issued.csrfToken, status: { ...payload, csrfToken: issued.csrfToken } },
+      { headers: { "set-cookie": issued.setCookie } },
+    );
   }
-  return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
+  return Response.json(
+    { ok: true, csrfToken: issued.csrfToken },
+    { headers: { "set-cookie": issued.setCookie } },
+  );
 }
 
 export async function handleSetupLogout(request: Request, ctx: SetupContext): Promise<Response> {
-  void request;
-  void ctx;
-  return Response.json(
-    { ok: true },
-    { headers: { "set-cookie": ownerSessionClearCookie() } },
-  );
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const loginCsrf = await issueFormCsrfCookie({
+    oauthSecret: ctx.deps.oauthSecret,
+    ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+    scope: "login",
+  });
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
+  headers.append("set-cookie", ownerSessionClearCookie());
+  headers.append("set-cookie", loginCsrf.setCookie);
+  return new Response(JSON.stringify({ ok: true, loginCsrfToken: loginCsrf.token }), {
+    status: 200,
+    headers,
+  });
+}
+
+export async function handleSetupSessionRevokeAll(
+  request: Request,
+  ctx: SetupContext,
+): Promise<Response> {
+  const requestId = reqIdOf(ctx);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId, { allowEmpty: true });
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, REVOKE_ALL_SESSIONS_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+
+  const snap = ctx.snapshot;
+  if (snap.state === "invalid") {
+    return apiError(
+      503,
+      "config_invalid",
+      "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
+      requestId,
+    );
+  }
+  if (snap.state === "v1" || snap.state === "legacy") {
+    return apiError(
+      409,
+      "migration_required",
+      "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
+      requestId,
+    );
+  }
+
+  let expectedVersion: string | null = snap.version;
+  if ("expectedConfigVersion" in body && body.expectedConfigVersion !== undefined) {
+    const verCheck = extractExpectedConfigVersion(body, requestId);
+    if (!verCheck.ok) return verCheck.response;
+    expectedVersion = verCheck.value;
+    if (snap.version !== expectedVersion) {
+      return apiError(
+        409,
+        "config_conflict",
+        "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+        requestId,
+        { currentConfigVersion: snap.version },
+      );
+    }
+  }
+
+  const system = structuredClone(snap.systemV2 ?? emptySystemConfigV2());
+  system.ownerSessionEpoch = system.ownerSessionEpoch + 1;
+
+  let validated: SystemConfigV2;
+  try {
+    validated = validateSystemConfigV2(system, {
+      ownerTokenSha256: snap.ownerTokenSha256,
+      source: "input",
+    });
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
+
+  try {
+    const saved = await ctx.provider.saveSystemV2(validated, expectedVersion, snap);
+    const loginCsrf = await issueFormCsrfCookie({
+      oauthSecret: ctx.deps.oauthSecret,
+      ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+      scope: "login",
+    });
+    const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
+    headers.append("set-cookie", ownerSessionClearCookie());
+    headers.append("set-cookie", loginCsrf.setCookie);
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        ownerSessionEpoch: validated.ownerSessionEpoch,
+        configVersion: saved.version,
+        loginCsrfToken: loginCsrf.token,
+      }),
+      { status: 200, headers },
+    );
+  } catch (err) {
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    throw err;
+  }
 }
 
 // --- Mutations (each requires expectedConfigVersion and returns fresh status JSON) ---
@@ -871,7 +1149,9 @@ async function mutate(
   fn: (system: SystemConfigV2) => MutateError | null,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
+  const auth = gate.auth;
   const verCheck = extractExpectedConfigVersion(body, requestId);
   if (!verCheck.ok) return verCheck.response;
   const expectedVersion = verCheck.value;
@@ -945,7 +1225,7 @@ async function mutate(
         system: validated,
         migrationRequired: false,
       };
-      return Response.json(await buildLiteStatus(ctx, validated, status, nextSnap));
+      return Response.json(attachCsrf(await buildLiteStatus(ctx, validated, status, nextSnap), auth));
     }
     const saved = await ctx.provider.saveSystemV2(validated, expectedVersion, snap);
     const nextSnap: ConfigSnapshot = {
@@ -956,7 +1236,7 @@ async function mutate(
       system: validated,
       migrationRequired: false,
     };
-    return Response.json(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap));
+    return Response.json(attachCsrf(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap), auth));
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
@@ -1018,7 +1298,8 @@ function addOneAgent(system: SystemConfigV2, raw: unknown): MutateError | null {
 
 export async function handleSetupAgents(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1052,7 +1333,8 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
 
 export async function handleSetupTokenHash(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1074,7 +1356,8 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
 
 export async function handleSetupRevoke(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1111,7 +1394,8 @@ function validSectionList(v: unknown): string[] | null {
 
 export async function handleSetupConfig(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1272,7 +1556,8 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
 
 export async function handleSetupBlocktest(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.blocktest, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1290,7 +1575,8 @@ const HEADER_SHA256_RE = /^[0-9a-f]{64}$/;
 
 export async function handleSetupHeader(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1374,7 +1660,8 @@ export async function handleSetupProposalPrompt(
   ctx: SetupContext,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
@@ -1407,7 +1694,8 @@ export async function handleSetupProposalGenerate(
   ctx: SetupContext,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
@@ -1492,7 +1780,8 @@ export async function handleSetupProposalSave(
   ctx: SetupContext,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1581,7 +1870,8 @@ export async function handleSetupProposalApprove(
   ctx: SetupContext,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1656,7 +1946,8 @@ export async function handleSetupProposalReject(
   ctx: SetupContext,
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
+  if (!gate.ok) return gate.response;
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
   if (!read.ok) return read.response;
   const body = read.body;
@@ -1682,8 +1973,8 @@ export async function handleSetupProposalReject(
 }
 
 export async function handleSetupExport(request: Request, ctx: SetupContext): Promise<Response> {
-  const requestId = reqIdOf(ctx);
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const gate = await resolveOwnerForHandler(request, ctx);
+  if (!gate.ok) return gate.response;
   const files = await ctx.service.exportAll();
   return Response.json(
     { exportedAt: new Date().toISOString(), files },
@@ -1703,25 +1994,32 @@ export async function handleSetupExport(request: Request, ctx: SetupContext): Pr
  * assets; the single inline script is bound by a per-request nonce under
  * a strict CSP.
  */
-export function renderSetupPageResponse(authed: boolean): Response {
+export function renderSetupPageResponse(opts: {
+  authed: boolean;
+  csrfToken?: string | null;
+  loginCsrfToken?: string;
+  loginCsrfSetCookie?: string;
+  clearSessionCookie?: boolean;
+}): Response {
   const nonceBytes = new Uint8Array(16);
   crypto.getRandomValues(nonceBytes);
   let nonce = "";
   for (const b of nonceBytes) nonce += String.fromCharCode(b);
   nonce = btoa(nonce).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const csp = [
-    "default-src 'none'",
-    `script-src 'nonce-${nonce}'`,
-    "style-src 'unsafe-inline'",
-    "connect-src 'self'",
-    "base-uri 'none'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-  ].join("; ");
-  return new Response(setupPageHtml(nonce, authed), {
-    status: authed ? 200 : 401,
-    headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp },
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": buildSetupCsp(nonce),
   });
+  if (opts.clearSessionCookie) {
+    headers.append("set-cookie", ownerSessionClearCookie());
+  }
+  if (opts.loginCsrfSetCookie) {
+    headers.append("set-cookie", opts.loginCsrfSetCookie);
+  }
+  return new Response(
+    setupPageHtml(nonce, opts.authed, opts.csrfToken ?? null, opts.loginCsrfToken ?? ""),
+    { status: opts.authed ? 200 : 401, headers },
+  );
 }
 
 // --- Owner-token-only diagnostics & config recovery (works even when config is invalid) ---
@@ -2116,6 +2414,22 @@ export async function handleSetupRecoveryConfig(
 }
 
 export async function handleSetupPage(request: Request, ctx: SetupContext): Promise<Response> {
-  const authed = await isOwnerRequest(request, ctx.deps);
-  return renderSetupPageResponse(authed);
+  const auth = ctx.auth ?? (await authenticateOwner(request, ctx.deps));
+  if (auth.kind === "cookie") {
+    return renderSetupPageResponse({ authed: true, csrfToken: auth.csrfToken });
+  }
+  if (auth.kind === "bearer") {
+    return renderSetupPageResponse({ authed: true, csrfToken: null });
+  }
+  const loginCsrf = await issueFormCsrfCookie({
+    oauthSecret: ctx.deps.oauthSecret,
+    ownerTokenSha256: ctx.deps.config.ownerTokenSha256,
+    scope: "login",
+  });
+  return renderSetupPageResponse({
+    authed: false,
+    loginCsrfToken: loginCsrf.token,
+    loginCsrfSetCookie: loginCsrf.setCookie,
+    clearSessionCookie: auth.kind === "expired",
+  });
 }

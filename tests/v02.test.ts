@@ -232,11 +232,34 @@ async function tokenRequest(worker: WorkerHandle, fields: Record<string, string>
 async function oauthPair(worker: WorkerHandle, agentId: string): Promise<{ access: string; refresh: string }> {
   const verifier = `verifier-${agentId}-0123456789-abcdefghijklmnopqrstuvwxyz`;
   const challenge = await pkceChallenge(verifier);
+  const formRes = await worker.fetch(
+    new Request(
+      `${ORIGIN}/oauth/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: "client-1",
+        redirect_uri: "https://client.example/callback",
+        state: "st",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        resource: `${ORIGIN}/mcp/${agentId}`,
+      }).toString()}`,
+    ),
+  );
+  assert.equal(formRes.status, 200);
+  const formHtml = await formRes.text();
+  const csrfMatch = /name="csrf_token" value="([^"]+)"/.exec(formHtml);
+  assert.ok(csrfMatch?.[1]);
+  const oauthCsrfCookie = (formRes.headers.get("set-cookie") ?? "").split(";")[0] as string;
   const approve = await worker.fetch(
     new Request(`${ORIGIN}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: ORIGIN,
+        cookie: oauthCsrfCookie,
+      },
       body: new URLSearchParams({
+        csrf_token: csrfMatch[1],
         client_id: "client-1",
         redirect_uri: "https://client.example/callback",
         state: "st",
@@ -371,11 +394,26 @@ function ownerHeaders() {
   return { authorization: "Bearer owner-token" };
 }
 
-async function loginCookie(worker: WorkerHandle): Promise<string> {
+async function fetchLoginCsrf(worker: WorkerHandle): Promise<{ token: string; cookie: string }> {
+  const page = await worker.fetch(new Request(`${ORIGIN}/setup`));
+  const html = await page.text();
+  const m = /name="csrf_token" id="login-csrf" value="([^"]+)"/.exec(html);
+  assert.ok(m?.[1], "expected login csrf_token on GET /setup");
+  const cookie = (page.headers.get("set-cookie") ?? "").split(";")[0] as string;
+  return { token: m[1], cookie };
+}
+
+async function loginSession(worker: WorkerHandle): Promise<{ cookie: string; csrfToken: string }> {
+  const loginCsrf = await fetchLoginCsrf(worker);
   const res = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrf.cookie,
+        "x-ctxbase-csrf": loginCsrf.token,
+      },
       body: JSON.stringify({ token: "owner-token" }),
     }),
   );
@@ -383,7 +421,13 @@ async function loginCookie(worker: WorkerHandle): Promise<string> {
   const setCookie = res.headers.get("set-cookie") as string;
   assert.ok(setCookie.includes("ctxbase_owner_session="));
   assert.ok(setCookie.includes("HttpOnly"));
-  return setCookie.split(";")[0] as string;
+  const json = (await res.json()) as { csrfToken: string };
+  assert.ok(typeof json.csrfToken === "string" && json.csrfToken.length > 0);
+  return { cookie: setCookie.split(";")[0] as string, csrfToken: json.csrfToken };
+}
+
+async function loginCookie(worker: WorkerHandle): Promise<string> {
+  return (await loginSession(worker)).cookie;
 }
 
 test("GUI: /setup serves the unlock screen with a strict CSP, and the session cookie signs the browser in", async () => {
@@ -399,10 +443,16 @@ test("GUI: /setup serves the unlock screen with a strict CSP, and the session co
   assert.ok(lockedHtml.includes('autocomplete="current-password"'));
   assert.ok(!lockedHtml.includes("alice-token"));
 
+  const loginCsrf = await fetchLoginCsrf(worker);
   const bad = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrf.cookie,
+        "x-ctxbase-csrf": loginCsrf.token,
+      },
       body: JSON.stringify({ token: "wrong" }),
     }),
   );
@@ -514,7 +564,10 @@ test("GUI: consent screen skips the token field for session browsers, and typing
   // No session: the token field is present.
   const anon = await worker.fetch(new Request(url));
   assert.equal(anon.status, 200);
-  assert.ok((await anon.text()).includes('name="owner_token"'));
+  const anonHtml = await anon.text();
+  assert.ok(anonHtml.includes('name="owner_token"'));
+  const anonCsrf = /name="csrf_token" value="([^"]+)"/.exec(anonHtml)?.[1] as string;
+  const anonCsrfCookie = (anon.headers.get("set-cookie") ?? "").split(";")[0] as string;
 
   // With the session cookie: no token field, and approval works without it.
   const cookie = await loginCookie(worker);
@@ -522,11 +575,18 @@ test("GUI: consent screen skips the token field for session browsers, and typing
   const authedHtml = await authed.text();
   assert.ok(!authedHtml.includes('name="owner_token"'));
   assert.ok(authedHtml.includes("サインイン済み"));
+  const authedCsrf = /name="csrf_token" value="([^"]+)"/.exec(authedHtml)?.[1] as string;
+  const authedCsrfCookie = (authed.headers.get("set-cookie") ?? "").split(";")[0] as string;
   const approve = await worker.fetch(
     new Request(`${ORIGIN}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: ORIGIN,
+        cookie: `${cookie}; ${authedCsrfCookie}`,
+      },
       body: new URLSearchParams({
+        csrf_token: authedCsrf,
         client_id: "client-1",
         redirect_uri: "https://client.example/callback",
         state: "st",
@@ -545,8 +605,13 @@ test("GUI: consent screen skips the token field for session browsers, and typing
   const approve2 = await worker.fetch(
     new Request(`${ORIGIN}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: ORIGIN,
+        cookie: anonCsrfCookie,
+      },
       body: new URLSearchParams({
+        csrf_token: anonCsrf,
         client_id: "client-1",
         redirect_uri: "https://client.example/callback",
         state: "st",
@@ -813,7 +878,7 @@ test("POST /setup/header updates header, archives all previous entries verbatim,
   assert.equal(badSection.status, 400);
 
   // Owner updates header via session cookie with expectedHeaderSha256 from /setup/status
-  const cookie = await loginCookie(worker);
+  const { cookie, csrfToken } = await loginSession(worker);
   const stBefore = (await (
     await worker.fetch(new Request(`${ORIGIN}/setup/status`, { headers: { cookie } }))
   ).json()) as any;
@@ -823,7 +888,12 @@ test("POST /setup/header updates header, archives all previous entries verbatim,
   const res = await worker.fetch(
     new Request(`${ORIGIN}/setup/header`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: {
+        cookie,
+        origin: ORIGIN,
+        "x-ctxbase-csrf": csrfToken,
+        "content-type": "application/json",
+      },
       body: JSON.stringify({
         section: "shared",
         header: "# shared\n\n正本ドキュメント「統合テスト」",
@@ -1073,7 +1143,8 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
       oauthSecret: OAUTH_SECRET,
     });
 
-  // 1. Unauthenticated GET /setup and GET /setup/status, and session-cookie GET /setup must perform 0 R2 calls.
+  // 1. Unauthenticated GET /setup and GET /setup/status perform 0 R2 calls;
+  //    authenticated GET /setup validates config state & ownerSessionEpoch via ConfigProvider (spec §3.I).
   ops.splice(0);
   const unauthPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`));
   assert.equal(unauthPage.status, 401);
@@ -1086,11 +1157,12 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   assert.equal(unauthStatus.status, 401);
   assert.deepEqual(ops, []);
 
-  const cookie = await loginCookie(newWorker());
+  const { cookie, csrfToken } = await loginSession(newWorker());
+  const cookiePost = { cookie, origin: ORIGIN, "x-ctxbase-csrf": csrfToken, "content-type": "application/json" };
   ops.splice(0);
   const authedPage = await newWorker().fetch(new Request(`${ORIGIN}/setup`, { headers: { cookie } }));
   assert.equal(authedPage.status, 200);
-  assert.deepEqual(ops, []);
+  assert.deepEqual(ops, ["GET_V _system/config.json"]);
   const authedHtml = await authedPage.text();
   assert.ok(authedHtml.includes("var INITIAL_AUTHED = true;"));
 
@@ -1099,7 +1171,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const batchRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/agents?lite=1`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: cookiePost,
       body: JSON.stringify({
         expectedConfigVersion: null,
         add: [
@@ -1135,7 +1207,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   const syncRes = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/agents?lite=1`, {
       method: "POST",
-      headers: { cookie, "content-type": "application/json" },
+      headers: cookiePost,
       body: JSON.stringify({
         expectedConfigVersion: batchJson.configVersion,
         remove: ["chatgpt", "gemini-cli"],
@@ -1168,11 +1240,17 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
   ]);
 
   // 6. POST /setup/login?boot=1 returns session cookie + boot status in a single round trip.
+  const loginCsrf2 = await fetchLoginCsrf(newWorker());
   ops.splice(0);
   const fastLogin = await newWorker().fetch(
     new Request(`${ORIGIN}/setup/login?boot=1`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrf2.cookie,
+        "x-ctxbase-csrf": loginCsrf2.token,
+      },
       body: JSON.stringify({ token: "owner-token" }),
     }),
   );
@@ -1405,13 +1483,19 @@ test("owner admin CLI (scripts/admin.mjs) manages agents, ACL, blocklist, and pr
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const body = Buffer.concat(chunks);
-    const request = new Request(`http://127.0.0.1${req.url}`, {
+    const request = new Request(`http://${req.headers.host || "127.0.0.1"}${req.url}`, {
       method: req.method,
       headers: req.headers as Record<string, string>,
       body: body.length ? body : undefined,
     });
     const response = await worker.fetch(request);
-    res.writeHead(response.status, Object.fromEntries(response.headers));
+    const resHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k !== "set-cookie") resHeaders[k] = v;
+    });
+    const setCookies = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) resHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, resHeaders);
     res.end(Buffer.from(await response.arrayBuffer()));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

@@ -78,10 +78,20 @@ function ownerHeaders() {
 }
 
 async function loginCookie(worker: WorkerHandle): Promise<string> {
+  const page = await worker.fetch(new Request(`${ORIGIN}/setup`));
+  const html = await page.text();
+  const m = /name="csrf_token" id="login-csrf" value="([^"]+)"/.exec(html);
+  assert.ok(m?.[1], "expected login csrf_token on GET /setup");
+  const loginCsrfCookie = (page.headers.get("set-cookie") ?? "").split(";")[0] as string;
   const res = await worker.fetch(
     new Request(`${ORIGIN}/setup/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: loginCsrfCookie,
+        "x-ctxbase-csrf": m[1],
+      },
       body: JSON.stringify({ token: OWNER_TOKEN }),
     }),
   );

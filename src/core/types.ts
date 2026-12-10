@@ -61,6 +61,8 @@ export interface CtxbaseConfig {
   rulesText?: string;
   /** Max characters accepted in one remember call. */
   maxEntryChars?: number;
+  /** Monotonic counter incremented on revoke-all to invalidate all owner browser sessions. */
+  ownerSessionEpoch?: number;
 }
 
 export type ConfigState = "absent" | "legacy" | "v1" | "v2" | "invalid";

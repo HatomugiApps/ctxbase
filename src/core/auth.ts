@@ -172,25 +172,211 @@ export function isRefreshToken(token: string): boolean {
   return token.startsWith("ctxr1.");
 }
 
-// --- Owner browser session (v0.2) ------------------------------------------
-// A signed cookie value ("ctxs1.…") proving the browser once presented the
-// owner token. It carries no authority beyond owner-gated browser pages
-// (/setup, the OAuth consent screen); /export still requires the token
-// itself. Signed with the OAuth secret, so it cannot be forged offline.
+// --- Purpose-separated key derivation (spec §3.I) --------------------------
+// Signing keys for owner sessions, session-bound CSRF tokens, and short-lived
+// form CSRF tokens are derived from `oauthSecret` + purpose label + context
+// (ownerTokenSha256). Rotating the owner token changes ownerTokenSha256 and
+// immediately invalidates all previously signed browser sessions and CSRF tokens.
 
-export const OWNER_SESSION_TTL_SECONDS = 30 * 24 * 3600;
-
-export async function issueOwnerSession(
+export async function derivePurposeKey(
   secret: string,
-  nowSeconds: number,
-  ttlSeconds = OWNER_SESSION_TTL_SECONDS,
+  purpose: string,
+  context = "",
 ): Promise<string> {
-  return signBlob("ctxs1", { sub: "owner", exp: nowSeconds + ttlSeconds, scope: "owner-session" }, secret);
+  return hmac(secret, `ctxbase:kdf:v1:${purpose}:${context}`);
 }
 
-export async function readOwnerSession(token: string, secret: string, nowSeconds: number): Promise<boolean> {
-  const p = await verifyBlob("ctxs1", token, secret, nowSeconds);
-  return p !== null && p.sub === "owner";
+// --- Owner browser session (v2 / spec §3.I) --------------------------------
+// A signed cookie value ("ctxs2.<payload>.<sig>") bound to:
+//   - derived signing key from (oauthSecret, "owner-session", ownerTokenSha256)
+//   - config v2 `ownerSessionEpoch` (bumped by POST /setup/session/revoke-all)
+//   - unique `jti`, `iat`, and `exp` (30 days)
+// Legacy "ctxs1.*" cookies are rejected automatically.
+
+export const OWNER_SESSION_TTL_SECONDS = 30 * 24 * 3600;
+export const FORM_CSRF_TTL_SECONDS = 15 * 60;
+
+export interface OwnerSessionPayload extends SignedPayload {
+  sub: "owner";
+  scope: "owner-session";
+  jti: string;
+  iat: number;
+  exp: number;
+  ownerSessionEpoch: number;
+}
+
+export type OwnerSessionVerifyResult =
+  | { ok: true; payload: OwnerSessionPayload }
+  | { ok: false; reason: "invalid" | "expired" | "epoch_mismatch"; payload?: OwnerSessionPayload };
+
+export async function issueOwnerSession(opts: {
+  oauthSecret: string;
+  ownerTokenSha256: string;
+  ownerSessionEpoch: number;
+  nowSeconds: number;
+  ttlSeconds?: number;
+  jti?: string;
+}): Promise<{ token: string; payload: OwnerSessionPayload }> {
+  if (!opts.oauthSecret) throw new Error("oauthSecret is required");
+  if (!opts.ownerTokenSha256) throw new Error("ownerTokenSha256 is required");
+  if (!Number.isSafeInteger(opts.ownerSessionEpoch) || opts.ownerSessionEpoch < 0) {
+    throw new Error("ownerSessionEpoch must be a non-negative safe integer");
+  }
+  const ttl = opts.ttlSeconds ?? OWNER_SESSION_TTL_SECONDS;
+  const payload: OwnerSessionPayload = {
+    sub: "owner",
+    scope: "owner-session",
+    jti: opts.jti ?? randomToken(18),
+    iat: opts.nowSeconds,
+    exp: opts.nowSeconds + ttl,
+    ownerSessionEpoch: opts.ownerSessionEpoch,
+  };
+  const key = await derivePurposeKey(opts.oauthSecret, "owner-session", opts.ownerTokenSha256);
+  const token = await signBlob("ctxs2", payload, key);
+  return { token, payload };
+}
+
+export async function verifyOwnerSession(
+  token: string,
+  opts: {
+    oauthSecret: string;
+    ownerTokenSha256: string;
+    expectedEpoch: number;
+    nowSeconds: number;
+  },
+): Promise<OwnerSessionVerifyResult> {
+  if (!token || !opts.oauthSecret || !opts.ownerTokenSha256) {
+    return { ok: false, reason: "invalid" };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "ctxs2") {
+    return { ok: false, reason: "invalid" };
+  }
+  const key = await derivePurposeKey(opts.oauthSecret, "owner-session", opts.ownerTokenSha256);
+  const expectedSig = await hmac(key, `${parts[0]}.${parts[1]}`);
+  if (!constantTimeEqual(expectedSig, parts[2] as string)) {
+    return { ok: false, reason: "invalid" };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1] as string)));
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const p = raw as Partial<OwnerSessionPayload>;
+  if (
+    p.sub !== "owner" ||
+    p.scope !== "owner-session" ||
+    typeof p.jti !== "string" ||
+    p.jti.length < 16 ||
+    p.jti.length > 128 ||
+    typeof p.iat !== "number" ||
+    !Number.isFinite(p.iat) ||
+    typeof p.exp !== "number" ||
+    !Number.isFinite(p.exp) ||
+    p.exp < p.iat ||
+    typeof p.ownerSessionEpoch !== "number" ||
+    !Number.isSafeInteger(p.ownerSessionEpoch) ||
+    p.ownerSessionEpoch < 0
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+  const payload = p as OwnerSessionPayload;
+  if (payload.exp < opts.nowSeconds) {
+    return { ok: false, reason: "expired" };
+  }
+  if (payload.ownerSessionEpoch !== opts.expectedEpoch) {
+    return { ok: false, reason: "epoch_mismatch", payload };
+  }
+  return { ok: true, payload };
+}
+
+// --- Session-bound CSRF token (spec §3.I) ----------------------------------
+// Bound to the session's jti, ownerSessionEpoch, ownerTokenSha256, and
+// oauthSecret via a purpose-separated key ("owner-csrf").
+
+export async function deriveSessionCsrfToken(opts: {
+  oauthSecret: string;
+  ownerTokenSha256: string;
+  jti: string;
+  ownerSessionEpoch: number;
+}): Promise<string> {
+  if (!opts.oauthSecret || !opts.ownerTokenSha256 || !opts.jti) {
+    throw new Error("oauthSecret, ownerTokenSha256, and jti are required");
+  }
+  const key = await derivePurposeKey(opts.oauthSecret, "owner-csrf", opts.ownerTokenSha256);
+  const tag = await hmac(key, `v1:${opts.jti}:${opts.ownerSessionEpoch}`);
+  return `ctxcf1.${tag}`;
+}
+
+export async function verifySessionCsrfToken(
+  token: string,
+  opts: {
+    oauthSecret: string;
+    ownerTokenSha256: string;
+    jti: string;
+    ownerSessionEpoch: number;
+  },
+): Promise<boolean> {
+  if (!token || !token.startsWith("ctxcf1.") || !opts.oauthSecret || !opts.ownerTokenSha256 || !opts.jti) {
+    return false;
+  }
+  const expected = await deriveSessionCsrfToken(opts);
+  return constantTimeEqual(token, expected);
+}
+
+// --- Short-lived double-submit form CSRF tokens (login & OAuth consent) ----
+
+export type FormCsrfScope = "login" | "oauth-authorize";
+
+export async function issueFormCsrfToken(opts: {
+  oauthSecret: string;
+  ownerTokenSha256: string;
+  scope: FormCsrfScope;
+  nowSeconds: number;
+  ttlSeconds?: number;
+}): Promise<string> {
+  if (!opts.oauthSecret) throw new Error("oauthSecret is required");
+  const ttl = opts.ttlSeconds ?? FORM_CSRF_TTL_SECONDS;
+  const key = await derivePurposeKey(opts.oauthSecret, `form-csrf:${opts.scope}`, opts.ownerTokenSha256);
+  return signBlob(
+    "ctxff1",
+    {
+      sub: "csrf",
+      scope: opts.scope,
+      nonce: randomToken(16),
+      iat: opts.nowSeconds,
+      exp: opts.nowSeconds + ttl,
+    },
+    key,
+  );
+}
+
+export async function verifyFormCsrfToken(
+  token: string,
+  opts: {
+    oauthSecret: string;
+    ownerTokenSha256: string;
+    scope: FormCsrfScope;
+    nowSeconds: number;
+  },
+): Promise<boolean> {
+  if (!token || !opts.oauthSecret) return false;
+  const key = await derivePurposeKey(opts.oauthSecret, `form-csrf:${opts.scope}`, opts.ownerTokenSha256);
+  const p = await verifyBlob("ctxff1", token, key, opts.nowSeconds);
+  if (!p) return false;
+  return (
+    p.sub === "csrf" &&
+    p.scope === opts.scope &&
+    typeof p.nonce === "string" &&
+    p.nonce.length >= 16 &&
+    typeof p.iat === "number" &&
+    Number.isFinite(p.iat) &&
+    p.exp >= p.iat
+  );
 }
 
 /** PKCE S256: base64url(sha256(verifier)) === challenge */

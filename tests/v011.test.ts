@@ -139,12 +139,35 @@ assert.equal(res.status, 200);
 return ((await res.json()) as any).access_token as string;
 }
 
+async function fetchOAuthCsrf(worker: WorkerHandle, challenge: string): Promise<{ token: string; cookie: string }> {
+const formRes = await worker.fetch(
+new Request(
+authorizeUrl({
+code_challenge: challenge,
+code_challenge_method: "S256",
+resource: `${ORIGIN}/mcp/bob`,
+}),
+),
+);
+assert.equal(formRes.status, 200);
+const html = await formRes.text();
+const m = /name="csrf_token" value="([^"]+)"/.exec(html);
+assert.ok(m?.[1], "expected csrf_token in OAuth form");
+const cookie = (formRes.headers.get("set-cookie") ?? "").split(";")[0] as string;
+return { token: m[1], cookie };
+}
+
 async function approve(worker: WorkerHandle, fields: Record<string, string>): Promise<string> {
+const csrf = await fetchOAuthCsrf(worker, fields.code_challenge ?? "ch");
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/authorize`, {
 method: "POST",
-headers: { "content-type": "application/x-www-form-urlencoded"},
-body: new URLSearchParams(fields).toString(),
+headers: {
+"content-type": "application/x-www-form-urlencoded",
+origin: ORIGIN,
+cookie: csrf.cookie,
+},
+body: new URLSearchParams({ csrf_token: csrf.token, ...fields }).toString(),
 redirect: "manual",
 }),
 );
@@ -254,11 +277,17 @@ const html = await form.text();
 assert.ok(html.includes("/mcp/&lt;agent-id&gt;"));
 assert.ok(html.includes("/setup"));
 
+const csrf = await fetchOAuthCsrf(worker, challenge);
 const res = await worker.fetch(
 new Request(`${ORIGIN}/oauth/authorize`, {
 method: "POST",
-headers: { "content-type": "application/x-www-form-urlencoded"},
+headers: {
+"content-type": "application/x-www-form-urlencoded",
+origin: ORIGIN,
+cookie: csrf.cookie,
+},
 body: new URLSearchParams({
+csrf_token: csrf.token,
 client_id: "client-1",
 redirect_uri: "https://client.example/callback",
 state: "st",

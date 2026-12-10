@@ -41,7 +41,14 @@ import {
   readLimitedFormUrlEncoded,
   readLimitedJsonObject,
 } from "./http.js";
-import { hasOwnerSession, ownerSessionSetCookie } from "./session.js";
+import { buildOAuthCsp, verifySameOrigin } from "./http-security.js";
+import {
+  issueFormCsrfCookie,
+  issueOwnerSessionCookie,
+  ownerSessionClearCookie,
+  verifyFormCsrfDoubleSubmit,
+  verifyOwnerSessionRequest,
+} from "./session.js";
 
 /** Guidance shown when an OAuth client arrives without an agent binding. */
 export const UNBOUND_OAUTH_MESSAGE =
@@ -58,92 +65,81 @@ function esc(s: string): string {
 
 // --- Shared page shell for the browser-facing OAuth screens ---------------
 //
-// The consent screen and the error screens share one self-contained page:
-// inline CSS only, no external fonts/images/scripts, so the Worker can
-// return it standalone. The layout is a centered card; colors follow
-// prefers-color-scheme. Presentation only — form fields and the approval
-// flow are unchanged.
+// Digital Agency Design System (DADS) conventions: light neutral surface,
+// >=3:1 component borders, DADS black+yellow focus ring, >=44px interactive
+// targets, concentric border radii (16px / 12px / 8px), body text >=16px,
+// inline CSS only (strict CSP: default-src 'none'; style-src 'unsafe-inline').
 
 const PAGE_CSS = `
 :root {
-  color-scheme: light dark;
-  --bg: #f3f4f6; --card: #ffffff; --text: #171a1f; --muted: #5c6672;
-  --border: #d8dde4; --accent: #2456d6; --accent-hover: #1c46b4;
-  --ring: rgba(36, 86, 214, .28); --code-bg: #eef1f5; --field-bg: #ffffff;
-  --notice-bg: #edf3fe; --notice-border: #c3d5f8;
-  --error-bg: #fdeeee; --error-border: #efc0c0; --error-text: #8f1d1d;
-  --shadow: 0 12px 32px rgba(16, 24, 40, .10), 0 2px 6px rgba(16, 24, 40, .06);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1114; --card: #1a1d22; --text: #e9ebee; --muted: #9aa4b0;
-    --border: #343b45; --accent: #4f83f8; --accent-hover: #6b97f9;
-    --ring: rgba(79, 131, 248, .35); --code-bg: #272c34; --field-bg: #12151a;
-    --notice-bg: #182a47; --notice-border: #2c4a7c;
-    --error-bg: #3a1e1e; --error-border: #714040; --error-text: #f2b8b8;
-    --shadow: 0 12px 32px rgba(0, 0, 0, .5);
-  }
+  --blue: #0017c1; --blue-dark: #00118f; --blue-active: #000060; --blue-pale: #e8f1fe;
+  --ink: #333333; --gray: #666666; --border: #949494; --border-in: #666666;
+  --divider: #cccccc; --bg: #f2f2f2; --card: #ffffff;
+  --error: #ec0000; --error-bg: #fdecec; --error-text: #a40000;
+  --ok: #197a4b; --ok-bg: #e6f4ec; --focus: #ffd43d;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0; min-height: 100vh; min-height: 100svh;
-  display: grid; place-items: center; padding: 1.25rem;
-  background: var(--bg); color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Hiragino Sans",
-    "Noto Sans JP", Meiryo, sans-serif;
-  line-height: 1.65; -webkit-font-smoothing: antialiased;
+  display: grid; place-items: center; padding: 20px 16px;
+  background: var(--bg); color: var(--ink);
+  font-family: "Noto Sans JP", "Hiragino Kaku Gothic ProN", system-ui, -apple-system, sans-serif;
+  font-size: 16px; line-height: 1.7;
 }
 .card {
-  width: 100%; max-width: 30rem; background: var(--card);
+  width: 100%; max-width: 34rem; background: var(--card);
   border: 1px solid var(--border); border-radius: 16px;
-  box-shadow: var(--shadow); padding: 2rem 1.75rem;
+  padding: 24px;
 }
-.brand { font-size: .8rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
-h1 { font-size: 1.35rem; line-height: 1.4; margin: .35rem 0 .5rem; }
-.lead { margin: 0 0 1.25rem; color: var(--muted); font-size: .95rem; }
+.brand { font-size: 16px; font-weight: 700; letter-spacing: .02em; color: var(--ink); }
+h1 { font-size: 24px; line-height: 1.45; margin: 8px 0 16px; }
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: .88em; background: var(--code-bg); border-radius: 5px;
-  padding: .08em .35em; overflow-wrap: anywhere;
+  font-size: 14px; background: var(--bg); border: 1px solid var(--divider);
+  border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere;
 }
-.summary { border: 1px solid var(--border); border-radius: 12px; padding: 1rem 1.1rem; margin: 0 0 1.25rem; }
-.summary h2 { font-size: .8rem; font-weight: 700; letter-spacing: .06em; color: var(--muted); margin: 0 0 .6rem; }
-.summary dl { margin: 0; display: grid; gap: .55rem; }
-.summary .row { display: grid; grid-template-columns: 7.5rem 1fr; gap: .75rem; align-items: baseline; }
-.summary dt { font-size: .85rem; color: var(--muted); }
-.summary dd { margin: 0; font-size: .95rem; overflow-wrap: anywhere; }
-.notice { background: var(--notice-bg); border: 1px solid var(--notice-border); border-radius: 12px; padding: .9rem 1.1rem; font-size: .95rem; }
-.notice p { margin: .4rem 0; }
+.summary {
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 16px; margin: 0 0 16px; background: #fafafa;
+}
+.summary dl { margin: 0; display: grid; gap: 10px; }
+.summary .row { display: grid; grid-template-columns: 8.5rem 1fr; gap: 12px; align-items: baseline; }
+.summary dt { font-size: 14px; font-weight: 700; color: var(--gray); }
+.summary dd { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.notice {
+  background: var(--blue-pale); border: 1px solid var(--blue);
+  border-radius: 12px; padding: 14px 16px; margin: 0 0 16px;
+}
+.notice p { margin: 6px 0; }
 .notice p:first-child { margin-top: 0; }
 .notice p:last-child { margin-bottom: 0; }
-form { display: grid; gap: 1rem; }
-.intro { margin: 0; font-size: .95rem; }
-.field { display: grid; gap: .35rem; }
-.field-label { font-size: .9rem; font-weight: 600; }
-input[type="password"], select {
-  width: 100%; font: inherit; color: var(--text); background: var(--field-bg);
-  border: 1px solid var(--border); border-radius: 10px; padding: .65rem .8rem;
+form { display: grid; gap: 16px; }
+.field { display: grid; gap: 6px; }
+.field-label { font-size: 16px; font-weight: 700; }
+input[type="password"] {
+  width: 100%; min-height: 44px; font: inherit; color: var(--ink);
+  background: #ffffff; border: 1px solid var(--border-in); border-radius: 8px;
+  padding: 9px 12px;
 }
-input[type="password"]:focus, select:focus {
-  outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring);
+input[type="password"]:hover { border-color: #000000; }
+input[type="password"]:focus-visible, button:focus-visible {
+  outline: 4px solid #000000; outline-offset: 2px; box-shadow: 0 0 0 2px var(--focus);
 }
 button {
-  font: inherit; font-weight: 700; color: #fff; background: var(--accent);
-  border: 1px solid transparent; border-radius: 10px; padding: .75rem 1rem;
-  cursor: pointer; width: 100%;
+  font: inherit; font-weight: 700; color: #ffffff; background: var(--blue);
+  border: 1px solid var(--blue); border-radius: 8px; padding: 10px 20px;
+  min-height: 44px; cursor: pointer; width: 100%;
 }
-button:hover { background: var(--accent-hover); }
-button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+button:hover { background: var(--blue-dark); border-color: var(--blue-dark); }
+button:active { background: var(--blue-active); border-color: var(--blue-active); }
 .alert {
-  background: var(--error-bg); border: 1px solid var(--error-border);
-  color: var(--error-text); border-radius: 12px; padding: .9rem 1.1rem;
-  font-size: .95rem; overflow-wrap: anywhere;
+  background: var(--error-bg); border: 1px solid var(--error);
+  color: var(--error-text); border-radius: 12px; padding: 14px 16px;
+  overflow-wrap: anywhere;
 }
-.footnote { margin: 1rem 0 0; font-size: .85rem; color: var(--muted); }
 @media (max-width: 480px) {
-  .card { padding: 1.5rem 1.15rem; }
-  .summary .row { grid-template-columns: 1fr; gap: .1rem; }
+  .card { padding: 20px 16px; }
+  .summary .row { grid-template-columns: 1fr; gap: 2px; }
 }
 `;
 
@@ -159,16 +155,28 @@ ${body}
 </body></html>`;
 }
 
-/** Error screen in the same card style; status and message text are unchanged. */
-function errorResponse(status: number, message: string): Response {
+/** Error screen in the DADS card style with strict OAuth CSP. */
+function errorResponse(
+  status: number,
+  message: string,
+  opts: {
+    currentOrigin?: string;
+    errorCode?: string;
+    clearSessionCookie?: boolean;
+  } = {},
+): Response {
+  const errAttr = opts.errorCode ? ` data-error="${esc(opts.errorCode)}"` : "";
   const body = `  <div class="brand">ctxbase</div>
-  <h1>エラーが発生しました</h1>
-  <div class="alert" role="alert">${esc(message)}</div>
-  <p class="footnote">内容を確認して、もう一度お試しください。</p>`;
-  return new Response(pageHtml("ctxbase — エラー", body), {
-    status,
-    headers: { "content-type": "text/html; charset=utf-8" },
+  <h1>接続を承認できませんでした</h1>
+  <div class="alert" role="alert"${errAttr}>${esc(message)}</div>`;
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": buildOAuthCsp(opts.currentOrigin ?? "", null),
   });
+  if (opts.clearSessionCookie) {
+    headers.append("set-cookie", ownerSessionClearCookie());
+  }
+  return new Response(pageHtml("ctxbase — エラー", body), { status, headers });
 }
 
 function validRedirectUri(uri: string): boolean {
@@ -294,19 +302,34 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   const challenge = p.get("code_challenge") ?? "";
   const method = p.get("code_challenge_method") ?? "";
   if (p.get("response_type") !== "code" || !clientId || !validRedirectUri(redirectUri) || !challenge || method !== "S256") {
-    return errorResponse(400, "invalid authorization request");
+    return errorResponse(400, "認可リクエストの内容が正しくありません。", {
+      currentOrigin: url.origin,
+      errorCode: "invalid_request",
+    });
   }
   const binding = resolveBoundAgent((k) => p.get(k), url.origin, deps);
   if (binding.error) {
-    return errorResponse(400, `invalid authorization request: ${binding.error}`);
+    return errorResponse(400, binding.error, {
+      currentOrigin: url.origin,
+      errorCode: "invalid_request",
+    });
   }
   if (!binding.agent) {
     // v0.2: OAuth requires the per-agent URL. There is deliberately no
     // screen on which a human chooses which agent a client acts as — that
     // choice is where the v0.1 provenance mix-up happened.
-    return errorResponse(400, UNBOUND_OAUTH_MESSAGE);
+    return errorResponse(400, UNBOUND_OAUTH_MESSAGE, {
+      currentOrigin: url.origin,
+      errorCode: "invalid_request",
+    });
   }
+  const oauthCsrf = await issueFormCsrfCookie({
+    oauthSecret: deps.oauthSecret,
+    ownerTokenSha256: deps.config.ownerTokenSha256,
+    scope: "oauth-authorize",
+  });
   const hidden = `
+  <input type="hidden" name="csrf_token" value="${esc(oauthCsrf.token)}">
   <input type="hidden" name="client_id" value="${esc(clientId)}">
   <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
   <input type="hidden" name="state" value="${esc(state)}">
@@ -314,26 +337,27 @@ export async function handleAuthorizeGet(request: Request, deps: WorkerDeps): Pr
   <input type="hidden" name="resource" value="${esc(p.get("resource") ?? "")}">
   <input type="hidden" name="agent" value="${esc(p.get("agent") ?? "")}">`;
   // Bound by the connection URL: the agent is fixed here and shown, not chosen.
-  // Owner authentication: a browser that already holds the owner session
-  // (from /setup or a previous approval) skips the token field entirely —
-  // the consent click remains, the typing does not.
-  const sessionAuthed = await hasOwnerSession(request, deps.oauthSecret);
+  // Owner authentication: a browser that holds a valid, non-revoked owner session
+  // skips the token field, while the explicit consent click is NEVER skipped.
+  const sessionRes = await verifyOwnerSessionRequest(request, {
+    oauthSecret: deps.oauthSecret,
+    ownerTokenSha256: deps.config.ownerTokenSha256,
+    expectedEpoch: deps.config.ownerSessionEpoch ?? 0,
+  });
+  const sessionAuthed = sessionRes.ok;
+  const staleSessionCookie = !sessionRes.ok && sessionRes.reason !== "missing";
   const identityBlock = `<div class="notice">
 <p><strong>この接続は <code>${esc(binding.agent)}</code> として記録されます。</strong></p>
-<p>名乗りは接続 URL（<code>/mcp/${esc(binding.agent)}</code>）から決まります。この画面では変更できません。別の AI として接続したい場合は、その AI 用の URL から接続し直してください。</p>
-<p>承認はオーナーのみが行えます。${sessionAuthed ? "このブラウザはオーナーとしてサインイン済みです。" : "オーナートークンを入力してください。"}</p>
+<p>${sessionAuthed ? "このブラウザはオーナーとしてサインイン済みです。" : "承認するにはオーナートークンを入力してください。"}</p>
 </div>`;
-  const summaryAgent = `<code>${esc(binding.agent)}</code>（接続 URL で固定）`;
   const body = `  <div class="brand">ctxbase</div>
-  <h1>ctxbase への接続を承認</h1>
-  <p class="lead">クライアント <code>${esc(clientId)}</code> が共有記憶に接続しようとしています。</p>
+  <h1>接続の承認</h1>
   <section class="summary" aria-label="承認の内容">
-    <h2>承認の内容</h2>
     <dl>
       <div class="row"><dt>クライアント</dt><dd><code>${esc(clientId)}</code></dd></div>
-      <div class="row"><dt>名乗る AI</dt><dd>${summaryAgent}</dd></div>
+      <div class="row"><dt>名乗る AI</dt><dd><code>${esc(binding.agent)}</code></dd></div>
       <div class="row"><dt>許可する操作</dt><dd>共有記憶の読み取り・追記・検索</dd></div>
-      <div class="row"><dt>承認後の戻り先</dt><dd><code>${esc(redirectUri)}</code></dd></div>
+      <div class="row"><dt>戻り先</dt><dd><code>${esc(redirectUri)}</code></dd></div>
     </dl>
   </section>
   <form method="post" action="/oauth/authorize">${hidden}
@@ -341,13 +365,18 @@ ${identityBlock}
 ${sessionAuthed
     ? `    <input type="hidden" name="owner_session" value="1">`
     : `    <label class="field"><span class="field-label">オーナートークン</span>
-      <input type="password" name="owner_token" autocomplete="current-password"></label>`}
+      <input type="password" name="owner_token" autocomplete="current-password" required></label>`}
     <button type="submit">承認する</button>
-  </form>
-  <p class="footnote">承認すると、このクライアントは上記の AI として共有記憶を読み書きできるようになります。</p>`;
-  return new Response(pageHtml("ctxbase — 接続の承認", body), {
-    headers: { "content-type": "text/html; charset=utf-8" },
+  </form>`;
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": buildOAuthCsp(url.origin, redirectUri),
   });
+  headers.append("set-cookie", oauthCsrf.setCookie);
+  if (staleSessionCookie) {
+    headers.append("set-cookie", ownerSessionClearCookie());
+  }
+  return new Response(pageHtml("ctxbase — 接続の承認", body), { headers });
 }
 
 export async function handleAuthorizePost(
@@ -355,6 +384,14 @@ export async function handleAuthorizePost(
   deps: WorkerDeps,
   requestId = "",
 ): Promise<Response> {
+  const origin = new URL(request.url).origin;
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) {
+    return errorResponse(403, "送信元のオリジンが一致しないため処理を拒否しました。", {
+      currentOrigin: origin,
+      errorCode: "origin_mismatch",
+    });
+  }
   let form: URLSearchParams;
   try {
     form = await readLimitedFormUrlEncoded(request, BODY_LIMITS.oauth);
@@ -364,35 +401,83 @@ export async function handleAuthorizePost(
     }
     throw err;
   }
+  const csrfOk = await verifyFormCsrfDoubleSubmit(request, {
+    submittedToken: form.get("csrf_token"),
+    oauthSecret: deps.oauthSecret,
+    ownerTokenSha256: deps.config.ownerTokenSha256,
+    scope: "oauth-authorize",
+  });
+  if (!csrfOk) {
+    return errorResponse(
+      403,
+      "CSRF トークンの検証に失敗しました。ページを再読み込みしてからもう一度お試しください。",
+      { currentOrigin: origin, errorCode: "csrf_failed" },
+    );
+  }
   const clientId = form.get("client_id") ?? "";
   const redirectUri = form.get("redirect_uri") ?? "";
   const state = form.get("state") ?? "";
   const challenge = form.get("code_challenge") ?? "";
   const ownerToken = form.get("owner_token") ?? "";
-  if (!validRedirectUri(redirectUri)) return errorResponse(400, "invalid redirect_uri");
-  // Owner authentication: the session cookie (this browser typed the token
-  // once before) or the token itself. The consent click is always required.
-  const viaSession =
-    (form.get("owner_session") ?? "") === "1" &&
-    (await hasOwnerSession(request, deps.oauthSecret));
+  if (!validRedirectUri(redirectUri)) {
+    return errorResponse(400, "戻り先 URL（redirect_uri）が正しくありません。", {
+      currentOrigin: origin,
+      errorCode: "invalid_request",
+    });
+  }
+  // Owner authentication: a valid, non-revoked session cookie or the owner token itself.
+  // The explicit consent submit is always required.
+  let viaSession = false;
+  if ((form.get("owner_session") ?? "") === "1") {
+    const sess = await verifyOwnerSessionRequest(request, {
+      oauthSecret: deps.oauthSecret,
+      ownerTokenSha256: deps.config.ownerTokenSha256,
+      expectedEpoch: deps.config.ownerSessionEpoch ?? 0,
+    });
+    if (sess.ok) {
+      viaSession = true;
+    } else if (!ownerToken) {
+      return errorResponse(
+        401,
+        "セッションの有効期限が切れたか、無効化されています。ページを再読み込みし、オーナートークンで承認し直してください。",
+        {
+          currentOrigin: origin,
+          errorCode: "session_expired",
+          clearSessionCookie: sess.reason !== "missing",
+        },
+      );
+    }
+  }
   let viaToken = false;
   if (!viaSession) {
     const hash = await sha256Hex(ownerToken);
     viaToken = constantTimeEqual(hash, deps.config.ownerTokenSha256);
     if (!viaToken) {
-      return errorResponse(403, "owner authentication failed");
+      return errorResponse(403, "オーナートークンが一致しません。内容を確認してもう一度お試しください。", {
+        currentOrigin: origin,
+        errorCode: "unauthorized",
+      });
     }
   }
   // Re-derive the binding from the carried resource/agent fields. When the
   // request is bound, any agent_id in the form is ignored — the URL decided.
-  const origin = new URL(request.url).origin;
   const binding = resolveBoundAgent(
     (k) => form.get(k),
     origin,
     deps,
   );
-  if (binding.error) return errorResponse(400, binding.error);
-  if (!binding.agent) return errorResponse(400, UNBOUND_OAUTH_MESSAGE);
+  if (binding.error) {
+    return errorResponse(400, binding.error, {
+      currentOrigin: origin,
+      errorCode: "invalid_request",
+    });
+  }
+  if (!binding.agent) {
+    return errorResponse(400, UNBOUND_OAUTH_MESSAGE, {
+      currentOrigin: origin,
+      errorCode: "invalid_request",
+    });
+  }
   const agentId = binding.agent;
   const now = Math.floor(Date.now() / 1000);
   const code = await issueAuthCode(
@@ -402,11 +487,20 @@ export async function handleAuthorizePost(
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
   if (state) target.searchParams.set("state", state);
-  const headers = new Headers({ location: target.toString() });
+  const headers = new Headers({
+    location: target.toString(),
+    "content-security-policy": buildOAuthCsp(origin, redirectUri),
+  });
   if (viaToken) {
-    // Typing the token once signs this browser in (same session as /setup),
+    // Typing the token once signs this browser in (same v2 epoch-bound session as /setup),
     // so later approvals from this browser need only the consent click.
-    headers.append("set-cookie", await ownerSessionSetCookie(deps.oauthSecret));
+    const issued = await issueOwnerSessionCookie({
+      oauthSecret: deps.oauthSecret,
+      ownerTokenSha256: deps.config.ownerTokenSha256,
+      ownerSessionEpoch: deps.config.ownerSessionEpoch ?? 0,
+      nowSeconds: now,
+    });
+    headers.append("set-cookie", issued.setCookie);
   }
   return new Response(null, { status: 302, headers });
 }

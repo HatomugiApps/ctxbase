@@ -1704,5 +1704,6 @@ export function combineConfig(
   if (system.maxEntryChars !== undefined) {
     combined.maxEntryChars = system.maxEntryChars;
   }
+  combined.ownerSessionEpoch = "ownerSessionEpoch" in system ? system.ownerSessionEpoch : 0;
   return combined;
 }

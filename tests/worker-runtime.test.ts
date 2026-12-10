@@ -513,6 +513,30 @@ test(
       const futureProtoJson = (await futureProto.json()) as { result?: { protocolVersion?: string } };
       assert.equal(futureProtoJson.result?.protocolVersion, "2025-06-18");
 
+      // Stage 6 I in real workerd: security headers, Cache-Control policy, OPTIONS 405 (no CORS), and session revoke-all
+      const optRes = await worker.fetch("/mcp/alice", { method: "OPTIONS" });
+      assert.equal(optRes.status, 405);
+      assert.equal(optRes.headers.get("access-control-allow-origin"), null);
+      assert.equal(optRes.headers.get("x-frame-options"), "DENY");
+      assert.equal(optRes.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(optRes.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(optRes.headers.get("cache-control"), "no-store");
+
+      const metaRes = await worker.fetch("/.well-known/oauth-authorization-server");
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.headers.get("cache-control"), "public, max-age=300");
+
+      const revAllRes = await worker.fetch("/setup/session/revoke-all", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(revAllRes.status, 200);
+      assert.equal(revAllRes.headers.get("cache-control"), "no-store");
+      const revAllJson = (await revAllRes.json()) as { ok: boolean; ownerSessionEpoch: number };
+      assert.equal(revAllJson.ok, true);
+      assert.equal(revAllJson.ownerSessionEpoch, 1);
+
       // Recovery transactions endpoint works cleanly via real DO
       const recRes = await worker.fetch("/setup/recovery/transactions", {
         method: "POST",
