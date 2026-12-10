@@ -12,6 +12,39 @@ import {
   type AgentIdentity,
   type MemoryService,
 } from "../core/index.js";
+import {
+  BODY_LIMITS,
+  HttpRequestError,
+  assertContentType,
+  httpRequestErrorResponse,
+  methodNotAllowedResponse,
+  readLimitedText,
+} from "./http.js";
+
+/** Supported MCP protocol versions (oldest -> newest, spec §3.J). */
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+] as const;
+
+export const LATEST_MCP_PROTOCOL_VERSION =
+  SUPPORTED_MCP_PROTOCOL_VERSIONS[SUPPORTED_MCP_PROTOCOL_VERSIONS.length - 1]!;
+
+/**
+ * Negotiate MCP protocolVersion: if the requested version is in the supported
+ * list, return it; otherwise return the latest supported version without error
+ * and without echoing unknown client values (spec §3.J).
+ */
+export function negotiateProtocolVersion(requested: unknown): string {
+  if (
+    typeof requested === "string" &&
+    (SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+  ) {
+    return requested;
+  }
+  return LATEST_MCP_PROTOCOL_VERSION;
+}
 
 const TOOLS = [
   {
@@ -53,10 +86,22 @@ const TOOLS = [
 ] as const;
 
 interface JsonRpcRequest {
-  jsonrpc?: string;
-  id?: string | number | null;
-  method?: string;
-  params?: Record<string, unknown>;
+  jsonrpc?: unknown;
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isValidRpcId(id: unknown): id is string | number | null {
+  return (
+    id === null ||
+    typeof id === "string" ||
+    (typeof id === "number" && Number.isFinite(id))
+  );
 }
 
 function rpcResult(id: string | number | null, result: unknown): Response {
@@ -94,18 +139,27 @@ async function callTool(
       }
       case "remember": {
         // NOTE: identity comes only from the authenticated credentials.
-        // Any author/agent/id fields inside args are deliberately ignored.
-        const res = await service.remember(agent, String(args.section ?? ""), String(args.text ?? ""));
+        // Any author/via/id/allowBlockedOverride fields inside args are deliberately ignored.
+        if (typeof args.section !== "string") {
+          return toolText("[invalid_argument] section は文字列で指定してください。", true);
+        }
+        if (typeof args.text !== "string") {
+          return toolText("[invalid_argument] text は文字列で指定してください。", true);
+        }
+        const res = await service.remember(agent, args.section, args.text);
         return toolText(
           `追記しました（section: ${res.section}, at: ${res.at}, id: ${res.id}, op: ${res.operationId}${res.rotated ? ", 古い記録を過去ログへ移動済み" : ""}）。`,
         );
       }
       case "search": {
-        const res = await service.search(agent, String(args.query ?? ""));
+        if (typeof args.query !== "string") {
+          return toolText("[invalid_argument] query は文字列で指定してください。", true);
+        }
+        const res = await service.search(agent, args.query);
         return toolText(res.text);
       }
       default:
-        return toolText(`未知のツールです: ${name}`, true);
+        return toolText(`[unknown_tool] 未知のツールです: ${name}`, true);
     }
   } catch (err) {
     if (
@@ -122,28 +176,72 @@ async function callTool(
   }
 }
 
+export interface HandleMcpOptions {
+  /** Pre-parsed JSON payload (already bounded & Content-Type checked by caller). */
+  parsedBody?: unknown;
+  /** Request ID for correlation in error data. */
+  requestId?: string;
+}
+
 export async function handleMcp(
   request: Request,
   service: MemoryService,
   agent: AgentIdentity,
+  opts: HandleMcpOptions = {},
 ): Promise<Response> {
+  const requestId = opts.requestId ?? "";
   if (request.method !== "POST") {
-    return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
+    return methodNotAllowedResponse(["POST"], requestId, "mcp");
   }
-  let body: JsonRpcRequest;
-  try {
-    body = (await request.json()) as JsonRpcRequest;
-  } catch {
-    return rpcError(null, -32700, "parse error");
+
+  let rawParsed: unknown;
+  if ("parsedBody" in opts) {
+    rawParsed = opts.parsedBody;
+  } else {
+    try {
+      assertContentType(request, ["application/json"]);
+      const text = await readLimitedText(request, BODY_LIMITS.mcp);
+      try {
+        rawParsed = JSON.parse(text);
+      } catch {
+        return rpcError(null, -32700, "parse error", 200, requestId ? { error: "parse_error", requestId } : undefined);
+      }
+    } catch (err) {
+      if (err instanceof HttpRequestError) {
+        return httpRequestErrorResponse(err, requestId, "mcp");
+      }
+      throw err;
+    }
   }
-  const id = body.id ?? null;
+
+  if (!isPlainObject(rawParsed)) {
+    return rpcError(null, -32600, "invalid request", 200, requestId ? { error: "invalid_request", requestId } : undefined);
+  }
+  const body = rawParsed as JsonRpcRequest;
+
+  if (body.jsonrpc !== undefined && body.jsonrpc !== "2.0") {
+    return rpcError(null, -32600, "invalid jsonrpc version", 200, requestId ? { error: "invalid_request", requestId } : undefined);
+  }
+  if (body.id !== undefined && !isValidRpcId(body.id)) {
+    return rpcError(null, -32600, "invalid request id", 200, requestId ? { error: "invalid_request", requestId } : undefined);
+  }
+  const id: string | number | null = body.id === undefined ? null : (body.id as string | number | null);
   const isNotification = body.id === undefined || body.id === null;
+
+  if (typeof body.method !== "string" || body.method.length === 0) {
+    return rpcError(id, -32600, "invalid method", 200, requestId ? { error: "invalid_request", requestId } : undefined);
+  }
+
+  if (body.params !== undefined && !isPlainObject(body.params)) {
+    return rpcError(id, -32602, "params must be an object", 200, requestId ? { error: "invalid_params", requestId } : undefined);
+  }
+  const params = (body.params ?? {}) as Record<string, unknown>;
+
   switch (body.method) {
     case "initialize": {
-      const params = body.params ?? {};
-      const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-03-26";
+      const protocolVersion = negotiateProtocolVersion(params.protocolVersion);
       return rpcResult(id, {
-        protocolVersion: requested,
+        protocolVersion,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "ctxbase", version: VERSION },
         instructions:
@@ -156,11 +254,15 @@ export async function handleMcp(
     case "tools/list":
       return rpcResult(id, { tools: TOOLS });
     case "tools/call": {
-      const params = body.params ?? {};
-      const name = String(params.name ?? "");
+      if (typeof params.name !== "string" || params.name.length === 0) {
+        return rpcError(id, -32602, "params.name must be a non-empty string", 200, requestId ? { error: "invalid_params", requestId } : undefined);
+      }
+      if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+        return rpcError(id, -32602, "params.arguments must be an object", 200, requestId ? { error: "invalid_params", requestId } : undefined);
+      }
       const args = (params.arguments ?? {}) as Record<string, unknown>;
       try {
-        const result = await callTool(service, agent, name, args);
+        const result = await callTool(service, agent, params.name, args);
         return rpcResult(id, result);
       } catch (err) {
         if (
@@ -168,13 +270,22 @@ export async function handleMcp(
           err instanceof TransactionConflictError ||
           err instanceof TransactionInvalidError
         ) {
-          return rpcError(id, -32000, `[${err.code}] ${err.message}`, 503, { error: err.code });
+          return rpcError(id, -32000, `[${err.code}] ${err.message}`, 503, {
+            error: err.code,
+            ...(requestId ? { requestId } : {}),
+          });
         }
         throw err;
       }
     }
     default:
       if (isNotification) return new Response(null, { status: 202 });
-      return rpcError(id, -32601, `method not found: ${body.method ?? ""}`);
+      return rpcError(
+        id,
+        -32601,
+        `method not found: ${body.method}`,
+        200,
+        requestId ? { error: "method_not_found", requestId } : undefined,
+      );
   }
 }

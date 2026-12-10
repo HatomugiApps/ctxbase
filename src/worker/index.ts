@@ -1,4 +1,4 @@
-// ctxbase worker entrypoint: routing, auth, and adapter wiring.
+// ctxbase worker entrypoint: routing, auth, rate limiting, body limits, and adapter wiring.
 //
 // Routes:
 //   POST /mcp                                  MCP endpoint (agent Bearer or OAuth access token)
@@ -10,6 +10,8 @@
 //   POST /setup/agents | /setup/token-hash | /setup/config | /setup/revoke | /setup/blocktest | /setup/header
 //   POST /setup/proposals | /setup/proposals/prompt | /setup/proposals/generate | /setup/proposals/approve | /setup/proposals/reject
 //   GET  /setup/export                         owner-only export for the GUI (v0.2)
+//   GET  /setup/diagnostics | /setup/recovery/config/history
+//   POST /setup/recovery/config | /setup/recovery/transactions
 //   GET  /.well-known/oauth-authorization-server
 //   GET  /.well-known/oauth-protected-resource[/mcp/<agent-id>]
 //   POST /oauth/register | GET,POST /oauth/authorize | POST /oauth/token
@@ -59,13 +61,32 @@ import { SectionAppender } from "./append-do.js";
 import {
   StaticConfigProvider,
   StorageConfigProvider,
+  isOwnerToken,
+  isOwnerTokenHash,
   resolveIdentity,
   type ConfigCacheBox,
   type ConfigProvider,
   type ConfigSnapshot,
   type WorkerDeps,
 } from "./config.js";
-import { isOwnerToken } from "./config.js";
+import {
+  BODY_LIMITS,
+  HttpRequestError,
+  apiError,
+  assertContentLengthWithinLimit,
+  assertContentType,
+  emitLog,
+  generateRequestId,
+  httpRequestErrorResponse,
+  internalErrorResponse,
+  methodNotAllowedResponse,
+  notFoundResponse,
+  rateLimitedResponse,
+  readLimitedText,
+  withRequestId,
+  type ErrorSurface,
+  type StructuredLogger,
+} from "./http.js";
 import { handleMcp } from "./mcp.js";
 import {
   authorizationServerMetadata,
@@ -80,6 +101,13 @@ import {
   type PromotionLlmEnv,
   type ProposalGenerator,
 } from "./promotion-llm.js";
+import {
+  checkRateLimit,
+  extractUnauthClientKey,
+  isOwnerTransferPath,
+  type RateLimitBucket,
+  type RateLimiterBindings,
+} from "./rate-limit.js";
 import { hasOwnerSession } from "./session.js";
 import {
   buildPreviewResponse,
@@ -104,6 +132,7 @@ import {
   handleSetupRevoke,
   handleSetupStatus,
   handleSetupTokenHash,
+  isOwnerRequest,
   renderSetupPageResponse,
   type SetupContext,
 } from "./setup.js";
@@ -125,7 +154,23 @@ export interface Env extends PromotionLlmEnv {
   CTXBASE_OAUTH_SECRET: string;
   /** Optional Durable Object namespace for per-section append serialization. */
   SECTION_APPENDER?: DurableObjectNamespace;
+  /** Workers Rate Limiting bindings (spec §3.J, fixed namespace_id "1001"-"1005"). */
+  PUBLIC_RATE_LIMITER?: RateLimit;
+  AUTH_RATE_LIMITER?: RateLimit;
+  MCP_RATE_LIMITER?: RateLimit;
+  EXPENSIVE_RATE_LIMITER?: RateLimit;
+  OWNER_TRANSFER_RATE_LIMITER?: RateLimit;
 }
+
+export type OwnerTransferHandler = (
+  request: Request,
+  ctx: {
+    pathname: string;
+    requestId: string;
+    storage: StoragePort;
+    provider: ConfigProvider;
+  },
+) => Promise<Response>;
 
 async function rethrowDoError(res: Response): Promise<never> {
   const data = (await res.json().catch(() => null)) as {
@@ -297,6 +342,39 @@ export interface WorkerHandle {
   fetch(request: Request): Promise<Response>;
 }
 
+function hasBearerHeader(request: Request): boolean {
+  const header = request.headers.get("authorization") ?? "";
+  return /^Bearer\s+.+$/i.test(header.trim());
+}
+
+function hasAuthAttemptHeader(request: Request): boolean {
+  return Boolean(request.headers.get("authorization") || request.headers.get("cookie"));
+}
+
+function surfaceForPath(pathname: string): ErrorSurface {
+  if (pathname.startsWith("/oauth/")) return "oauth";
+  if (pathname === "/mcp" || MCP_AGENT_PATH_RE.test(pathname)) return "mcp";
+  return "admin";
+}
+
+function routeKindForPath(pathname: string): string {
+  if (pathname === "/health") return "health";
+  if (pathname === "/") return "root";
+  if (pathname.startsWith("/.well-known/oauth-")) return "oauth_metadata";
+  if (pathname === "/oauth/register") return "oauth_register";
+  if (pathname === "/oauth/authorize") return "oauth_authorize";
+  if (pathname === "/oauth/token") return "oauth_token";
+  if (pathname === "/mcp" || MCP_AGENT_PATH_RE.test(pathname)) return "mcp";
+  if (pathname === "/export" || pathname === "/setup/export") return "export";
+  if (pathname === "/setup/login") return "setup_login";
+  if (pathname === "/setup/logout") return "setup_logout";
+  if (pathname === "/setup/diagnostics") return "setup_diagnostics";
+  if (pathname === "/setup/proposals/generate") return "setup_proposal_generate";
+  if (isOwnerTransferPath(pathname)) return "owner_transfer";
+  if (pathname === "/setup" || pathname.startsWith("/setup/")) return "setup_admin";
+  return "unknown";
+}
+
 export function createWorker(deps: {
   storage: StoragePort;
   config?: CtxbaseConfig;
@@ -306,6 +384,12 @@ export function createWorker(deps: {
   proposalGenerator?: ProposalGenerator | null;
   /** Optional background runner (Cloudflare ExecutionContext.waitUntil in production). */
   scheduleBackground?: (task: Promise<unknown>) => void;
+  /** Cloudflare Workers Rate Limiting bindings (spec §3.J). */
+  rateLimiters?: RateLimiterBindings;
+  /** Structured logger sink (spec §4.2). */
+  logger?: StructuredLogger;
+  /** Optional backup/restore transfer handler hook (wired to OWNER_TRANSFER_RATE_LIMITER; full impl in Stage 10 K). */
+  transferHandler?: OwnerTransferHandler;
 }): WorkerHandle {
   const provider: ConfigProvider =
     deps.configProvider ?? new StaticConfigProvider(deps.config as CtxbaseConfig, deps.storage);
@@ -313,6 +397,15 @@ export function createWorker(deps: {
     deps.appends ??
     new StorageAppendExecutor(deps.storage, async () => (await provider.get()).archive);
   const proposals = new ProposalStore(deps.storage);
+  const warnedMissingBindings = new Set<string>();
+
+  const scopedLogger: StructuredLogger = (entry) => {
+    if (entry.event === "rate_limit_binding_missing" && entry.bindingName) {
+      if (warnedMissingBindings.has(entry.bindingName)) return;
+      warnedMissingBindings.add(entry.bindingName);
+    }
+    emitLog(deps.logger, entry);
+  };
 
   interface RequestContext {
     snapshot: ConfigSnapshot;
@@ -322,7 +415,7 @@ export function createWorker(deps: {
     setup: SetupContext;
   }
 
-  function contextFromSnapshot(snapshot: ConfigSnapshot): RequestContext {
+  function contextFromSnapshot(snapshot: ConfigSnapshot, requestId: string): RequestContext {
     if (snapshot.state === "invalid" || !snapshot.combined) {
       throw (
         snapshot.error ??
@@ -353,13 +446,14 @@ export function createWorker(deps: {
         storage: deps.storage,
         proposals,
         proposalGenerator: deps.proposalGenerator ?? null,
+        requestId,
       },
     };
   }
 
-  async function buildContext(force = false): Promise<RequestContext> {
+  async function buildContext(requestId: string, force = false): Promise<RequestContext> {
     const snapshot = await provider.getSnapshot(force);
-    return contextFromSnapshot(snapshot);
+    return contextFromSnapshot(snapshot, requestId);
   }
 
   function isAgentOrOAuthSurface(pathname: string): boolean {
@@ -371,85 +465,222 @@ export function createWorker(deps: {
     );
   }
 
-  function failClosedConfigResponse(pathname: string): Response {
-    if (isAgentOrOAuthSurface(pathname)) {
-      // Never expose config contents, field paths, or internal failure details to agents/OAuth clients.
-      return Response.json(
-        {
-          error: "service_unavailable",
-          message: "サーバー設定に問題があるため一時停止しています。オーナーに確認を依頼してください。",
-        },
-        { status: 503 },
+  function failClosedConfigResponse(pathname: string, requestId: string): Response {
+    if (pathname.startsWith("/oauth/")) {
+      return withRequestId(
+        new Response(
+          JSON.stringify({
+            error: "temporarily_unavailable",
+            error_description: "サーバー設定に問題があるため一時停止しています。",
+          }),
+          { status: 503, headers: { "content-type": "application/json; charset=utf-8" } },
+        ),
+        requestId,
       );
     }
-    return Response.json(
-      {
-        error: "config_invalid",
-        message:
-          "設定に問題があるため通常の管理操作を停止しています。オーナートークンで診断（GET /setup/diagnostics）を確認し、設定の退避または復元を行ってください。",
-      },
-      { status: 503 },
+    if (isAgentOrOAuthSurface(pathname)) {
+      // Never expose config contents, field paths, or internal failure details to agents/OAuth clients.
+      return apiError(
+        503,
+        "service_unavailable",
+        "サーバー設定に問題があるため一時停止しています。オーナーに確認を依頼してください。",
+        requestId,
+      );
+    }
+    return apiError(
+      503,
+      "config_invalid",
+      "設定に問題があるため通常の管理操作を停止しています。オーナートークンで診断（GET /setup/diagnostics）を確認し、設定の退避または復元を行ってください。",
+      requestId,
     );
   }
 
+  async function enforceLimit(opts: {
+    bucket: RateLimitBucket;
+    host: string;
+    routeKind: string;
+    actor: string;
+    requestId: string;
+    method: string;
+    surface: ErrorSurface;
+  }): Promise<Response | null> {
+    const res = await checkRateLimit({
+      bindings: deps.rateLimiters,
+      bucket: opts.bucket,
+      host: opts.host,
+      routeKind: opts.routeKind,
+      actor: opts.actor,
+      requestId: opts.requestId,
+      method: opts.method,
+      logger: scopedLogger,
+    });
+    if (!res.allowed) {
+      return rateLimitedResponse(opts.requestId, opts.surface, res.retryAfterSeconds);
+    }
+    return null;
+  }
+
   /**
-   * Shared MCP route handler. When `boundAgent` is set (per-agent URL), the
-   * authenticated identity must be exactly that agent: anything else —
-   * another agent's token, an OAuth token issued for a different agent, even
-   * the owner token — is a 401 with an explicit mismatch message, never a
-   * silent fallback to the credential's own identity.
+   * Shared MCP route handler (spec §3.J rate-limit & body-limit order):
+   * 1. Method check (405)
+   * 2. Split by Authorization Bearer presence:
+   *    - Absent -> PUBLIC_RATE_LIMITER -> 404 (unknown per-agent URL) or 401
+   *    - Present -> NO PUBLIC_RATE_LIMITER; upfront Content-Length check (413);
+   *      resolve identity -> failure counts ONLY against AUTH_RATE_LIMITER (429/401/404);
+   *      success counts against MCP_RATE_LIMITER -> Content-Type + bounded JSON read ->
+   *      if `tools/call` `search`, ALSO counts against EXPENSIVE_RATE_LIMITER.
    */
   async function mcpRoute(
     request: Request,
-    origin: string,
+    url: URL,
     boundAgent: string | null,
-    initial: RequestContext,
+    requestId: string,
   ): Promise<Response> {
+    const origin = url.origin;
+    const host = url.host;
+    const clientIp = extractUnauthClientKey(request);
+    const metadataPath = boundAgent
+      ? `/.well-known/oauth-protected-resource/mcp/${boundAgent}`
+      : "/.well-known/oauth-protected-resource";
+    const authenticate = `Bearer resource_metadata="${origin}${metadataPath}"`;
+
+    if (request.method !== "POST") {
+      return methodNotAllowedResponse(["POST"], requestId, "mcp");
+    }
+
+    // Step A: Unauthenticated requests hit PUBLIC_RATE_LIMITER only, never read body.
+    if (!hasBearerHeader(request)) {
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "mcp_unauth",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "mcp",
+      });
+      if (limited) return limited;
+
+      if (boundAgent) {
+        const ctx = await buildContext(requestId);
+        if (!ctx.config.agents.some((a) => a.id === boundAgent)) {
+          const fresh = await buildContext(requestId, true);
+          if (!fresh.config.agents.some((a) => a.id === boundAgent)) {
+            return notFoundResponse(requestId, "mcp");
+          }
+        }
+      }
+      return apiError(401, "unauthorized", "認証が必要です。", requestId, undefined, {
+        "www-authenticate": authenticate,
+      });
+    }
+
+    // Step B: Authenticated request path — NEVER capped by PUBLIC_RATE_LIMITER.
+    // Upfront Content-Length check before touching R2 or reading the stream.
+    assertContentLengthWithinLimit(request, BODY_LIMITS.mcp);
+
+    let ctx = await buildContext(requestId);
+    if (boundAgent && !ctx.config.agents.some((a) => a.id === boundAgent)) {
+      const fresh = await buildContext(requestId, true);
+      if (!fresh.config.agents.some((a) => a.id === boundAgent)) {
+        const limited = await enforceLimit({
+          bucket: "auth",
+          host,
+          routeKind: "mcp_auth_fail",
+          actor: clientIp,
+          requestId,
+          method: request.method,
+          surface: "mcp",
+        });
+        if (limited) return limited;
+        return notFoundResponse(requestId, "mcp");
+      }
+      ctx = fresh;
+    }
+
     const nowSeconds = Math.floor(Date.now() / 1000);
-    let ctx = initial;
     let identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
     if (!identity) {
       // A credential created moments ago (GUI token issue / config save in
       // another isolate) must not fail on this isolate's stale cache:
       // reload once, bypassing the cache, before answering 401.
-      const fresh = await buildContext(true);
+      const fresh = await buildContext(requestId, true);
       if (fresh.config !== ctx.config) {
         ctx = fresh;
         identity = await resolveIdentity(request, ctx.workerDeps, nowSeconds);
       }
     }
-    const metadataPath = boundAgent
-      ? `/.well-known/oauth-protected-resource/mcp/${boundAgent}`
-      : "/.well-known/oauth-protected-resource";
-    const authenticate = `Bearer resource_metadata="${origin}${metadataPath}"`;
+
     if (!identity) {
-      return new Response(JSON.stringify({ error: "unauthorized" }), {
-        status: 401,
-        headers: { "content-type": "application/json", "www-authenticate": authenticate },
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "mcp_auth_fail",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "mcp",
+      });
+      if (limited) return limited;
+      return apiError(401, "unauthorized", "認証に失敗しました。", requestId, undefined, {
+        "www-authenticate": authenticate,
       });
     }
+
     if (boundAgent && identity.id !== boundAgent) {
-      return new Response(
-        JSON.stringify({
-          error: "agent_mismatch",
-          message:
-            `この URL（/mcp/${boundAgent}）は agent "${boundAgent}" 専用です。` +
-            `提示された資格情報の名乗りは "${identity.id}" でした。` +
-            "URL とトークンの組み合わせを確認してください。",
-        }),
-        {
-          status: 401,
-          headers: { "content-type": "application/json", "www-authenticate": authenticate },
-        },
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "mcp_auth_fail",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "mcp",
+      });
+      if (limited) return limited;
+      return apiError(
+        401,
+        "agent_mismatch",
+        `この URL（/mcp/${boundAgent}）は agent "${boundAgent}" 専用です。` +
+          `提示された資格情報の名乗りは "${identity.id}" でした。` +
+          "URL とトークンの組み合わせを確認してください。",
+        requestId,
+        undefined,
+        { "www-authenticate": authenticate },
       );
     }
-    // Connection detection for the setup GUI: a successful initialize or
-    // tools/list marks the agent as seen — no test write is ever required.
+
+    // Authenticated MCP call -> apply MCP_RATE_LIMITER keyed per host + agent.
+    const mcpLimited = await enforceLimit({
+      bucket: "mcp",
+      host,
+      routeKind: "mcp",
+      actor: identity.id,
+      requestId,
+      method: request.method,
+      surface: "mcp",
+    });
+    if (mcpLimited) return mcpLimited;
+
+    // Enforce Content-Type and bounded streaming read ONCE (no request.clone().json()).
+    assertContentType(request, ["application/json"]);
+    const rawBody = await readLimitedText(request, BODY_LIMITS.mcp);
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "parse error", data: { error: "parse_error", requestId } },
+      });
+    }
+
     let method: string | null = null;
     let toolName: string | null = null;
     let toolSection: string | null = null;
-    try {
-      const probe = (await request.clone().json()) as {
+    if (typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody)) {
+      const probe = parsedBody as {
         method?: unknown;
         params?: { name?: unknown; arguments?: { section?: unknown } };
       };
@@ -464,10 +695,23 @@ export function createWorker(deps: {
           toolSection = probe.params.arguments.section;
         }
       }
-    } catch {
-      // unparseable bodies are handleMcp's problem, not the heartbeat's
     }
-    const res = await handleMcp(request, ctx.service, identity);
+
+    // Search additionally consumes EXPENSIVE_RATE_LIMITER (spec §3.J).
+    if (method === "tools/call" && toolName === "search") {
+      const searchLimited = await enforceLimit({
+        bucket: "expensive",
+        host,
+        routeKind: "mcp_search",
+        actor: identity.id,
+        requestId,
+        method: request.method,
+        surface: "mcp",
+      });
+      if (searchLimited) return searchLimited;
+    }
+
+    const res = await handleMcp(request, ctx.service, identity, { parsedBody, requestId });
     if (
       res.status === 200 &&
       identity.role === "agent" &&
@@ -475,10 +719,8 @@ export function createWorker(deps: {
     ) {
       await provider.status.recordSeen(identity.id);
     }
-    // Zero-touch background maintenance: when entries accumulate past half of
-    // archive.maxEntries and an LLM generator is configured, pre-draft a
-    // summary proposal in `_system/proposals/<section>.json` off the response
-    // path. Never mutates `spaces/*` — owner approval remains mandatory.
+    // Existing legacy background draft path (scheduled for removal in Stage 8 / E;
+    // kept untouched in scope here except enforcing blocklist on drafted headers).
     if (
       res.status === 200 &&
       method === "tools/call" &&
@@ -502,7 +744,8 @@ export function createWorker(deps: {
             const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
             if (sourceEntryIds.length !== entries.length) return;
             const draft = await generator.generate({ section, header, entries });
-            validateProposedHeader(draft.proposedHeader);
+            const validatedHeader = validateProposedHeader(draft.proposedHeader);
+            ctx.service.assertCleanText(validatedHeader);
             if (await proposals.get(section)) return;
             const proposal: PromotionProposal = {
               schemaVersion: 2,
@@ -511,6 +754,7 @@ export function createWorker(deps: {
               section,
               createdAt: new Date().toISOString(),
               ...draft,
+              proposedHeader: validatedHeader,
               baseHeader: header,
               baseHeaderSha256: await sha256Hex(header),
               sourceEntryCount: entries.length,
@@ -529,238 +773,642 @@ export function createWorker(deps: {
     return res;
   }
 
-  async function fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
+  async function requireOwnerWithRateLimit(opts: {
+    request: Request;
+    ctx: RequestContext;
+    host: string;
+    bucket: "mcp" | "expensive";
+    routeKind: string;
+    requestId: string;
+  }): Promise<Response | null> {
+    if (!(await isOwnerRequest(opts.request, opts.ctx.workerDeps))) {
+      const clientIp = extractUnauthClientKey(opts.request);
+      const authFailed = hasAuthAttemptHeader(opts.request);
+      const limited = await enforceLimit({
+        bucket: authFailed ? "auth" : "public",
+        host: opts.host,
+        routeKind: authFailed ? "auth_fail" : "public",
+        actor: clientIp,
+        requestId: opts.requestId,
+        method: opts.request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return apiError(401, "unauthorized", "オーナー認証が必要です。", opts.requestId);
+    }
+    return enforceLimit({
+      bucket: opts.bucket,
+      host: opts.host,
+      routeKind: opts.routeKind,
+      actor: "owner",
+      requestId: opts.requestId,
+      method: opts.request.method,
+      surface: "admin",
+    });
+  }
+
+  async function requireOwnerTokenWithRateLimit(opts: {
+    request: Request;
+    ownerHash: string;
+    host: string;
+    bucket: "mcp" | "expensive" | "owner_transfer";
+    routeKind: string;
+    requestId: string;
+    unauthStatus?: 401 | 403;
+  }): Promise<Response | null> {
+    if (!opts.ownerHash) {
+      return apiError(
+        503,
+        "config_invalid",
+        "オーナートークンハッシュを解決できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
+        opts.requestId,
+      );
+    }
+    if (!(await isOwnerTokenHash(opts.request, opts.ownerHash))) {
+      const clientIp = extractUnauthClientKey(opts.request);
+      const authFailed = hasAuthAttemptHeader(opts.request);
+      const limited = await enforceLimit({
+        bucket: authFailed ? "auth" : "public",
+        host: opts.host,
+        routeKind: authFailed ? "auth_fail" : "public",
+        actor: clientIp,
+        requestId: opts.requestId,
+        method: opts.request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      if (opts.unauthStatus === 403) {
+        return apiError(403, "forbidden", "オーナートークンが必要です。", opts.requestId);
+      }
+      return apiError(401, "unauthorized", "オーナー認証が必要です。", opts.requestId);
+    }
+    return enforceLimit({
+      bucket: opts.bucket,
+      host: opts.host,
+      routeKind: opts.routeKind,
+      actor: "owner",
+      requestId: opts.requestId,
+      method: opts.request.method,
+      surface: "admin",
+    });
+  }
+
+  async function dispatch(request: Request, url: URL, requestId: string): Promise<Response> {
     const origin = url.origin;
-    try {
-      // Public health check never reads or leaks config/R2 state.
-      if (url.pathname === "/health" && request.method === "GET") {
-        return new Response("ok");
-      }
+    const host = url.host;
+    const pathname = url.pathname;
+    const clientIp = extractUnauthClientKey(request);
 
-      // Owner-token-only diagnostics & config recovery routes remain available
-      // even when `_system/config.json` or legacy config is `invalid`.
-      if (url.pathname === "/setup/diagnostics") {
-        if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupDiagnostics(request, provider, deps.storage, deps.proposalGenerator);
+    // Public health check never reads or leaks config/R2 state or raw internal errors.
+    if (pathname === "/health") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
       }
-      if (url.pathname === "/setup/recovery/config/history") {
-        if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupConfigHistory(request, provider);
-      }
-      if (url.pathname === "/setup/recovery/config") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupRecoveryConfig(request, provider);
-      }
-      if (url.pathname === "/setup/recovery/transactions") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupRecoveryTransactions(request, provider, deps.storage, appends);
-      }
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "health",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return new Response("ok", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
 
-      // Static HTML shell for /setup carries no sensitive data or memory content.
-      if (url.pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
-        const authed = await hasOwnerSession(request, deps.oauthSecret);
-        return renderSetupPageResponse(authed);
+    if (pathname === "/") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
       }
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "root",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return new Response(
+        `ctxbase (AI共有記憶パッケージ) v${VERSION}\nMCP endpoint: /mcp（agent 専用: /mcp/<agent-id>）\nOwner export: /export\nSetup: /setup\n`,
+        { headers: { "content-type": "text/plain; charset=utf-8" } },
+      );
+    }
 
-      // All /setup/status* routes (including ?preview=...) MUST validate config state
-      // via ConfigProvider so corrupt config never leaks memory content through a fast path.
-      if (
-        url.pathname === "/setup/status" &&
-        request.method === "GET" &&
-        !request.headers.get("authorization")
-      ) {
-        if (!(await hasOwnerSession(request, deps.oauthSecret))) {
-          return Response.json({ error: "unauthorized" }, { status: 401 });
+    // MCP routes (split auth / unauth rate-limiting order inside mcpRoute).
+    if (pathname === "/mcp") {
+      return await mcpRoute(request, url, null, requestId);
+    }
+    const mcpAgent = MCP_AGENT_PATH_RE.exec(pathname);
+    if (mcpAgent) {
+      return await mcpRoute(request, url, mcpAgent[1] as string, requestId);
+    }
+
+    // Owner-token-only diagnostics & recovery routes remain available even when config is `invalid`.
+    if (pathname === "/setup/diagnostics") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "expensive",
+        routeKind: "expensive",
+        requestId,
+      });
+      if (gate) return gate;
+      return await handleSetupDiagnostics(
+        request,
+        provider,
+        deps.storage,
+        deps.proposalGenerator,
+        deps.rateLimiters,
+        requestId,
+      );
+    }
+    if (pathname === "/setup/recovery/config/history") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "mcp",
+        routeKind: "admin",
+        requestId,
+      });
+      if (gate) return gate;
+      return await handleSetupConfigHistory(request, provider, requestId);
+    }
+    if (pathname === "/setup/recovery/config") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "admin");
+      }
+      assertContentLengthWithinLimit(request, BODY_LIMITS.configAdmin);
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "mcp",
+        routeKind: "admin",
+        requestId,
+      });
+      if (gate) return gate;
+      return await handleSetupRecoveryConfig(request, provider, requestId);
+    }
+    if (pathname === "/setup/recovery/transactions") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "admin");
+      }
+      assertContentLengthWithinLimit(request, BODY_LIMITS.configAdmin);
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "mcp",
+        routeKind: "admin",
+        requestId,
+      });
+      if (gate) return gate;
+      return await handleSetupRecoveryTransactions(request, provider, deps.storage, appends, requestId);
+    }
+
+    // Backup/restore object transfer wiring (Stage 10 K): uses OWNER_TRANSFER_RATE_LIMITER
+    // (600/60s) instead of EXPENSIVE_RATE_LIMITER (30/60s) so 50+ object transfers never self-DoS.
+    if (deps.transferHandler && isOwnerTransferPath(pathname)) {
+      const expectedMethod = pathname === "/setup/restore/object" ? "POST" : "GET";
+      if (request.method !== expectedMethod) {
+        return methodNotAllowedResponse([expectedMethod], requestId, "admin");
+      }
+      if (expectedMethod === "POST") {
+        assertContentLengthWithinLimit(request, BODY_LIMITS.restoreObject);
+      }
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "owner_transfer",
+        routeKind: "owner_transfer",
+        requestId,
+      });
+      if (gate) return gate;
+      return await deps.transferHandler(request, {
+        pathname,
+        requestId,
+        storage: deps.storage,
+        provider,
+      });
+    }
+
+    // Static HTML shell for /setup carries no sensitive data or memory content (0 R2 ops).
+    if (pathname === "/setup" && request.method === "GET" && !request.headers.get("authorization")) {
+      const authed = await hasOwnerSession(request, deps.oauthSecret);
+      const limited = await enforceLimit({
+        bucket: authed ? "mcp" : "public",
+        host,
+        routeKind: authed ? "admin" : "public",
+        actor: authed ? "owner" : clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return renderSetupPageResponse(authed);
+    }
+
+    // All /setup/status* routes (including ?preview=...) MUST validate config state
+    // via ConfigProvider so corrupt config never leaks memory content through a fast path.
+    if (pathname === "/setup/status" && request.method === "GET" && !request.headers.get("authorization")) {
+      if (!(await hasOwnerSession(request, deps.oauthSecret))) {
+        const authFailed = Boolean(request.headers.get("cookie"));
+        const limited = await enforceLimit({
+          bucket: authFailed ? "auth" : "public",
+          host,
+          routeKind: authFailed ? "auth_fail" : "public",
+          actor: clientIp,
+          requestId,
+          method: request.method,
+          surface: "admin",
+        });
+        if (limited) return limited;
+        return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
+      }
+      const limited = await enforceLimit({
+        bucket: "mcp",
+        host,
+        routeKind: "admin",
+        actor: "owner",
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+
+      if (url.searchParams.has("preview")) {
+        const snap = await provider.getSnapshot();
+        if (snap.state === "invalid") {
+          return failClosedConfigResponse(pathname, requestId);
         }
-        if (url.searchParams.has("preview")) {
-          const snap = await provider.getSnapshot();
-          if (snap.state === "invalid") {
-            return failClosedConfigResponse(url.pathname);
-          }
-          return await buildPreviewResponse(deps.storage, url.searchParams.get("preview") ?? "", appends);
-        }
-        const isLiteOrBoot =
-          url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
-        if (isLiteOrBoot) {
-          const [ctxFast, preloadedStatus] = await Promise.all([
-            buildContext(),
-            provider.status.loadStatus(),
-          ]);
-          return await handleSetupStatus(request, ctxFast.setup, preloadedStatus);
-        }
-        const [ctxFast, preloadedStatus, rawSpaceKeys, preloadedProposals] = await Promise.all([
-          buildContext(),
-          provider.status.loadStatus(),
-          deps.storage.list("spaces/"),
-          proposals.list(),
-        ]);
-        return Response.json(
-          await buildStatus(
-            ctxFast.setup,
-            ctxFast.snapshot.system ?? (await provider.getSystem()),
-            preloadedStatus,
-            rawSpaceKeys,
-            preloadedProposals,
-          ),
+        return await buildPreviewResponse(
+          deps.storage,
+          url.searchParams.get("preview") ?? "",
+          appends,
+          requestId,
         );
       }
-      if (url.pathname === "/setup/logout" && request.method === "POST") {
-        return await handleSetupLogout(request, {} as SetupContext);
+      const isLiteOrBoot =
+        url.searchParams.get("lite") === "1" || url.searchParams.get("boot") === "1";
+      if (isLiteOrBoot) {
+        const [ctxFast, preloadedStatus] = await Promise.all([
+          buildContext(requestId),
+          provider.status.loadStatus(),
+        ]);
+        return await handleSetupStatus(request, ctxFast.setup, preloadedStatus);
+      }
+      const [ctxFast, preloadedStatus, rawSpaceKeys, preloadedProposals] = await Promise.all([
+        buildContext(requestId),
+        provider.status.loadStatus(),
+        deps.storage.list("spaces/"),
+        proposals.list(),
+      ]);
+      return Response.json(
+        await buildStatus(
+          ctxFast.setup,
+          ctxFast.snapshot.system ?? (await provider.getSystem()),
+          preloadedStatus,
+          rawSpaceKeys,
+          preloadedProposals,
+        ),
+      );
+    }
+
+    if (pathname === "/setup/logout") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "admin");
+      }
+      assertContentLengthWithinLimit(request, BODY_LIMITS.login);
+      const authed = await hasOwnerSession(request, deps.oauthSecret);
+      const limited = await enforceLimit({
+        bucket: authed ? "mcp" : "public",
+        host,
+        routeKind: authed ? "admin" : "public",
+        actor: authed ? "owner" : clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      return await handleSetupLogout(request, {} as SetupContext);
+    }
+
+    // OAuth discovery metadata (public).
+    if (pathname === "/.well-known/oauth-authorization-server") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "oauth_metadata",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      await buildContext(requestId);
+      return Response.json(authorizationServerMetadata(origin));
+    }
+    if (pathname === "/.well-known/oauth-protected-resource") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "oauth_metadata",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      await buildContext(requestId);
+      return Response.json(protectedResourceMetadata(origin));
+    }
+    const resourceAgent = RESOURCE_AGENT_PATH_RE.exec(pathname);
+    if (resourceAgent) {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const limited = await enforceLimit({
+        bucket: "public",
+        host,
+        routeKind: "oauth_metadata",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      const agentId = resourceAgent[1] as string;
+      const ctx = await buildContext(requestId);
+      if (!ctx.config.agents.some((a) => a.id === agentId)) {
+        const fresh = await buildContext(requestId, true);
+        if (!fresh.config.agents.some((a) => a.id === agentId)) {
+          return notFoundResponse(requestId, "admin");
+        }
+      }
+      return Response.json(protectedResourceMetadata(origin, agentId));
+    }
+
+    // OAuth endpoints (all rate-limited under AUTH_RATE_LIMITER).
+    if (pathname === "/oauth/register") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "oauth");
+      }
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "oauth_register",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "oauth",
+      });
+      if (limited) return limited;
+      assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
+      // Fail closed if config is invalid.
+      await buildContext(requestId);
+      return await handleRegister(request, requestId);
+    }
+    if (pathname === "/oauth/authorize") {
+      if (request.method !== "GET" && request.method !== "POST") {
+        return methodNotAllowedResponse(["GET", "POST"], requestId, "oauth");
+      }
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "oauth_authorize",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "oauth",
+      });
+      if (limited) return limited;
+      if (request.method === "POST") {
+        assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
+      }
+      const ctx = await buildContext(requestId);
+      if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps);
+      return await handleAuthorizePost(request, ctx.workerDeps, requestId);
+    }
+    if (pathname === "/oauth/token") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "oauth");
+      }
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "oauth_token",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "oauth",
+      });
+      if (limited) return limited;
+      assertContentLengthWithinLimit(request, BODY_LIMITS.oauth);
+      const ctx = await buildContext(requestId);
+      return await handleToken(request, ctx.workerDeps, requestId);
+    }
+
+    // Login (AUTH_RATE_LIMITER + 8 KiB body cap).
+    if (pathname === "/setup/login") {
+      if (request.method !== "POST") {
+        return methodNotAllowedResponse(["POST"], requestId, "admin");
+      }
+      const limited = await enforceLimit({
+        bucket: "auth",
+        host,
+        routeKind: "setup_login",
+        actor: clientIp,
+        requestId,
+        method: request.method,
+        surface: "admin",
+      });
+      if (limited) return limited;
+      assertContentLengthWithinLimit(request, BODY_LIMITS.login);
+      const ctx = await buildContext(requestId);
+      return await handleSetupLogin(request, ctx.setup);
+    }
+
+    // Remaining setup & export routes (check method + upfront Content-Length before config load).
+    const setupRouteMethodMap: Record<string, { method: "GET" | "POST"; maxBytes?: number; bucket: "mcp" | "expensive" }> = {
+      "/setup": { method: "GET", bucket: "mcp" },
+      "/setup/status": { method: "GET", bucket: "mcp" },
+      "/setup/agents": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/token-hash": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/config": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/revoke": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/blocktest": { method: "POST", maxBytes: BODY_LIMITS.blocktest, bucket: "mcp" },
+      "/setup/header": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
+      "/setup/proposals/prompt": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/proposals/generate": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "expensive" },
+      "/setup/proposals": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
+      "/setup/proposals/approve": { method: "POST", maxBytes: BODY_LIMITS.headerProposal, bucket: "mcp" },
+      "/setup/proposals/reject": { method: "POST", maxBytes: BODY_LIMITS.configAdmin, bucket: "mcp" },
+      "/setup/export": { method: "GET", bucket: "expensive" },
+      "/export": { method: "GET", bucket: "expensive" },
+    };
+
+    const routeSpec = setupRouteMethodMap[pathname];
+    if (routeSpec) {
+      if (request.method !== routeSpec.method) {
+        return methodNotAllowedResponse([routeSpec.method], requestId, "admin");
+      }
+      if (routeSpec.maxBytes !== undefined) {
+        assertContentLengthWithinLimit(request, routeSpec.maxBytes);
       }
 
-      const isSetupMutation =
-        url.pathname.startsWith("/setup/") &&
-        request.method === "POST" &&
-        url.pathname !== "/setup/login";
-      const ctx = await buildContext(isSetupMutation);
-      const agentExists = (c: RequestContext, id: string) => c.config.agents.some((a) => a.id === id);
+      const isSetupMutation = pathname.startsWith("/setup/") && request.method === "POST";
+      const ctx = await buildContext(requestId, isSetupMutation);
 
-      const mcpAgent = MCP_AGENT_PATH_RE.exec(url.pathname);
-      if (mcpAgent) {
-        const agentId = mcpAgent[1] as string;
-        if (!agentExists(ctx, agentId)) {
-          const fresh = await buildContext(true);
-          if (!agentExists(fresh, agentId)) return new Response("not found", { status: 404 });
-          return await mcpRoute(request, origin, agentId, fresh);
-        }
-        return await mcpRoute(request, origin, agentId, ctx);
+      if (pathname === "/export") {
+        // Owner token only: OAuth access tokens and agent tokens are refused,
+        // so /export can never become an ACL bypass for connected AIs.
+        const gate = await requireOwnerTokenWithRateLimit({
+          request,
+          ownerHash: ctx.config.ownerTokenSha256,
+          host,
+          bucket: "expensive",
+          routeKind: "expensive",
+          requestId,
+          unauthStatus: 403,
+        });
+        if (gate) return gate;
+        const files = await ctx.service.exportAll();
+        return Response.json({ exportedAt: new Date().toISOString(), files });
       }
-      const resourceAgent = RESOURCE_AGENT_PATH_RE.exec(url.pathname);
-      if (resourceAgent) {
-        const agentId = resourceAgent[1] as string;
-        if (!agentExists(ctx, agentId)) {
-          const fresh = await buildContext(true);
-          if (!agentExists(fresh, agentId)) return new Response("not found", { status: 404 });
-        }
-        return Response.json(protectedResourceMetadata(origin, agentId));
-      }
-      if (url.pathname === "/setup") {
-        if (request.method !== "GET") return new Response("not found", { status: 404 });
+
+      if (pathname === "/setup") {
+        const authed = await isOwnerRequest(request, ctx.workerDeps);
+        const limited = await enforceLimit({
+          bucket: authed ? "mcp" : "public",
+          host,
+          routeKind: authed ? "admin" : "public",
+          actor: authed ? "owner" : clientIp,
+          requestId,
+          method: request.method,
+          surface: "admin",
+        });
+        if (limited) return limited;
         return await handleSetupPage(request, ctx.setup);
       }
-      if (url.pathname === "/setup/status") {
-        if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupStatus(request, ctx.setup);
+
+      const gate = await requireOwnerWithRateLimit({
+        request,
+        ctx,
+        host,
+        bucket: routeSpec.bucket,
+        routeKind: routeSpec.bucket === "expensive" ? "expensive" : "admin",
+        requestId,
+      });
+      if (gate) return gate;
+
+      switch (pathname) {
+        case "/setup/status":
+          return await handleSetupStatus(request, ctx.setup);
+        case "/setup/agents":
+          return await handleSetupAgents(request, ctx.setup);
+        case "/setup/token-hash":
+          return await handleSetupTokenHash(request, ctx.setup);
+        case "/setup/config":
+          return await handleSetupConfig(request, ctx.setup);
+        case "/setup/revoke":
+          return await handleSetupRevoke(request, ctx.setup);
+        case "/setup/blocktest":
+          return await handleSetupBlocktest(request, ctx.setup);
+        case "/setup/header":
+          return await handleSetupHeader(request, ctx.setup);
+        case "/setup/proposals/prompt":
+          return await handleSetupProposalPrompt(request, ctx.setup);
+        case "/setup/proposals/generate":
+          return await handleSetupProposalGenerate(request, ctx.setup);
+        case "/setup/proposals":
+          return await handleSetupProposalSave(request, ctx.setup);
+        case "/setup/proposals/approve":
+          return await handleSetupProposalApprove(request, ctx.setup);
+        case "/setup/proposals/reject":
+          return await handleSetupProposalReject(request, ctx.setup);
+        case "/setup/export":
+          return await handleSetupExport(request, ctx.setup);
       }
-      if (url.pathname === "/setup/login") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupLogin(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/logout") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupLogout(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/agents") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupAgents(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/token-hash") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupTokenHash(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/config") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupConfig(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/revoke") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupRevoke(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/blocktest") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupBlocktest(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/header") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupHeader(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/proposals/prompt") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupProposalPrompt(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/proposals/generate") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupProposalGenerate(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/proposals") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupProposalSave(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/proposals/approve") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupProposalApprove(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/proposals/reject") {
-        if (request.method !== "POST") return new Response("not found", { status: 404 });
-        return await handleSetupProposalReject(request, ctx.setup);
-      }
-      if (url.pathname === "/setup/export") {
-        if (request.method !== "GET") return new Response("not found", { status: 404 });
-        return await handleSetupExport(request, ctx.setup);
-      }
-      switch (url.pathname) {
-        case "/":
-          return new Response(
-            `ctxbase (AI共有記憶パッケージ) v${VERSION}\nMCP endpoint: /mcp（agent 専用: /mcp/<agent-id>）\nOwner export: /export\nSetup: /setup\n`,
-            { headers: { "content-type": "text/plain; charset=utf-8" } },
-          );
-        case "/health":
-          return new Response("ok");
-        case "/.well-known/oauth-authorization-server":
-          return Response.json(authorizationServerMetadata(origin));
-        case "/.well-known/oauth-protected-resource":
-          return Response.json(protectedResourceMetadata(origin));
-        case "/oauth/register":
-          if (request.method !== "POST") break;
-          return await handleRegister(request);
-        case "/oauth/authorize":
-          if (request.method === "GET") return await handleAuthorizeGet(request, ctx.workerDeps);
-          if (request.method === "POST") return await handleAuthorizePost(request, ctx.workerDeps);
-          break;
-        case "/oauth/token":
-          if (request.method !== "POST") break;
-          return await handleToken(request, ctx.workerDeps);
-        case "/mcp":
-          return await mcpRoute(request, origin, null, ctx);
-        case "/export": {
-          if (request.method !== "GET") break;
-          // Owner token only: OAuth access tokens and agent tokens are refused,
-          // so /export can never become an ACL bypass for connected AIs.
-          if (!(await isOwnerToken(request, ctx.workerDeps))) {
-            return new Response("forbidden", { status: 403 });
-          }
-          const files = await ctx.service.exportAll();
-          return Response.json({ exportedAt: new Date().toISOString(), files });
-        }
-      }
-      return new Response("not found", { status: 404 });
+    }
+
+    // Unknown route -> PUBLIC_RATE_LIMITER + 404.
+    const limited = await enforceLimit({
+      bucket: "public",
+      host,
+      routeKind: "unknown",
+      actor: clientIp,
+      requestId,
+      method: request.method,
+      surface: "admin",
+    });
+    if (limited) return limited;
+    return notFoundResponse(requestId, "admin");
+  }
+
+  async function fetch(request: Request): Promise<Response> {
+    const requestId = generateRequestId();
+    const startedAt = Date.now();
+    const url = new URL(request.url);
+    const surface = surfaceForPath(url.pathname);
+    const routeKind = routeKindForPath(url.pathname);
+
+    try {
+      const response = await dispatch(request, url, requestId);
+      return withRequestId(response, requestId);
     } catch (err) {
+      if (err instanceof HttpRequestError) {
+        return withRequestId(httpRequestErrorResponse(err, requestId, surface), requestId);
+      }
       if (err instanceof ConfigInvalidError) {
-        return failClosedConfigResponse(url.pathname);
+        return withRequestId(failClosedConfigResponse(url.pathname, requestId), requestId);
       }
       if (
         err instanceof StorageUnavailableError ||
         err instanceof TransactionInvalidError ||
         err instanceof TransactionConflictError
       ) {
-        return Response.json(
-          {
-            error: err.code,
-            message: err.message,
-            ...(err instanceof TransactionConflictError
-              ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
-              : {}),
-            ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
-            ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
-          },
-          { status: 503 },
-        );
+        return apiError(503, err.code, err.message, requestId, {
+          ...(err instanceof TransactionConflictError
+            ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+            : {}),
+          ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+          ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+        });
       }
-      return Response.json(
-        { error: "internal_error", message: err instanceof Error ? err.message : String(err) },
-        { status: 500 },
-      );
+      // Log only §4.2 safe metadata — NEVER err.message, stack, body, headers, secrets, or IP.
+      emitLog(deps.logger, {
+        level: "error",
+        event: "internal_error",
+        requestId,
+        routeKind,
+        method: request.method,
+        status: 500,
+        errorCode: "internal_error",
+        durationMs: Date.now() - startedAt,
+        errorName: err instanceof Error ? err.name : "UnknownError",
+      });
+      return internalErrorResponse(requestId, surface);
     }
   }
 
@@ -787,6 +1435,13 @@ export default {
       appends,
       proposalGenerator: resolveProposalGenerator(env),
       scheduleBackground: execCtx ? (task) => execCtx.waitUntil(task) : undefined,
+      rateLimiters: {
+        PUBLIC_RATE_LIMITER: env.PUBLIC_RATE_LIMITER,
+        AUTH_RATE_LIMITER: env.AUTH_RATE_LIMITER,
+        MCP_RATE_LIMITER: env.MCP_RATE_LIMITER,
+        EXPENSIVE_RATE_LIMITER: env.EXPENSIVE_RATE_LIMITER,
+        OWNER_TRANSFER_RATE_LIMITER: env.OWNER_TRANSFER_RATE_LIMITER,
+      },
     });
     return worker.fetch(request);
   },

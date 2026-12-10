@@ -464,15 +464,54 @@ test(
       const okHeaderJson = (await okHeader.json()) as { operationId?: string };
       assert.ok(typeof okHeaderJson.operationId === "string" && okHeaderJson.operationId.length > 0);
 
-      // Diagnostics shows 0 pending journals and >=1 header history entry
+      // Diagnostics shows 0 pending journals, >=1 header history entry, and rateLimitBindings status
       const diagRes = await worker.fetch("/setup/diagnostics", { headers: ownerHeaders });
       assert.equal(diagRes.status, 200);
+      assert.ok(diagRes.headers.get("x-request-id"), "real workerd response must carry X-Request-Id");
       const diagJson = (await diagRes.json()) as {
         pendingTransactionCount: number;
         storageSummary: { headerHistoryCount: number };
+        rateLimitBindings: { ok: boolean; missing: string[] };
       };
       assert.equal(diagJson.pendingTransactionCount, 0);
       assert.ok(diagJson.storageSummary.headerHistoryCount >= 1);
+      // Wrangler 3.x ignores [[ratelimits]] top-level syntax (requires Wrangler 4.36.0+ in Stage 12/F),
+      // so diagnostics must surface missing bindings rather than silently reporting ok.
+      assert.equal(diagJson.rateLimitBindings.ok, false);
+      assert.equal(diagJson.rateLimitBindings.missing.length, 5);
+
+      // Stage 5 J in real workerd: 405 method mismatch, 413 payload_too_large, and MCP future protocolVersion negotiation
+      const method405 = await worker.fetch("/mcp/alice", { method: "GET" });
+      assert.equal(method405.status, 405);
+      assert.equal(method405.headers.get("allow"), "POST");
+      assert.ok(method405.headers.get("x-request-id"));
+
+      const overLimit = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 900,
+          method: "tools/call",
+          params: { name: "remember", arguments: { section: "shared", text: "a".repeat(300 * 1024) } },
+        }),
+      });
+      assert.equal(overLimit.status, 413);
+      assert.ok(overLimit.headers.get("x-request-id"));
+
+      const futureProto = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 901,
+          method: "initialize",
+          params: { protocolVersion: "2099-01-01" },
+        }),
+      });
+      assert.equal(futureProto.status, 200);
+      const futureProtoJson = (await futureProto.json()) as { result?: { protocolVersion?: string } };
+      assert.equal(futureProtoJson.result?.protocolVersion, "2025-06-18");
 
       // Recovery transactions endpoint works cleanly via real DO
       const recRes = await worker.fetch("/setup/recovery/transactions", {

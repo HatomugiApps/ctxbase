@@ -44,10 +44,10 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run admin -- proposal prompt <欄名>
   npm run admin -- proposal save <欄名> <JSONファイルパス>
   npm run admin -- proposal generate <欄名>
-  npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>]
+  npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override]
   npm run admin -- proposal reject <欄名>
   npm run admin -- header show <欄名>
-  npm run admin -- header set <欄名> <Markdownファイルパス>
+  npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override]
   npm run admin -- rules show
   npm run admin -- rules set <テキストファイルパス>
   npm run admin -- rules reset
@@ -129,12 +129,19 @@ async function callSetup(path, method = "GET", body = undefined) {
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) {
+    const reqId = (json && json.requestId) || res.headers.get("x-request-id") || "";
     const msg = (json && (json.message || json.error)) || `HTTP ${res.status}`;
-    console.error(`失敗 (${path}): ${msg}`);
+    console.error(`失敗 (${path}, HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ""}): ${msg}`);
     if (res.status === 409 && json?.error === "config_conflict") {
       console.error("再実行する前に `npm run admin -- status` で最新の設定を確認してください。");
     } else if (res.status === 503 && json?.error === "config_invalid") {
       console.error("`npm run admin -- diagnostics` で壊れた設定の詳細と復旧手順を確認してください。");
+    } else if (res.status === 400 && json?.error === "blocked_content" && json?.canOverride) {
+      console.error(`一致した禁止パターン: ${json.label ?? "不明"}`);
+      console.error("秘密情報ではなく誤検知であることを確認した場合は、--allow-blocked-override を付けて再実行してください。");
+    } else if (res.status === 429) {
+      const retryAfter = res.headers.get("retry-after") || "60";
+      console.error(`レート制限に達しました。${retryAfter} 秒ほど待ってから再実行してください。`);
     }
     process.exit(1);
   }
@@ -236,6 +243,12 @@ if (cmd === "status") {
         console.log(`  - ${tx.key} [破損]: ${tx.error ?? "解析不可"}`);
       }
     }
+  }
+  if (diag.rateLimitBindings) {
+    const rl = diag.rateLimitBindings;
+    console.log(
+      `\n[レート制限 binding] ${rl.ok ? "OK" : `不足あり（未設定: ${(rl.missing || []).join(", ")}）`}`,
+    );
   }
   if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
     console.log("\n[復旧手順]");
@@ -549,9 +562,10 @@ if (cmd === "status") {
     console.log(`概要: ${res.proposal.summary}`);
   } else if (sub === "approve") {
     const fileOpt = takeOption(args, "--file");
+    const allowBlockedOverride = takeBool(args, "--allow-blocked-override");
     const section = args.shift();
     if (!section) {
-      console.error("使い方: npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>]");
+      console.error("使い方: npm run admin -- proposal approve <欄名> [--file <手直し後のMarkdownパス>] [--allow-blocked-override]");
       process.exit(1);
     }
     const st = await callSetup("/setup/status");
@@ -562,6 +576,7 @@ if (cmd === "status") {
     }
     const reqBody = { section, proposalId: p.id };
     if (fileOpt) reqBody.header = readFileSync(fileOpt, "utf8");
+    if (allowBlockedOverride) reqBody.allowBlockedOverride = true;
     const res = await callSetup("/setup/proposals/approve", "POST", reqBody);
     console.log(
       `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount} 件、維持: ${res.keptCount} 件）。`,
@@ -600,10 +615,11 @@ if (cmd === "status") {
     }
     console.log(sec.header || "");
   } else if (sub === "set") {
+    const allowBlockedOverride = takeBool(args, "--allow-blocked-override");
     const section = args.shift();
     const filePath = args.shift();
     if (!section || !filePath) {
-      console.error("使い方: npm run admin -- header set <欄名> <Markdownファイルパス>");
+      console.error("使い方: npm run admin -- header set <欄名> <Markdownファイルパス> [--allow-blocked-override]");
       process.exit(1);
     }
     const header = readFileSync(filePath, "utf8");
@@ -611,11 +627,13 @@ if (cmd === "status") {
     const sec = (st.sections || []).find((s) => s.name === section);
     const expectedHeaderSha256 =
       sec && typeof sec.headerSha256 === "string" ? sec.headerSha256 : sha256Hex("");
-    const res = await callSetup("/setup/header", "POST", {
+    const reqBody = {
       section,
       header,
       expectedHeaderSha256,
-    });
+    };
+    if (allowBlockedOverride) reqBody.allowBlockedOverride = true;
+    const res = await callSetup("/setup/header", "POST", reqBody);
     console.log(
       `${section} のまとめを更新しました（過去ログ移動: ${res.archivedCount || 0} 件${res.operationId ? `, op=${res.operationId}` : ""}）。`,
     );

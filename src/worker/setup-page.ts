@@ -1467,8 +1467,16 @@ function renderAdminProposals() {
       okBtn.addEventListener("click", function () {
         if (!window.confirm(title + " の冒頭のまとめを更新しますか？もとになった " + p.sourceEntryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
         setFieldError(approveErr, ta, "");
-        withBusy(okBtn, "反映中…", function () {
-          return api("/setup/proposals/approve", { section: p.section, proposalId: p.id, header: ta.value }).then(function (r) {
+        function submitApprove(allowOverride) {
+          var payload = { section: p.section, proposalId: p.id, header: ta.value };
+          if (allowOverride) payload.allowBlockedOverride = true;
+          return api("/setup/proposals/approve", payload).then(function (r) {
+            if (!allowOverride && r.status === 400 && r.json && r.json.error === "blocked_content" && r.json.canOverride) {
+              var label = r.json.label || "共有禁止情報";
+              if (window.confirm("禁止パターン（" + label + "）に一致しました。秘密情報でなければ、このまま保存しますか？")) {
+                return submitApprove(true);
+              }
+            }
             if (r.status !== 200 || !r.json) { setFieldError(approveErr, ta, errText(r, "まとめの更新に失敗しました。")); return; }
             mergeStatus(r.json);
             var arch = r.json.archivedCount || 0;
@@ -1478,6 +1486,9 @@ function renderAdminProposals() {
             showMsg(note);
             renderAllAdminSections();
           });
+        }
+        withBusy(okBtn, "反映中…", function () {
+          return submitApprove(false);
         });
       });
       var ngBtn = el("button", "btn-danger", "この案を破棄する"); ngBtn.type = "button";
@@ -1669,14 +1680,25 @@ function renderAdminHeader() {
     var title = sectionTitle(sec.name);
     if (sec.entryCount > 0 && !window.confirm(title + " の冒頭のまとめを更新しますか？現在ある " + sec.entryCount + " 件の追記は過去ログへ移り、AIの検索からは引き続き探せます。")) return;
     setFieldError(hdrErr, ta, "");
-    withBusy(save, "保存中…", function () {
-      return api("/setup/header", { section: sec.name, header: ta.value, expectedHeaderSha256: sec.headerSha256 }).then(function (r) {
+    function submitHeader(allowOverride) {
+      var payload = { section: sec.name, header: ta.value, expectedHeaderSha256: sec.headerSha256 };
+      if (allowOverride) payload.allowBlockedOverride = true;
+      return api("/setup/header", payload).then(function (r) {
+        if (!allowOverride && r.status === 400 && r.json && r.json.error === "blocked_content" && r.json.canOverride) {
+          var label = r.json.label || "共有禁止情報";
+          if (window.confirm("禁止パターン（" + label + "）に一致しました。秘密情報でなければ、このまま保存しますか？")) {
+            return submitHeader(true);
+          }
+        }
         if (r.status !== 200 || !r.json) { setFieldError(hdrErr, ta, errText(r, "保存できませんでした。")); return; }
         mergeStatus(r.json);
         var n = r.json.archivedCount || 0;
         showMsg(n > 0 ? title + " のまとめを保存しました。現在あった " + n + " 件の追記は過去ログへ移しました。" : title + " のまとめを保存しました。");
         renderAllAdminSections();
       });
+    }
+    withBusy(save, "保存中…", function () {
+      return submitHeader(false);
     });
   });
   body.appendChild(save);

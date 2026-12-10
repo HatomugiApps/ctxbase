@@ -33,6 +33,14 @@ import {
   verifyPkce,
 } from "../core/index.js";
 import type { WorkerDeps } from "./config.js";
+import {
+  BODY_LIMITS,
+  HttpRequestError,
+  httpRequestErrorResponse,
+  oauthError,
+  readLimitedFormUrlEncoded,
+  readLimitedJsonObject,
+} from "./http.js";
 import { hasOwnerSession, ownerSessionSetCookie } from "./session.js";
 
 /** Guidance shown when an OAuth client arrives without an agent binding. */
@@ -247,12 +255,21 @@ export function resolveBoundAgent(
   return { agent: bound };
 }
 
-export async function handleRegister(request: Request): Promise<Response> {
-  let body: Record<string, unknown> = {};
+export async function handleRegister(request: Request, requestId = ""): Promise<Response> {
+  let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
-  } catch {
-    return Response.json({ error: "invalid_request" }, { status: 400 });
+    body = await readLimitedJsonObject(request, BODY_LIMITS.oauth);
+  } catch (err) {
+    if (err instanceof HttpRequestError) {
+      return httpRequestErrorResponse(err, requestId, "oauth");
+    }
+    throw err;
+  }
+  if (
+    body.redirect_uris !== undefined &&
+    (!Array.isArray(body.redirect_uris) || !body.redirect_uris.every((u) => typeof u === "string"))
+  ) {
+    return oauthError(400, "invalid_request", "redirect_uris は文字列の配列で指定してください。", requestId);
   }
   const redirectUris = Array.isArray(body.redirect_uris) ? (body.redirect_uris as string[]) : [];
   return Response.json(
@@ -333,18 +350,30 @@ ${sessionAuthed
   });
 }
 
-export async function handleAuthorizePost(request: Request, deps: WorkerDeps): Promise<Response> {
-  const form = await request.formData();
-  const clientId = String(form.get("client_id") ?? "");
-  const redirectUri = String(form.get("redirect_uri") ?? "");
-  const state = String(form.get("state") ?? "");
-  const challenge = String(form.get("code_challenge") ?? "");
-  const ownerToken = String(form.get("owner_token") ?? "");
+export async function handleAuthorizePost(
+  request: Request,
+  deps: WorkerDeps,
+  requestId = "",
+): Promise<Response> {
+  let form: URLSearchParams;
+  try {
+    form = await readLimitedFormUrlEncoded(request, BODY_LIMITS.oauth);
+  } catch (err) {
+    if (err instanceof HttpRequestError) {
+      return httpRequestErrorResponse(err, requestId, "oauth");
+    }
+    throw err;
+  }
+  const clientId = form.get("client_id") ?? "";
+  const redirectUri = form.get("redirect_uri") ?? "";
+  const state = form.get("state") ?? "";
+  const challenge = form.get("code_challenge") ?? "";
+  const ownerToken = form.get("owner_token") ?? "";
   if (!validRedirectUri(redirectUri)) return errorResponse(400, "invalid redirect_uri");
   // Owner authentication: the session cookie (this browser typed the token
   // once before) or the token itself. The consent click is always required.
   const viaSession =
-    String(form.get("owner_session") ?? "") === "1" &&
+    (form.get("owner_session") ?? "") === "1" &&
     (await hasOwnerSession(request, deps.oauthSecret));
   let viaToken = false;
   if (!viaSession) {
@@ -358,10 +387,7 @@ export async function handleAuthorizePost(request: Request, deps: WorkerDeps): P
   // request is bound, any agent_id in the form is ignored — the URL decided.
   const origin = new URL(request.url).origin;
   const binding = resolveBoundAgent(
-    (k) => {
-      const v = form.get(k);
-      return v === null ? null : String(v);
-    },
+    (k) => form.get(k),
     origin,
     deps,
   );
@@ -389,9 +415,10 @@ async function issueTokenPair(
   deps: WorkerDeps,
   agentId: string,
   now: number,
+  requestId = "",
 ): Promise<Response> {
   const agent = deps.config.agents.find((a) => a.id === agentId);
-  if (!agent) return Response.json({ error: "invalid_grant" }, { status: 400 });
+  if (!agent) return oauthError(400, "invalid_grant", "対象のエージェントが見つかりません。", requestId);
   const epoch = agent.tokenEpoch ?? 0;
   const accessToken = await issueAccessToken(agentId, deps.oauthSecret, now, 3600, epoch);
   const refreshToken = await issueRefreshToken(agentId, deps.oauthSecret, now, epoch);
@@ -412,39 +439,51 @@ async function issueTokenPair(
   });
 }
 
-export async function handleToken(request: Request, deps: WorkerDeps): Promise<Response> {
-  const form = await request.formData();
-  const grantType = String(form.get("grant_type") ?? "");
+export async function handleToken(
+  request: Request,
+  deps: WorkerDeps,
+  requestId = "",
+): Promise<Response> {
+  let form: URLSearchParams;
+  try {
+    form = await readLimitedFormUrlEncoded(request, BODY_LIMITS.oauth);
+  } catch (err) {
+    if (err instanceof HttpRequestError) {
+      return httpRequestErrorResponse(err, requestId, "oauth");
+    }
+    throw err;
+  }
+  const grantType = form.get("grant_type") ?? "";
   const now = Math.floor(Date.now() / 1000);
 
   if (grantType === "refresh_token") {
-    const presented = String(form.get("refresh_token") ?? "");
+    const presented = form.get("refresh_token") ?? "";
     const parsed = await readRefreshToken(presented, deps.oauthSecret, now);
-    if (!parsed) return Response.json({ error: "invalid_grant" }, { status: 400 });
+    if (!parsed) return oauthError(400, "invalid_grant", "リフレッシュトークンが無効または期限切れです。", requestId);
     const agent = deps.config.agents.find((a) => a.id === parsed.agentId);
-    if (!agent) return Response.json({ error: "invalid_grant" }, { status: 400 });
+    if (!agent) return oauthError(400, "invalid_grant", "対象のエージェントが見つかりません。", requestId);
     // Revocation check: a tokenEpoch bump in the GUI kills every refresh
     // token issued under the older epoch, immediately and structurally.
     if (parsed.epoch !== (agent.tokenEpoch ?? 0)) {
-      return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return oauthError(400, "invalid_grant", "リフレッシュトークンは失効しています。", requestId);
     }
-    return issueTokenPair(deps, parsed.agentId, now);
+    return issueTokenPair(deps, parsed.agentId, now, requestId);
   }
 
   if (grantType !== "authorization_code") {
-    return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+    return oauthError(400, "unsupported_grant_type", "未対応の grant_type です。", requestId);
   }
-  const code = String(form.get("code") ?? "");
-  const redirectUri = String(form.get("redirect_uri") ?? "");
-  const clientId = String(form.get("client_id") ?? "");
-  const verifier = String(form.get("code_verifier") ?? "");
+  const code = form.get("code") ?? "";
+  const redirectUri = form.get("redirect_uri") ?? "";
+  const clientId = form.get("client_id") ?? "";
+  const verifier = form.get("code_verifier") ?? "";
   const payload = await readAuthCode(code, deps.oauthSecret, now);
-  if (!payload) return Response.json({ error: "invalid_grant" }, { status: 400 });
+  if (!payload) return oauthError(400, "invalid_grant", "認可コードが無効または期限切れです。", requestId);
   if (payload.redirectUri !== redirectUri || payload.clientId !== clientId) {
-    return Response.json({ error: "invalid_grant" }, { status: 400 });
+    return oauthError(400, "invalid_grant", "認可コードの client_id または redirect_uri が一致しません。", requestId);
   }
   if (!(await verifyPkce(verifier, payload.codeChallenge))) {
-    return Response.json({ error: "invalid_grant" }, { status: 400 });
+    return oauthError(400, "invalid_grant", "PKCE の検証に失敗しました。", requestId);
   }
-  return issueTokenPair(deps, payload.sub, now);
+  return issueTokenPair(deps, payload.sub, now, requestId);
 }

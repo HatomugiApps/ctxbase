@@ -28,6 +28,7 @@
 // page shows the plaintext exactly once, inside the finished snippet.
 
 import {
+  BlockedError,
   Blocklist,
   ConfigConflictError,
   ConfigInvalidError,
@@ -37,6 +38,7 @@ import {
   DEFAULT_RULES,
   DataFormatError,
   MANDATORY_RULES,
+  MAX_AGENT_LABEL_LENGTH,
   MAX_ARCHIVE_MAX_ENTRIES,
   MAX_ARCHIVE_THRESHOLD_BYTES,
   MAX_BLOCK_LITERALS,
@@ -65,13 +67,13 @@ import {
   buildPromotionPrompt,
   classifyArchiveKeys,
   emptySystemConfigV2,
+  hasDisallowedControlChars,
   inspectPendingTransactions,
   isInbox,
   isOnboardingCompleted,
   isReservedAgentId,
   isValidAgentId,
   isValidEntryId,
-  literalPattern,
   normalizeRulesText,
   parseCurrentSectionKey,
   parseFile,
@@ -102,7 +104,17 @@ import {
   type ConfigSnapshot,
   type WorkerDeps,
 } from "./config.js";
+import {
+  BODY_LIMITS,
+  HttpRequestError,
+  apiError,
+  httpRequestErrorResponse,
+  parseMediaType,
+  readLimitedFormUrlEncoded,
+  readLimitedJsonObject,
+} from "./http.js";
 import type { ProposalGenerator } from "./promotion-llm.js";
+import { inspectRateLimitBindings, type RateLimiterBindings } from "./rate-limit.js";
 import {
   hasOwnerSession,
   ownerSessionClearCookie,
@@ -119,6 +131,7 @@ export interface SetupContext {
   storage: StoragePort;
   proposals: ProposalStore;
   proposalGenerator?: ProposalGenerator | null;
+  requestId?: string;
 }
 
 /** Owner gate for every /setup* route: token header or session cookie. */
@@ -127,17 +140,28 @@ export async function isOwnerRequest(request: Request, deps: WorkerDeps): Promis
   return hasOwnerSession(request, deps.oauthSecret);
 }
 
-function unauthorized(): Response {
-  return Response.json({ error: "unauthorized" }, { status: 401 });
+function reqIdOf(ctx?: { requestId?: string }): string {
+  return ctx?.requestId ?? "";
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+function unauthorized(requestId = ""): Response {
+  return apiError(401, "unauthorized", "オーナー認証が必要です。", requestId);
+}
+
+async function readSetupJsonBody(
+  request: Request,
+  maxBytes: number,
+  requestId: string,
+  opts: { allowEmpty?: boolean } = {},
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
   try {
-    const parsed = (await request.json()) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return null;
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
+    const body = await readLimitedJsonObject(request, maxBytes, opts);
+    return { ok: true, body };
+  } catch (err) {
+    if (err instanceof HttpRequestError) {
+      return { ok: false, response: httpRequestErrorResponse(err, requestId, "admin") };
+    }
+    throw err;
   }
 }
 
@@ -245,93 +269,75 @@ function formatErrorPayload(err: DataFormatError) {
   };
 }
 
-function mapSetupError(err: unknown): Response | null {
+function mapSetupError(
+  err: unknown,
+  requestId = "",
+  opts: { allowBlockedOverrideHint?: boolean } = {},
+): Response | null {
+  if (err instanceof BlockedError) {
+    const msg = opts.allowBlockedOverrideHint
+      ? `共有禁止情報のパターン（${err.label}）に一致したため、保存を止めました。内容を確認し、誤検知であれば明示的に再確認（allowBlockedOverride: true）して保存してください。`
+      : err.message;
+    return apiError(400, err.code, msg, requestId, {
+      label: err.label,
+      ...(opts.allowBlockedOverrideHint ? { canOverride: true } : {}),
+    });
+  }
   if (err instanceof NotFoundError) {
-    return Response.json({ error: err.code, message: err.message }, { status: 404 });
+    return apiError(404, err.code, err.message, requestId);
   }
   if (err instanceof ProposalStaleError) {
-    return Response.json({ error: err.code, message: err.message }, { status: 409 });
+    return apiError(409, err.code, err.message, requestId);
   }
   if (err instanceof ReservedStructureError) {
-    return Response.json(
-      { error: err.code, reason: err.reason, message: err.message },
-      { status: 400 },
-    );
+    return apiError(400, err.code, err.message, requestId, { reason: err.reason });
   }
   if (err instanceof ValidationError) {
-    return Response.json({ error: err.code, message: err.message }, { status: 400 });
+    return apiError(400, err.code, err.message, requestId);
   }
   if (err instanceof MigrationRequiredError) {
-    return Response.json(
-      { error: err.code, message: err.message, section: err.section ?? null, key: err.key ?? null },
-      { status: 409 },
-    );
+    return apiError(409, err.code, err.message, requestId, {
+      section: err.section ?? null,
+      key: err.key ?? null,
+    });
   }
   if (err instanceof ConfigConflictError) {
-    return Response.json(
-      {
-        error: err.code,
-        message: err.message,
-        currentConfigVersion: err.currentVersion,
-      },
-      { status: 409 },
-    );
+    return apiError(409, err.code, err.message, requestId, {
+      currentConfigVersion: err.currentVersion,
+    });
   }
   if (err instanceof ConfigInvalidError) {
-    return Response.json(
-      {
-        error: err.code,
-        message: err.message,
-        issues: err.issues,
-      },
-      { status: err.source === "input" ? 400 : 503 },
-    );
+    return apiError(err.source === "input" ? 400 : 503, err.code, err.message, requestId, {
+      issues: err.issues,
+    });
   }
   if (err instanceof TransactionConflictError) {
-    return Response.json(
-      {
-        error: err.code,
-        message: err.message,
-        section: err.section,
-        operationId: err.operationId,
-        conflictKey: err.conflictKey,
-        reason: err.reason ?? null,
-      },
-      { status: 409 },
-    );
+    return apiError(409, err.code, err.message, requestId, {
+      section: err.section,
+      operationId: err.operationId,
+      conflictKey: err.conflictKey,
+      reason: err.reason ?? null,
+    });
   }
   if (err instanceof TransactionInvalidError) {
-    return Response.json(
-      {
-        error: err.code,
-        message: err.message,
-        section: err.section,
-        key: err.key,
-        reason: err.reason ?? null,
-      },
-      { status: 503 },
-    );
+    return apiError(503, err.code, err.message, requestId, {
+      section: err.section,
+      key: err.key,
+      reason: err.reason ?? null,
+    });
   }
   if (err instanceof StorageUnavailableError) {
-    return Response.json(
-      {
-        error: err.code,
-        message: err.message,
-        hasPendingJournal: err.hasPendingJournal,
-        section: err.section ?? null,
-        operationId: err.operationId ?? null,
-      },
-      { status: 503 },
-    );
+    return apiError(503, err.code, err.message, requestId, {
+      hasPendingJournal: err.hasPendingJournal,
+      section: err.section ?? null,
+      operationId: err.operationId ?? null,
+    });
   }
   if (err instanceof ConflictError) {
-    return Response.json({ error: err.code, message: err.message }, { status: 409 });
+    return apiError(409, err.code, err.message, requestId);
   }
   if (err instanceof DataFormatError) {
-    return Response.json(
-      { error: err.code, ...formatErrorPayload(err) },
-      { status: 422 },
-    );
+    return apiError(422, err.code, err.message, requestId, formatErrorPayload(err));
   }
   return null;
 }
@@ -541,11 +547,12 @@ export async function buildPreviewResponse(
   storage: StoragePort,
   preview: string,
   appends?: AppendExecutor,
+  requestId = "",
 ): Promise<Response> {
   try {
     validateSectionName(preview);
   } catch {
-    return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId);
   }
   if (appends) {
     const pendingRaw = await storage.get(transactionKey(preview));
@@ -558,18 +565,13 @@ export async function buildPreviewResponse(
           err instanceof TransactionInvalidError ||
           err instanceof StorageUnavailableError
         ) {
-          return Response.json(
-            {
-              error: err.code,
-              message: err.message,
-              ...(err instanceof TransactionConflictError
-                ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
-                : {}),
-              ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
-              ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
-            },
-            { status: 503 },
-          );
+          return apiError(503, err.code, err.message, requestId, {
+            ...(err instanceof TransactionConflictError
+              ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+              : {}),
+            ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+            ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+          });
         }
         throw err;
       }
@@ -585,7 +587,7 @@ export async function buildPreviewResponse(
       header = parsed.header;
       entries = parsed.entries;
     } catch (err) {
-      const mapped = mapSetupError(err);
+      const mapped = mapSetupError(err, requestId);
       if (mapped) return mapped;
       throw err;
     }
@@ -619,7 +621,8 @@ export async function handleSetupStatus(
   ctx: SetupContext,
   preloadedStatus?: { agents: Record<string, { lastSeenAt?: string }> },
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
   const params = new URL(request.url).searchParams;
   const preview = params.get("preview");
   if (preview) {
@@ -635,23 +638,18 @@ export async function handleSetupStatus(
         err instanceof TransactionInvalidError ||
         err instanceof StorageUnavailableError
       ) {
-        return Response.json(
-          {
-            error: err.code,
-            message: err.message,
-            ...(err instanceof TransactionConflictError
-              ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
-              : {}),
-            ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
-            ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
-          },
-          { status: 503 },
-        );
+        return apiError(503, err.code, err.message, requestId, {
+          ...(err instanceof TransactionConflictError
+            ? { section: err.section, operationId: err.operationId, conflictKey: err.conflictKey }
+            : {}),
+          ...(err instanceof TransactionInvalidError ? { section: err.section, key: err.key } : {}),
+          ...(err instanceof StorageUnavailableError ? { hasPendingJournal: err.hasPendingJournal } : {}),
+        });
       }
       if (err instanceof DataFormatError) {
-        return mapSetupError(err) as Response;
+        return mapSetupError(err, requestId) as Response;
       }
-      return Response.json({ error: "メモ欄の名前が不正です。" }, { status: 400 });
+      return apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId);
     }
     const headerSha256 = await sha256Hex(header);
     const kind = preview === "inbox" ? "inbox" : preview.startsWith("agent-") ? "agent" : "normal";
@@ -694,29 +692,49 @@ export async function handleSetupStatus(
 
 // --- Session ---------------------------------------------------------------
 
+const LOGIN_JSON_ALLOWED_KEYS = new Set(["token", "owner_token"]);
+
 export async function handleSetupLogin(request: Request, ctx: SetupContext): Promise<Response> {
-  const contentType = request.headers.get("content-type") ?? "";
+  const requestId = reqIdOf(ctx);
+  const mediaType = parseMediaType(request.headers.get("content-type"));
   let ownerToken = "";
   let isForm = false;
-  if (contentType.includes("application/json")) {
-    const body = await readJsonBody(request);
-    ownerToken =
-      typeof body?.token === "string"
-        ? body.token
-        : typeof body?.owner_token === "string"
-          ? body.owner_token
-          : "";
-  } else {
+  if (mediaType === "application/json") {
+    const read = await readSetupJsonBody(request, BODY_LIMITS.login, requestId);
+    if (!read.ok) return read.response;
+    const unknown = rejectUnknownBodyKeys(read.body, LOGIN_JSON_ALLOWED_KEYS, requestId);
+    if (unknown) return unknown;
+    const rawTok = read.body.token !== undefined ? read.body.token : read.body.owner_token;
+    if (rawTok !== undefined && typeof rawTok !== "string") {
+      return apiError(400, "invalid_argument", "token は文字列で指定してください。", requestId);
+    }
+    ownerToken = typeof rawTok === "string" ? rawTok : "";
+  } else if (mediaType === "application/x-www-form-urlencoded") {
     isForm = true;
-    const form = await request.formData();
-    ownerToken = String(form.get("token") ?? form.get("password") ?? form.get("owner_token") ?? "");
+    let form: URLSearchParams;
+    try {
+      form = await readLimitedFormUrlEncoded(request, BODY_LIMITS.login);
+    } catch (err) {
+      if (err instanceof HttpRequestError) {
+        return httpRequestErrorResponse(err, requestId, "admin");
+      }
+      throw err;
+    }
+    ownerToken = form.get("token") ?? form.get("password") ?? form.get("owner_token") ?? "";
+  } else {
+    return apiError(
+      415,
+      "unsupported_media_type",
+      "Content-Type は application/json または application/x-www-form-urlencoded を指定してください。",
+      requestId,
+    );
   }
   const probe = new Request(request.url, {
     headers: { authorization: `Bearer ${ownerToken}` },
   });
   if (!(await isOwnerToken(probe, ctx.deps))) {
     if (isForm) return new Response(null, { status: 302, headers: { location: "/setup?login=failed" } });
-    return unauthorized();
+    return unauthorized(requestId);
   }
   const cookie = await ownerSessionSetCookie(ctx.deps.oauthSecret);
   if (isForm) {
@@ -767,19 +785,41 @@ const AGENTS_MUTATION_ALLOWED_KEYS = new Set(["expectedConfigVersion", "add", "r
 const TOKEN_HASH_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId", "tokenSha256"]);
 const REVOKE_ALLOWED_KEYS = new Set(["expectedConfigVersion", "agentId"]);
 
+const BLOCKTEST_ALLOWED_KEYS = new Set(["text"]);
+const HEADER_ALLOWED_KEYS = new Set(["section", "header", "expectedHeaderSha256", "allowBlockedOverride"]);
+const PROPOSAL_SECTION_ONLY_KEYS = new Set(["section"]);
+const PROPOSAL_SAVE_ALLOWED_KEYS = new Set([
+  "section",
+  "rawJson",
+  "model",
+  "summary",
+  "proposedHeader",
+  "promoted",
+  "merged",
+  "dropped",
+]);
+const PROPOSAL_APPROVE_ALLOWED_KEYS = new Set(["section", "proposalId", "header", "allowBlockedOverride"]);
+const PROPOSAL_REJECT_ALLOWED_KEYS = new Set(["section", "proposalId"]);
+const RECOVERY_CONFIG_ALLOWED_KEYS = new Set([
+  "expectedConfigVersion",
+  "action",
+  "operationId",
+  "historyKey",
+  "config",
+]);
+
 function extractExpectedConfigVersion(
   body: Record<string, unknown>,
+  requestId = "",
 ): { ok: true; value: string | null } | { ok: false; response: Response } {
   if (!("expectedConfigVersion" in body) || body.expectedConfigVersion === undefined) {
     return {
       ok: false,
-      response: Response.json(
-        {
-          error: "invalid_argument",
-          message:
-            "expectedConfigVersion を指定してください（新規作成時は null、既存設定は status の configVersion）。",
-        },
-        { status: 400 },
+      response: apiError(
+        400,
+        "invalid_argument",
+        "expectedConfigVersion を指定してください（新規作成時は null、既存設定は status の configVersion）。",
+        requestId,
       ),
     };
   }
@@ -787,37 +827,37 @@ function extractExpectedConfigVersion(
   if (v !== null && (typeof v !== "string" || v.length === 0)) {
     return {
       ok: false,
-      response: Response.json(
-        {
-          error: "invalid_argument",
-          message: "expectedConfigVersion は非空文字列または null である必要があります。",
-        },
-        { status: 400 },
+      response: apiError(
+        400,
+        "invalid_argument",
+        "expectedConfigVersion は非空文字列または null である必要があります。",
+        requestId,
       ),
     };
   }
   return { ok: true, value: v };
 }
 
-function rejectUnknownBodyKeys(body: Record<string, unknown>, allowed: Set<string>): Response | null {
+function rejectUnknownBodyKeys(
+  body: Record<string, unknown>,
+  allowed: Set<string>,
+  requestId = "",
+): Response | null {
   for (const key of Object.keys(body)) {
     if (!allowed.has(key)) {
       if (key === "extraBlockPatterns") {
-        return Response.json(
-          {
-            error: "unsupported_custom_regex",
-            message:
-              "カスタム正規表現（extraBlockPatterns）は設定schema v2では利用できません。リテラル語句（extraBlockLiterals）のみ設定できます。",
-          },
-          { status: 400 },
+        return apiError(
+          400,
+          "unsupported_custom_regex",
+          "カスタム正規表現（extraBlockPatterns）は設定schema v2では利用できません。リテラル語句（extraBlockLiterals）のみ設定できます。",
+          requestId,
         );
       }
-      return Response.json(
-        {
-          error: "unknown_field",
-          message: `未知のフィールド "${key}" は設定変更で許可されていません。`,
-        },
-        { status: 400 },
+      return apiError(
+        400,
+        "unknown_field",
+        `未知のフィールド "${key}" はこの操作では許可されていません。`,
+        requestId,
       );
     }
   }
@@ -830,40 +870,36 @@ async function mutate(
   body: Record<string, unknown>,
   fn: (system: SystemConfigV2) => MutateError | null,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const verCheck = extractExpectedConfigVersion(body);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const verCheck = extractExpectedConfigVersion(body, requestId);
   if (!verCheck.ok) return verCheck.response;
   const expectedVersion = verCheck.value;
 
   const snap = ctx.snapshot;
   if (snap.state === "invalid") {
-    return Response.json(
-      {
-        error: "config_invalid",
-        message: "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
-      },
-      { status: 503 },
+    return apiError(
+      503,
+      "config_invalid",
+      "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
+      requestId,
     );
   }
   if (snap.state === "v1" || snap.state === "legacy") {
-    return Response.json(
-      {
-        error: "migration_required",
-        message:
-          "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
-      },
-      { status: 409 },
+    return apiError(
+      409,
+      "migration_required",
+      "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
+      requestId,
     );
   }
   if (snap.version !== expectedVersion) {
-    return Response.json(
-      {
-        error: "config_conflict",
-        message:
-          "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
-        currentConfigVersion: snap.version,
-      },
-      { status: 409 },
+    return apiError(
+      409,
+      "config_conflict",
+      "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+      requestId,
+      { currentConfigVersion: snap.version },
     );
   }
 
@@ -871,11 +907,14 @@ async function mutate(
   const error = fn(system);
   if (error) {
     if (typeof error === "string") {
-      return Response.json({ error: "invalid_argument", message: error }, { status: 400 });
+      return apiError(400, "invalid_argument", error, requestId);
     }
-    return Response.json(
-      { error: error.code, message: error.message, ...(error.reason ? { reason: error.reason } : {}) },
-      { status: error.status ?? 400 },
+    return apiError(
+      error.status ?? 400,
+      error.code,
+      error.message,
+      requestId,
+      error.reason ? { reason: error.reason } : undefined,
     );
   }
 
@@ -886,7 +925,7 @@ async function mutate(
       source: "input",
     });
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -919,7 +958,7 @@ async function mutate(
     };
     return Response.json(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap));
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -952,8 +991,17 @@ function addOneAgent(system: SystemConfigV2, raw: unknown): MutateError | null {
     return 'authKind は "oauth" または "bearer" を指定してください。';
   }
   const authKind = add.authKind === "oauth" ? "oauth" : "bearer";
-  const label =
-    typeof add.label === "string" && add.label.trim().length > 0 ? add.label.trim() : undefined;
+  let label: string | undefined;
+  if (add.label !== undefined) {
+    if (typeof add.label !== "string") {
+      return `表示名は 1〜${MAX_AGENT_LABEL_LENGTH} 文字の文字列で指定してください。`;
+    }
+    const trimmed = add.label.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_AGENT_LABEL_LENGTH || hasDisallowedControlChars(trimmed)) {
+      return `表示名は 1〜${MAX_AGENT_LABEL_LENGTH} 文字の制御文字を含まない文字列で指定してください。`;
+    }
+    label = trimmed;
+  }
   system.agents.push({
     id,
     ...(label !== undefined ? { label } : {}),
@@ -969,21 +1017,27 @@ function addOneAgent(system: SystemConfigV2, raw: unknown): MutateError | null {
 }
 
 export async function handleSetupAgents(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
-  const unknown = rejectUnknownBodyKeys(body, AGENTS_MUTATION_ALLOWED_KEYS);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, AGENTS_MUTATION_ALLOWED_KEYS, requestId);
   if (unknown) return unknown;
   return mutate(request, ctx, body, (system) => {
-    if (typeof body.remove === "string") {
-      const before = system.agents.length;
-      system.agents = system.agents.filter((a) => a.id !== body.remove);
-      if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
-      if (body.add === undefined) return null;
-    } else if (Array.isArray(body.remove)) {
-      const removeSet = new Set(body.remove.filter((x): x is string => typeof x === "string"));
-      system.agents = system.agents.filter((a) => !removeSet.has(a.id));
-      if (body.add === undefined) return null;
+    if (body.remove !== undefined) {
+      if (typeof body.remove === "string") {
+        const before = system.agents.length;
+        system.agents = system.agents.filter((a) => a.id !== body.remove);
+        if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
+        if (body.add === undefined) return null;
+      } else if (Array.isArray(body.remove) && body.remove.every((x) => typeof x === "string")) {
+        const removeSet = new Set(body.remove as string[]);
+        system.agents = system.agents.filter((a) => !removeSet.has(a.id));
+        if (body.add === undefined) return null;
+      } else {
+        return "remove は文字列または文字列の配列で指定してください。";
+      }
     }
     if (Array.isArray(body.add)) {
       for (const item of body.add) {
@@ -997,14 +1051,19 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
 }
 
 export async function handleSetupTokenHash(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
-  const unknown = rejectUnknownBodyKeys(body, TOKEN_HASH_ALLOWED_KEYS);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, TOKEN_HASH_ALLOWED_KEYS, requestId);
   if (unknown) return unknown;
   return mutate(request, ctx, body, (system) => {
+    if (typeof body.agentId !== "string") {
+      return "agentId は文字列で指定してください。";
+    }
     const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
+    if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
     if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
       return "接続キーのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
     }
@@ -1014,14 +1073,19 @@ export async function handleSetupTokenHash(request: Request, ctx: SetupContext):
 }
 
 export async function handleSetupRevoke(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
-  const unknown = rejectUnknownBodyKeys(body, REVOKE_ALLOWED_KEYS);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, REVOKE_ALLOWED_KEYS, requestId);
   if (unknown) return unknown;
   return mutate(request, ctx, body, (system) => {
+    if (typeof body.agentId !== "string") {
+      return "agentId は文字列で指定してください。";
+    }
     const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `指定されたAI（${String(body.agentId)}）は登録されていません。`;
+    if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
     // One action revokes both credential kinds: OAuth tokens die by epoch,
     // the Bearer credential dies by removing its hash.
     agent.tokenEpoch = (agent.tokenEpoch ?? 0) + 1;
@@ -1046,10 +1110,12 @@ function validSectionList(v: unknown): string[] | null {
 }
 
 export async function handleSetupConfig(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body) return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
-  const unknown = rejectUnknownBodyKeys(body, CONFIG_MUTATION_ALLOWED_KEYS);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, CONFIG_MUTATION_ALLOWED_KEYS, requestId);
   if (unknown) return unknown;
 
   return mutate(request, ctx, body, (system) => {
@@ -1065,8 +1131,11 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
             return { code: "unknown_field", message: `未知の agent 権限フィールド "${k}" は許可されていません。` };
           }
         }
+        if (typeof patch.id !== "string") {
+          return "agents[].id は文字列で指定してください。";
+        }
         const agent = system.agents.find((a) => a.id === patch.id);
-        if (!agent) return `指定されたAI（${String(patch.id)}）は登録されていません。`;
+        if (!agent) return `指定されたAI（${patch.id}）は登録されていません。`;
         const read = validSectionList(patch.read);
         const write = validSectionList(patch.write);
         if (read === null || write === null) {
@@ -1104,7 +1173,10 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
         return "onboarding はオブジェクトで指定してください。";
       }
       system.onboarding = body.onboarding as OnboardingConfigV2;
-    } else if (typeof body.onboardingCompleted === "boolean") {
+    } else if (body.onboardingCompleted !== undefined) {
+      if (typeof body.onboardingCompleted !== "boolean") {
+        return "onboardingCompleted は真偽値で指定してください。";
+      }
       system.onboarding = body.onboardingCompleted
         ? { status: "completed", completedAt: new Date().toISOString() }
         : { status: "in_progress" };
@@ -1119,25 +1191,28 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
           return { code: "unknown_field", message: `未知の archive フィールド "${k}" は許可されていません。` };
         }
       }
-      const thresholdBytes = Number(a.thresholdBytes);
-      const maxEntries = Number(a.maxEntries);
-      const keepEntries = Number(a.keepEntries);
+      const thresholdBytes = a.thresholdBytes;
+      const maxEntries = a.maxEntries;
+      const keepEntries = a.keepEntries;
       if (
-        !Number.isInteger(thresholdBytes) ||
+        typeof thresholdBytes !== "number" ||
+        !Number.isSafeInteger(thresholdBytes) ||
         thresholdBytes < MIN_ARCHIVE_THRESHOLD_BYTES ||
         thresholdBytes > MAX_ARCHIVE_THRESHOLD_BYTES
       ) {
         return `サイズ上限は ${MIN_ARCHIVE_THRESHOLD_BYTES}〜${MAX_ARCHIVE_THRESHOLD_BYTES} の整数で入力してください。`;
       }
       if (
-        !Number.isInteger(maxEntries) ||
+        typeof maxEntries !== "number" ||
+        !Number.isSafeInteger(maxEntries) ||
         maxEntries < MIN_ARCHIVE_MAX_ENTRIES ||
         maxEntries > MAX_ARCHIVE_MAX_ENTRIES
       ) {
         return `件数上限は ${MIN_ARCHIVE_MAX_ENTRIES}〜${MAX_ARCHIVE_MAX_ENTRIES} の整数で入力してください。`;
       }
       if (
-        !Number.isInteger(keepEntries) ||
+        typeof keepEntries !== "number" ||
+        !Number.isSafeInteger(keepEntries) ||
         keepEntries < MIN_ARCHIVE_KEEP_ENTRIES ||
         keepEntries >= maxEntries
       ) {
@@ -1146,8 +1221,8 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       system.archive = { thresholdBytes, maxEntries, keepEntries };
     }
     if (body.maxEntryChars !== undefined) {
-      const n = Number(body.maxEntryChars);
-      if (!Number.isInteger(n) || n < MIN_ENTRY_CHARS || n > MAX_ENTRY_CHARS) {
+      const n = body.maxEntryChars;
+      if (typeof n !== "number" || !Number.isSafeInteger(n) || n < MIN_ENTRY_CHARS || n > MAX_ENTRY_CHARS) {
         return `1回の最大文字数は ${MIN_ENTRY_CHARS}〜${MAX_ENTRY_CHARS} の整数で入力してください。`;
       }
       system.maxEntryChars = n;
@@ -1179,7 +1254,8 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
         if (
           typeof s !== "string" ||
           s.length < MIN_BLOCK_LITERAL_CHARS ||
-          s.length > MAX_BLOCK_LITERAL_CHARS
+          s.length > MAX_BLOCK_LITERAL_CHARS ||
+          hasDisallowedControlChars(s)
         ) {
           return `禁止ワードは${MIN_BLOCK_LITERAL_CHARS}〜${MAX_BLOCK_LITERAL_CHARS}文字の文字列にしてください。`;
         }
@@ -1195,42 +1271,53 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
 }
 
 export async function handleSetupBlocktest(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body || typeof body.text !== "string") {
-    return Response.json({ error: "invalid body" }, { status: 400 });
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.blocktest, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, BLOCKTEST_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  if (typeof body.text !== "string") {
+    return apiError(400, "invalid_argument", "text（文字列）を指定してください。", requestId);
   }
-  const blocklist = new Blocklist([
-    ...(ctx.deps.config.extraBlockPatterns ?? []),
-    ...(ctx.deps.config.extraBlockLiterals ?? []).filter((s) => s.length > 0).map(literalPattern),
-  ]);
+  // Built-in patterns + literal phrases only. Legacy custom regexes are NOT executed (spec §3.J).
+  const blocklist = new Blocklist(ctx.deps.config.extraBlockLiterals ?? []);
   return Response.json({ matched: blocklist.check(body.text) });
 }
 
 const HEADER_SHA256_RE = /^[0-9a-f]{64}$/;
 
 export async function handleSetupHeader(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  if (!body || typeof body.section !== "string" || typeof body.header !== "string") {
-    return Response.json({ error: "invalid_argument", message: "section と header（文字列）を指定してください。" }, { status: 400 });
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, HEADER_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  if (typeof body.section !== "string" || typeof body.header !== "string") {
+    return apiError(400, "invalid_argument", "section と header（文字列）を指定してください。", requestId);
+  }
+  if (body.allowBlockedOverride !== undefined && typeof body.allowBlockedOverride !== "boolean") {
+    return apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId);
   }
   if (typeof body.expectedHeaderSha256 !== "string" || !HEADER_SHA256_RE.test(body.expectedHeaderSha256)) {
-    return Response.json(
-      {
-        error: "invalid_argument",
-        message:
-          "expectedHeaderSha256（現在の冒頭のまとめの SHA-256 16進数64文字）を指定してください。",
-      },
-      { status: 400 },
+    return apiError(
+      400,
+      "invalid_argument",
+      "expectedHeaderSha256（現在の冒頭のまとめの SHA-256 16進数64文字）を指定してください。",
+      requestId,
     );
   }
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json(
-      { error: "invalid_argument", message: "メモ欄の名前は英小文字・数字・ハイフンで入力してください。" },
-      { status: 400 },
+    return apiError(
+      400,
+      "invalid_argument",
+      "メモ欄の名前は英小文字・数字・ハイフンで入力してください。",
+      requestId,
     );
   }
   let normalizedHeader: string;
@@ -1241,7 +1328,7 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
       fieldLabel: "冒頭のまとめ",
     });
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -1250,11 +1337,12 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
   try {
     const res = await ctx.service.updateSectionHeader(body.section, normalizedHeader, {
       expectedHeaderSha256: body.expectedHeaderSha256,
+      allowBlockedOverride: body.allowBlockedOverride === true,
     });
     archivedCount = res.archivedCount;
     operationId = res.operationId;
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId, { allowBlockedOverrideHint: true });
     if (mapped) return mapped;
     throw err;
   }
@@ -1264,14 +1352,19 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
 
 // --- Promotion proposals (stage 4: AI draft -> owner approve/reject) -------
 
-function parseSectionField(body: Record<string, unknown> | null): string | Response {
+function parseSectionField(body: Record<string, unknown> | null, requestId = ""): string | Response {
   if (!body || typeof body.section !== "string") {
-    return Response.json({ error: "section（文字列）を指定してください。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "section（文字列）を指定してください。", requestId);
   }
   try {
     validateSectionName(body.section);
   } catch {
-    return Response.json({ error: "メモ欄の名前は英小文字・数字・ハイフンで入力してください。" }, { status: 400 });
+    return apiError(
+      400,
+      "invalid_argument",
+      "メモ欄の名前は英小文字・数字・ハイフンで入力してください。",
+      requestId,
+    );
   }
   return body.section;
 }
@@ -1280,8 +1373,13 @@ export async function handleSetupProposalPrompt(
   request: Request,
   ctx: SetupContext,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const section = parseSectionField(await readJsonBody(request));
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(read.body, requestId);
   if (section instanceof Response) return section;
   let header: string;
   let entries: Entry[];
@@ -1290,12 +1388,12 @@ export async function handleSetupProposalPrompt(
     header = file.header;
     entries = file.entries;
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
   if (entries.length === 0) {
-    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
   }
   return Response.json({
     section,
@@ -1308,16 +1406,20 @@ export async function handleSetupProposalGenerate(
   request: Request,
   ctx: SetupContext,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const section = parseSectionField(await readJsonBody(request));
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_SECTION_ONLY_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(read.body, requestId);
   if (section instanceof Response) return section;
   if (!ctx.proposalGenerator) {
-    return Response.json(
-      {
-        error:
-          "サーバーにAPIキーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY を設定するか、依頼文をコピーして手元のAIで作成してください。",
-      },
-      { status: 503 },
+    return apiError(
+      503,
+      "llm_not_configured",
+      "サーバーにAPIキーが未設定です。Worker の Secret に GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY を設定するか、依頼文をコピーして手元のAIで作成してください。",
+      requestId,
     );
   }
   let formatVersion: FormatVersion;
@@ -1329,29 +1431,33 @@ export async function handleSetupProposalGenerate(
     header = file.header;
     entries = file.entries;
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
   if (formatVersion !== 2) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section))) as Response;
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
   if (entries.length === 0) {
-    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
   }
   const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
   if (sourceEntryIds.length !== entries.length) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section))) as Response;
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
   let draft;
   try {
     draft = await ctx.proposalGenerator.generate({ section, header, entries });
     draft = { ...draft, proposedHeader: validateProposedHeader(draft.proposedHeader) };
   } catch (err) {
-    return Response.json(
-      { error: `まとめ案の作成に失敗しました: ${err instanceof Error ? err.message : String(err)}` },
-      { status: 502 },
-    );
+    const mapped = mapSetupError(err, requestId);
+    if (mapped) return mapped;
+    // Never echo raw external API error bodies or internal exception details.
+    return apiError(502, "proposal_generation_failed", "まとめ案の作成に失敗しました。", requestId);
+  }
+  const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
+  if (blockedLabel !== null) {
+    return mapSetupError(new BlockedError(blockedLabel), requestId) as Response;
   }
   const proposal: PromotionProposal = {
     schemaVersion: 2,
@@ -1373,7 +1479,7 @@ export async function handleSetupProposalGenerate(
       expectedHeaderSha256: proposal.baseHeaderSha256,
     });
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -1385,9 +1491,14 @@ export async function handleSetupProposalSave(
   request: Request,
   ctx: SetupContext,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  const section = parseSectionField(body);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, PROPOSAL_SAVE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(body, requestId);
   if (section instanceof Response) return section;
   let formatVersion: FormatVersion;
   let header: string;
@@ -1398,36 +1509,46 @@ export async function handleSetupProposalSave(
     header = file.header;
     entries = file.entries;
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
   if (formatVersion !== 2) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section))) as Response;
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
   }
   if (entries.length === 0) {
-    return Response.json({ error: "このメモ欄にはまだ追記された記録がありません。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "このメモ欄にはまだ追記された記録がありません。", requestId);
   }
   const sourceEntryIds = entries.map((e) => e.id).filter((id): id is string => isValidEntryId(id));
   if (sourceEntryIds.length !== entries.length) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section))) as Response;
+    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
+  }
+  if (body.model !== undefined && typeof body.model !== "string") {
+    return apiError(400, "invalid_argument", "model は文字列で指定してください。", requestId);
+  }
+  if (body.rawJson !== undefined && typeof body.rawJson !== "string") {
+    return apiError(400, "invalid_argument", "rawJson は文字列で指定してください。", requestId);
   }
   const model =
-    typeof body?.model === "string" && body.model.trim()
+    typeof body.model === "string" && body.model.trim()
       ? body.model.trim()
-      : typeof body?.rawJson === "string"
+      : typeof body.rawJson === "string"
         ? "external-ai"
         : "manual";
   let draft;
   try {
     draft =
-      typeof body?.rawJson === "string"
+      typeof body.rawJson === "string"
         ? parseProposalOutput(body.rawJson, model)
-        : validateProposalDraftObject(body ?? {}, model);
+        : validateProposalDraftObject(body, model);
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
-    return Response.json({ error: "invalid_argument", message: "まとめ案の形式が不正です。" }, { status: 400 });
+    return apiError(400, "invalid_argument", "まとめ案の形式が不正です。", requestId);
+  }
+  const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
+  if (blockedLabel !== null) {
+    return mapSetupError(new BlockedError(blockedLabel), requestId) as Response;
   }
   const proposal: PromotionProposal = {
     schemaVersion: 2,
@@ -1447,7 +1568,7 @@ export async function handleSetupProposalSave(
       expectedHeaderSha256: proposal.baseHeaderSha256,
     });
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -1459,30 +1580,63 @@ export async function handleSetupProposalApprove(
   request: Request,
   ctx: SetupContext,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  const section = parseSectionField(body);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, PROPOSAL_APPROVE_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(body, requestId);
   if (section instanceof Response) return section;
-  const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
-  if (!proposalId) {
-    return Response.json({ error: "invalid_argument", message: "proposalId を指定してください。" }, { status: 400 });
+  if (body.allowBlockedOverride !== undefined && typeof body.allowBlockedOverride !== "boolean") {
+    return apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId);
   }
-  const finalHeaderOpt = typeof body?.header === "string" ? body.header : undefined;
+  if (body.header !== undefined && typeof body.header !== "string") {
+    return apiError(400, "invalid_argument", "header は文字列で指定してください。", requestId);
+  }
+  const proposalId = typeof body.proposalId === "string" ? body.proposalId.trim() : "";
+  if (!proposalId) {
+    return apiError(400, "invalid_argument", "proposalId を指定してください。", requestId);
+  }
+  const finalHeaderOpt = typeof body.header === "string" ? body.header : undefined;
   let validatedHeaderOpt: string | undefined;
   if (finalHeaderOpt !== undefined) {
     try {
       validatedHeaderOpt = validateProposedHeader(finalHeaderOpt);
     } catch (err) {
-      const mapped = mapSetupError(err);
+      const mapped = mapSetupError(err, requestId);
       if (mapped) return mapped;
-      return Response.json({ error: "invalid_argument", message: "header が不正です。" }, { status: 400 });
+      return apiError(400, "invalid_argument", "header が不正です。", requestId);
     }
   }
+
+  // Blocklist check on the header being approved (edited header or stored proposal header).
+  // Owner can explicitly override per request with `allowBlockedOverride: true` after reviewing
+  // the matched label (spec §3.J, §6.1).
+  if (body.allowBlockedOverride !== true) {
+    let headerToCheck = validatedHeaderOpt;
+    if (headerToCheck === undefined) {
+      const existingProposal = await ctx.proposals.get(section);
+      if (existingProposal && existingProposal.id === proposalId) {
+        headerToCheck = existingProposal.proposedHeader;
+      }
+    }
+    if (headerToCheck !== undefined) {
+      const matched = ctx.service.checkBlocklist(headerToCheck);
+      if (matched !== null) {
+        return mapSetupError(new BlockedError(matched), requestId, {
+          allowBlockedOverrideHint: true,
+        }) as Response;
+      }
+    }
+  }
+
   let res;
   try {
     res = await ctx.appends.approveProposal(section, proposalId, validatedHeaderOpt);
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -1501,17 +1655,25 @@ export async function handleSetupProposalReject(
   request: Request,
   ctx: SetupContext,
 ): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
-  const body = await readJsonBody(request);
-  const section = parseSectionField(body);
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, PROPOSAL_REJECT_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const section = parseSectionField(body, requestId);
   if (section instanceof Response) return section;
+  if (body.proposalId !== undefined && typeof body.proposalId !== "string") {
+    return apiError(400, "invalid_argument", "proposalId は文字列で指定してください。", requestId);
+  }
   const proposalId =
-    typeof body?.proposalId === "string" && body.proposalId.trim() ? body.proposalId.trim() : undefined;
+    typeof body.proposalId === "string" && body.proposalId.trim() ? body.proposalId.trim() : undefined;
   let res;
   try {
     res = await ctx.appends.rejectProposal(section, proposalId);
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }
@@ -1520,7 +1682,8 @@ export async function handleSetupProposalReject(
 }
 
 export async function handleSetupExport(request: Request, ctx: SetupContext): Promise<Response> {
-  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized();
+  const requestId = reqIdOf(ctx);
+  if (!(await isOwnerRequest(request, ctx.deps))) return unauthorized(requestId);
   const files = await ctx.service.exportAll();
   return Response.json(
     { exportedAt: new Date().toISOString(), files },
@@ -1568,19 +1731,20 @@ export async function handleSetupDiagnostics(
   provider: ConfigProvider,
   storage: StoragePort,
   proposalGenerator?: ProposalGenerator | null,
+  rateLimiters?: RateLimiterBindings,
+  requestId = "",
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
-    return Response.json(
-      {
-        error: "config_invalid",
-        message: "オーナートークンハッシュを解決できないため診断できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
-      },
-      { status: 503 },
+    return apiError(
+      503,
+      "config_invalid",
+      "オーナートークンハッシュを解決できないため診断できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
+      requestId,
     );
   }
   if (!(await isOwnerTokenHash(request, ownerHash))) {
-    return unauthorized();
+    return unauthorized(requestId);
   }
 
   const [snapshot, configHistory, spaceKeys, pendingTransactions, headerHistoryKeys] = await Promise.all([
@@ -1590,6 +1754,8 @@ export async function handleSetupDiagnostics(
     inspectPendingTransactions(storage),
     storage.list(SYSTEM_HEADER_HISTORY_PREFIX),
   ]);
+
+  const rateLimitBindings = inspectRateLimitBindings(rateLimiters);
 
   const currentSections: string[] = [];
   for (const k of spaceKeys) {
@@ -1609,6 +1775,11 @@ export async function handleSetupDiagnostics(
         : SYSTEM_CONFIG_KEY;
 
   const recoverySteps: string[] = [];
+  if (!rateLimitBindings.ok) {
+    recoverySteps.push(
+      `Rate Limiting binding が不足しています（未設定: ${rateLimitBindings.missing.join(", ")}）。wrangler.toml の [[ratelimits]] 設定と Wrangler 4.36.0 以上でのデプロイを確認してください。`,
+    );
+  }
   if (snapshot.state === "invalid") {
     if (snapshot.error?.source === "legacy") {
       recoverySteps.push(
@@ -1657,6 +1828,7 @@ export async function handleSetupDiagnostics(
     configHistory,
     pendingTransactionCount: pendingTransactions.length,
     pendingTransactions,
+    rateLimitBindings,
     storageSummary: {
       currentSectionCount: currentSections.length,
       currentSections: currentSections.sort(),
@@ -1678,56 +1850,40 @@ export async function handleSetupRecoveryTransactions(
   provider: ConfigProvider,
   storage: StoragePort,
   appends: AppendExecutor,
+  requestId = "",
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
-    return Response.json(
-      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
-      { status: 503 },
-    );
+    return apiError(503, "config_invalid", "オーナートークンハッシュを解決できません。", requestId);
   }
   if (!(await isOwnerTokenHash(request, ownerHash))) {
-    return unauthorized();
+    return unauthorized(requestId);
   }
 
-  const rawText = await request.text();
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId, { allowEmpty: true });
+  if (!read.ok) return read.response;
+  const obj = read.body;
   let targetSection: string | null = null;
-  if (rawText.trim().length > 0) {
-    let body: unknown;
+  for (const k of Object.keys(obj)) {
+    if (k !== "section") {
+      return apiError(
+        400,
+        "unknown_field",
+        `未知のフィールド "${k}" は許可されていません（journal のロールフォワードのみ実行できます）。`,
+        requestId,
+      );
+    }
+  }
+  if (obj.section !== undefined) {
+    if (typeof obj.section !== "string") {
+      return apiError(400, "invalid_argument", "section は文字列で指定してください。", requestId);
+    }
     try {
-      body = JSON.parse(rawText);
+      validateSectionName(obj.section);
     } catch {
-      return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
+      return apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId);
     }
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
-      return Response.json({ error: "invalid_argument", message: "JSONオブジェクトを指定してください。" }, { status: 400 });
-    }
-    const obj = body as Record<string, unknown>;
-    for (const k of Object.keys(obj)) {
-      if (k !== "section") {
-        return Response.json(
-          {
-            error: "unknown_field",
-            message: `未知のフィールド "${k}" は許可されていません（journal のロールフォワードのみ実行できます）。`,
-          },
-          { status: 400 },
-        );
-      }
-    }
-    if (obj.section !== undefined) {
-      if (typeof obj.section !== "string") {
-        return Response.json({ error: "invalid_argument", message: "section は文字列で指定してください。" }, { status: 400 });
-      }
-      try {
-        validateSectionName(obj.section);
-      } catch {
-        return Response.json(
-          { error: "invalid_argument", message: "メモ欄の名前が不正です。" },
-          { status: 400 },
-        );
-      }
-      targetSection = obj.section;
-    }
+    targetSection = obj.section;
   }
 
   interface TransactionRecoveryItem {
@@ -1806,7 +1962,7 @@ export async function handleSetupRecoveryTransactions(
           key: t.key,
           status: "unavailable",
           error: "storage_unavailable",
-          message: err instanceof Error ? err.message : String(err),
+          message: "ストレージ処理中に予期しないエラーが発生しました。",
         });
       }
     }
@@ -1829,30 +1985,30 @@ export async function handleSetupRecoveryTransactions(
       ? "storage_unavailable"
       : "transaction_conflict";
   const status = hasInvalid || hasUnavailable ? 503 : 409;
-  return Response.json(
-    {
-      ok: false,
-      error,
-      results,
-      remainingCount: remaining.length,
-    },
-    { status },
-  );
+  const message =
+    error === "transaction_invalid"
+      ? "破損したトランザクションジャーナルがあるため自動復旧できませんでした。"
+      : error === "storage_unavailable"
+        ? "一時的なストレージ障害のため一部または全部を復旧できませんでした。"
+        : "トランザクション競合のため自動復旧を停止しました。";
+  return apiError(status, error, message, requestId, {
+    ok: false,
+    results,
+    remainingCount: remaining.length,
+  });
 }
 
 export async function handleSetupConfigHistory(
   request: Request,
   provider: ConfigProvider,
+  requestId = "",
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
-    return Response.json(
-      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
-      { status: 503 },
-    );
+    return apiError(503, "config_invalid", "オーナートークンハッシュを解決できません。", requestId);
   }
   if (!(await isOwnerTokenHash(request, ownerHash))) {
-    return unauthorized();
+    return unauthorized(requestId);
   }
   const configHistory = await provider.store.listConfigHistory();
   return Response.json({ configHistory });
@@ -1861,22 +2017,21 @@ export async function handleSetupConfigHistory(
 export async function handleSetupRecoveryConfig(
   request: Request,
   provider: ConfigProvider,
+  requestId = "",
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
-    return Response.json(
-      { error: "config_invalid", message: "オーナートークンハッシュを解決できません。" },
-      { status: 503 },
-    );
+    return apiError(503, "config_invalid", "オーナートークンハッシュを解決できません。", requestId);
   }
   if (!(await isOwnerTokenHash(request, ownerHash))) {
-    return unauthorized();
+    return unauthorized(requestId);
   }
-  const body = await readJsonBody(request);
-  if (!body) {
-    return Response.json({ error: "invalid_argument", message: "JSON本文が不正です。" }, { status: 400 });
-  }
-  const verCheck = extractExpectedConfigVersion(body);
+  const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
+  if (!read.ok) return read.response;
+  const body = read.body;
+  const unknown = rejectUnknownBodyKeys(body, RECOVERY_CONFIG_ALLOWED_KEYS, requestId);
+  if (unknown) return unknown;
+  const verCheck = extractExpectedConfigVersion(body, requestId);
   if (!verCheck.ok) return verCheck.response;
   const expectedVersion = verCheck.value;
   const action = body.action;
@@ -1905,9 +2060,11 @@ export async function handleSetupRecoveryConfig(
             ? body.historyKey
             : "";
       if (!target) {
-        return Response.json(
-          { error: "invalid_argument", message: "復元する履歴の operationId または historyKey を指定してください。" },
-          { status: 400 },
+        return apiError(
+          400,
+          "invalid_argument",
+          "復元する履歴の operationId または historyKey を指定してください。",
+          requestId,
         );
       }
       const res = await provider.store.restoreConfigFromHistory(target, expectedVersion, {
@@ -1925,9 +2082,11 @@ export async function handleSetupRecoveryConfig(
     }
     if (action === "restore_backup") {
       if (typeof body.config !== "object" || body.config === null || Array.isArray(body.config)) {
-        return Response.json(
-          { error: "invalid_argument", message: "復元する config（v2 JSONオブジェクト）を指定してください。" },
-          { status: 400 },
+        return apiError(
+          400,
+          "invalid_argument",
+          "復元する config（v2 JSONオブジェクト）を指定してください。",
+          requestId,
         );
       }
       const res = await provider.store.restoreConfigFromBackup(body.config, expectedVersion, {
@@ -1943,12 +2102,14 @@ export async function handleSetupRecoveryConfig(
         configVersion: res.version,
       });
     }
-    return Response.json(
-      { error: "invalid_argument", message: 'action は "quarantine" | "restore_history" | "restore_backup" を指定してください。' },
-      { status: 400 },
+    return apiError(
+      400,
+      "invalid_argument",
+      'action は "quarantine" | "restore_history" | "restore_backup" を指定してください。',
+      requestId,
     );
   } catch (err) {
-    const mapped = mapSetupError(err);
+    const mapped = mapSetupError(err, requestId);
     if (mapped) return mapped;
     throw err;
   }

@@ -3,7 +3,7 @@
 
 import { assertWritable, isValidSectionName, readableSections, validateSectionName } from "./acl.js";
 import { sha256Hex } from "./auth.js";
-import { Blocklist, literalPattern } from "./blocklist.js";
+import { Blocklist } from "./blocklist.js";
 import {
   DataFormatError,
   byteLength,
@@ -80,6 +80,8 @@ export interface HeaderUpdateOptions {
   expectedHeaderSha256?: string;
   /** If set, archive only matching entry IDs and preserve newer entries in the current file. */
   coveredEntryIds?: string[];
+  /** Owner-only per-request override after reviewing a matched blocklist label (spec §3.J). */
+  allowBlockedOverride?: boolean;
 }
 
 export interface HeaderUpdateSummary {
@@ -760,15 +762,24 @@ export class MemoryService {
     private readonly appends: AppendExecutor,
     private readonly now: () => Date = () => new Date(),
   ) {
-    this.blocklist = new Blocklist([
-      ...(config.extraBlockPatterns ?? []),
-      ...(config.extraBlockLiterals ?? []).filter((s) => s.length > 0).map(literalPattern),
-    ]);
+    // Only built-in patterns + literal phrases are active. Legacy v1
+    // `extraBlockPatterns` regexes are intentionally NOT executed (spec §3.J, §6.1).
+    this.blocklist = new Blocklist(config.extraBlockLiterals ?? []);
     this.rulesText =
       typeof config.rulesText === "string" && config.rulesText.trim().length > 0
         ? config.rulesText
         : DEFAULT_RULES;
     this.maxEntryChars = config.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS;
+  }
+
+  /** Check text against the effective blocklist (built-in + literal phrases only). */
+  checkBlocklist(text: string): string | null {
+    return this.blocklist.check(text);
+  }
+
+  /** Throw BlockedError if text matches any active blocklist rule. */
+  assertCleanText(text: string): void {
+    this.blocklist.assertClean(text);
   }
 
   agentConfig(agentId: string): AgentConfig | null {
@@ -1165,6 +1176,9 @@ export class MemoryService {
   ): Promise<HeaderUpdateSummary> {
     validateSectionName(section);
     const normalizedHeader = validateHeaderText(header, { allowEmpty: true, fieldLabel: "冒頭のまとめ" });
+    if (opts?.allowBlockedOverride !== true) {
+      this.blocklist.assertClean(normalizedHeader);
+    }
     if (opts?.coveredEntryIds && !opts.coveredEntryIds.every((id) => isValidEntryId(id))) {
       throw new ValidationError("coveredEntryIds に不正な entry ID が含まれています。");
     }

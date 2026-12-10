@@ -849,3 +849,126 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test("real browser (Headless Chrome): /setup direct header save supports allowBlockedOverride confirmation without echoing matched text", async (t) => {
+  const chromePath = findChromeBinary();
+  if (!chromePath) {
+    t.skip("Chrome/Chromium binary not found in this environment");
+    return;
+  }
+
+  const storage = new InMemoryStorage();
+  const ownerToken = "browser-test-j-owner-token";
+  await storage.put(
+    "_system/config.json",
+    JSON.stringify({
+      schemaVersion: 2,
+      onboarding: { status: "completed", completedAt: "2026-12-10T00:00:00.000Z" },
+      ownerSessionEpoch: 0,
+      agents: [],
+      knownSections: ["shared", "inbox"],
+      archive: { thresholdBytes: 32768, maxEntries: 100, keepEntries: 20 },
+      extraBlockLiterals: ["社内コードXYZ"],
+      rulesText: null,
+      maxEntryChars: 4000,
+    }),
+  );
+  await storage.put("spaces/shared.md", renderFile("# shared\n\n元のまとめ", []));
+
+  const configProvider = new StorageConfigProvider(storage, {
+    ownerTokenHash: await sha256Hex(ownerToken),
+  });
+  const worker = createWorker({
+    storage,
+    configProvider,
+    oauthSecret: "browser-test-j-oauth-secret-1234567890",
+  });
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (Array.isArray(v)) headers.set(k, v.join(", "));
+      else if (typeof v === "string") headers.set(k, v);
+    }
+    const request = new Request(`http://127.0.0.1${req.url ?? "/"}`, {
+      method: req.method ?? "GET",
+      headers,
+      body: body.length > 0 ? body : undefined,
+    });
+    const response = await worker.fetch(request);
+    const resHeaders: Record<string, string> = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k] = v;
+    });
+    res.writeHead(response.status, resHeaders);
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const browser = await launchHeadlessChrome(chromePath);
+  try {
+    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
+    await browser.evaluate(`(() => {
+      document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
+      document.getElementById("login-form").requestSubmit();
+    })()`);
+    await browser.waitFor(`!document.getElementById("admin").hidden && document.getElementById("hdr-body")`, "admin header editor ready");
+
+    // 1. Cancel override confirmation -> input preserved, inline error shown with label only (never echoes matched text)
+    const draftWithLiteral = "# shared\n\n注記: 社内コードXYZ は仮名";
+    await browser.evaluate(`(() => {
+      window.__confirms = [];
+      window.confirm = (msg) => { window.__confirms.push(String(msg)); return false; };
+      const det = document.querySelector("#adm-header details.fold");
+      det.open = true;
+      const ta = document.getElementById("hdr-body");
+      ta.value = ${JSON.stringify(draftWithLiteral)};
+      [...det.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith("まとめを保存")).click();
+    })()`);
+
+    await browser.waitFor(
+      `(() => {
+        const err = document.getElementById("hdr-err");
+        return err && !err.hidden && err.textContent.includes("カスタム禁止ワード");
+      })()`,
+      "blocked_content inline error shown after cancelling override confirm",
+    );
+    const cancelState = await browser.evaluate<{ confirms: string[]; value: string; errText: string }>(`(() => ({
+      confirms: window.__confirms,
+      value: document.getElementById("hdr-body").value,
+      errText: document.getElementById("hdr-err").textContent,
+    }))()`);
+    assert.equal(cancelState.value, draftWithLiteral, "input must be preserved when override is cancelled");
+    assert.equal(cancelState.confirms.length, 1);
+    assert.ok(cancelState.confirms[0]?.includes("カスタム禁止ワード"));
+    assert.ok(!cancelState.confirms[0]?.includes("社内コードXYZ"), "confirm dialog must never echo matched text");
+    assert.ok(!cancelState.errText.includes("社内コードXYZ"), "inline error must never echo matched text");
+
+    // 2. Confirm override -> re-submits with allowBlockedOverride: true + expectedHeaderSha256 and saves cleanly
+    await browser.evaluate(`(() => {
+      window.__confirms = [];
+      window.confirm = (msg) => { window.__confirms.push(String(msg)); return true; };
+      const det = document.querySelector("#adm-header details.fold");
+      [...det.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith("まとめを保存")).click();
+    })()`);
+    await browser.waitFor(
+      `document.getElementById("msg").textContent.includes("まとめを保存しました")`,
+      "header saved after confirming allowBlockedOverride",
+    );
+    const savedRaw = (await storage.get("spaces/shared.md")) as string;
+    assert.ok(savedRaw.includes("社内コードXYZ"));
+
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${browser.pageErrors.join("; ")}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${browser.consoleErrors.join("; ")}`);
+    assert.deepEqual(browser.failedRequests, [], `failedRequests: ${browser.failedRequests.join("; ")}`);
+  } finally {
+    await browser.close();
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});

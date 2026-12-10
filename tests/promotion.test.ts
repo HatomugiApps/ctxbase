@@ -400,7 +400,8 @@ test("all proposal endpoints refuse unauthenticated, agent Bearer, and OAuth tok
     assert.equal(agentOAuth.status, 401, `${path} with OAuth token must be 401`);
 
     const getRes = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers: ownerHeaders() }));
-    assert.equal(getRes.status, 404, `GET ${path} must be 404`);
+    assert.equal(getRes.status, 405, `GET ${path} must be 405`);
+    assert.equal(getRes.headers.get("allow"), "POST");
   }
 
   // MCP tools remain strictly read_context, remember, search

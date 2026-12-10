@@ -12,3 +12,32 @@ bindings = [{ name = "SECTION_APPENDER", class_name = "SectionAppender" }]
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SectionAppender"]
+
+# Workers Rate Limiting bindings (spec §3.J, §2.5).
+# Fixed namespace_id values ("1001"-"1005"); keys include host so multiple
+# ctxbase deployments in the same Cloudflare account never collide.
+# Note: `[[ratelimits]]` syntax is supported in Wrangler 4.36.0+ (Stage 12 / F).
+[[ratelimits]]
+name = "PUBLIC_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "AUTH_RATE_LIMITER"
+namespace_id = "1002"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "MCP_RATE_LIMITER"
+namespace_id = "1003"
+simple = { limit = 180, period = 60 }
+
+[[ratelimits]]
+name = "EXPENSIVE_RATE_LIMITER"
+namespace_id = "1004"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "OWNER_TRANSFER_RATE_LIMITER"
+namespace_id = "1005"
+simple = { limit = 600, period = 60 }

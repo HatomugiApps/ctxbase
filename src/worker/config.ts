@@ -546,15 +546,23 @@ export async function resolveIdentity(
   }
 
   const hash = await sha256Hex(token);
+  // Evaluate owner and ALL agents without early return so duplicate Bearer
+  // hashes (agent-agent or agent-owner collisions in legacy/v1 configs) fail
+  // closed instead of silently authenticating as the first matching entry (spec §3.J).
+  let matchedIdentity: AgentIdentity | null = null;
+  let matchCount = 0;
   if (deps.config.ownerTokenSha256 && constantTimeEqual(hash, deps.config.ownerTokenSha256)) {
-    return { id: "owner", role: "owner" };
+    matchedIdentity = { id: "owner", role: "owner" };
+    matchCount++;
   }
   for (const agent of deps.config.agents) {
     if (agent.tokenSha256 && constantTimeEqual(hash, agent.tokenSha256)) {
-      return { id: agent.id, role: "agent" };
+      matchedIdentity = { id: agent.id, role: "agent" };
+      matchCount++;
     }
   }
-  return null;
+  if (matchCount !== 1) return null;
+  return matchedIdentity;
 }
 
 /** True only for the owner token itself (OAuth/agent tokens are not accepted). */
