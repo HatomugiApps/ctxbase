@@ -365,3 +365,16 @@ test("minimum Node.js version (>=22.12.0) and pinned Wrangler version stay consi
     `docs/e2e.md must reference pinned wrangler version ${pinnedWrangler}`,
   );
 });
+
+test("/setup login hint matches bootstrap owner-token display timing (before Secret registration, not at the end)", () => {
+  const setupPage = readRepoFile("src/worker/setup-page.ts");
+  assert.equal(
+    setupPage.includes("の最後に1回だけ表示された文字列"),
+    false,
+    "src/worker/setup-page.ts must not claim the owner token is shown at the end of bootstrap",
+  );
+  assert.ok(
+    setupPage.includes("Secret 登録の前に1回だけ表示された文字列"),
+    "src/worker/setup-page.ts must accurately state that the owner token is shown once before Secret registration",
+  );
+});

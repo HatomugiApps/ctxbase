@@ -75,13 +75,16 @@ interface FakeWranglerState {
   deployFailOnce: boolean;
   deployAlwaysFail: boolean;
   dryRunFail: boolean;
+  secretPutCreatesDummyWorker: boolean;
+  secretPutFailOnceFor?: string;
+  secretListNotFoundFormat: "legacy" | "wrangler_4_172";
   calls: Array<{ args: string[]; input?: string; accountId?: string; timestamp: number }>;
   events: string[];
 }
 
 function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
   const state: FakeWranglerState = {
-    version: "4.158.0",
+    version: "4.172.1",
     accounts: [{ id: "acc_primary_111", name: "Primary Account" }],
     loggedIn: true,
     r2NotEnabled: false,
@@ -94,6 +97,8 @@ function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
     deployFailOnce: false,
     deployAlwaysFail: false,
     dryRunFail: false,
+    secretPutCreatesDummyWorker: false,
+    secretListNotFoundFormat: "legacy",
     calls: [],
     events: [],
     ...overrides,
@@ -233,6 +238,15 @@ function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
         return { status: 1, stdout: "", stderr: "Network connection reset" };
       }
       if (!state.workerExists && state.secrets.size === 0) {
+        if (state.secretListNotFoundFormat === "wrangler_4_172") {
+          const nameIdx = args.indexOf("--name");
+          const workerName = nameIdx >= 0 && args[nameIdx + 1] ? args[nameIdx + 1]! : "ctxbase";
+          return {
+            status: 1,
+            stdout: "",
+            stderr: `✘ [ERROR] Worker "${workerName}" not found.\n\n  If this is a new Worker, run \`wrangler deploy\` first to create it.\n  Otherwise, check that the Worker name is correct and you're logged into the right account.\n`,
+          };
+        }
         return {
           status: 1,
           stdout: "",
@@ -245,6 +259,15 @@ function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
 
     if (args[0] === "secret" && args[1] === "put") {
       const secretName = args[2]!;
+      if (state.secretPutFailOnceFor === secretName) {
+        state.secretPutFailOnceFor = undefined;
+        return { status: 1, stdout: "", stderr: `Transient failure uploading secret ${secretName}` };
+      }
+      if (state.secretPutCreatesDummyWorker && !state.workerExists) {
+        // Wrangler 4.172.1 implicitly creates an empty dummy Worker (`export default { fetch() {} }`)
+        // when `wrangler secret put` targets a Worker that has not been deployed yet.
+        state.workerExists = true;
+      }
       state.secrets.set(secretName, opts.input ?? "");
       state.events.push(`secret_put:${secretName}`);
       return { status: 0, stdout: `Success! Uploaded secret ${secretName}\n`, stderr: "" };
@@ -430,6 +453,47 @@ test("wrangler.mjs fixtures: parses secret list --format json, distinguishes not
     wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: "502 Bad Gateway from edge" }, "secret_list").kind,
     "unknown",
   );
+  // Unrelated "not found" messages must stay fail-closed (`unknown`)
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: "workers delegation directory not found" }, "secret_list").kind,
+    "unknown",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: "Invalid Worker configuration: file not found" }, "deployments_list").kind,
+    "unknown",
+  );
+
+  // Wrangler 4.172.1 actual error wording when Worker does not exist (no [code: 10007] in stderr)
+  const wrangler4172NotFound = `✘ [ERROR] Worker "ctxbase-e2e" not found.\n\n  If this is a new Worker, run \`wrangler deploy\` first to create it.\n  Otherwise, check that the Worker name is correct and you're logged into the right account.\n`;
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: wrangler4172NotFound }, "secret_list").kind,
+    "not_found",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: wrangler4172NotFound }, "deployments_list").kind,
+    "not_found",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure(
+      { status: 1, stdout: "", stderr: '✘ [ERROR] Worker "ctxbase-e2e" (env: staging) not found.' },
+      "secret_list",
+    ).kind,
+    "not_found",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure(
+      { status: 1, stdout: "", stderr: 'The Worker "ctxbase-e2e" was not found in your account.' },
+      "deployments_list",
+    ).kind,
+    "not_found",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure(
+      { status: 1, stdout: "", stderr: "workers.api.error.service_not_found [code: 10090]" },
+      "secret_list",
+    ).kind,
+    "not_found",
+  );
 
   // Deploy URL extraction ignores docs/telemetry links and handles missing URL
   assert.equal(
@@ -497,8 +561,78 @@ test("classifyBootstrapState: accurately separates fresh, resumable, already_bui
     },
   });
   assert.equal(verifyPending.state, "resumable");
+  assert.equal(verifyPending.reason, "verification_pending");
   assert.equal(verifyPending.missing.deploy, false);
   assert.equal(verifyPending.missing.verify, true);
+
+  // 4b. Resumable: dummy Worker implicitly created by Wrangler 4.172.1 `secret put` before real deploy
+  // Case i: interrupted right after Step 5b (only CTXBASE_OWNER_TOKEN_HASH set, no "deploy" in completedSteps)
+  const dummyAfterStep5b = bs.classifyBootstrapState({
+    target,
+    remote: {
+      bucketExists: true,
+      bucketHasConfig: false,
+      workerExists: true,
+      secretNames: ["CTXBASE_OWNER_TOKEN_HASH"],
+    },
+    localState: {
+      accountId: "acc_1",
+      workerName: "ctxbase",
+      bucketName: "ctxbase",
+      completedSteps: ["bucket"],
+      url: null,
+    },
+  });
+  assert.equal(dummyAfterStep5b.state, "resumable");
+  assert.equal(dummyAfterStep5b.missing.bucket, false);
+  assert.equal(dummyAfterStep5b.missing.ownerTokenHash, false);
+  assert.equal(dummyAfterStep5b.missing.oauthSecret, true);
+  assert.equal(dummyAfterStep5b.missing.deploy, true, "dummy Worker without completed deploy must require real deploy");
+  assert.equal(dummyAfterStep5b.missing.verify, true);
+
+  // Case ii: interrupted right after Step 5c (both Secrets set, dummy Worker exists, no "deploy" in completedSteps)
+  const dummyAfterStep5c = bs.classifyBootstrapState({
+    target,
+    remote: {
+      bucketExists: true,
+      bucketHasConfig: false,
+      workerExists: true,
+      secretNames: ["CTXBASE_OWNER_TOKEN_HASH", "CTXBASE_OAUTH_SECRET"],
+    },
+    localState: {
+      accountId: "acc_1",
+      workerName: "ctxbase",
+      bucketName: "ctxbase",
+      completedSteps: ["bucket", "secrets"],
+      url: null,
+    },
+  });
+  assert.equal(dummyAfterStep5c.state, "resumable");
+  assert.equal(dummyAfterStep5c.reason, "deploy_pending");
+  assert.equal(dummyAfterStep5c.missing.bucket, false);
+  assert.equal(dummyAfterStep5c.missing.ownerTokenHash, false);
+  assert.equal(dummyAfterStep5c.missing.oauthSecret, false);
+  assert.equal(dummyAfterStep5c.missing.deploy, true, "both secrets + dummy Worker without deploy step must still deploy");
+  assert.equal(dummyAfterStep5c.missing.verify, true);
+
+  // Case iii: existing configured bucket + all resources + stale state without "deploy" -> already_built (protect live env)
+  const liveWithStaleState = bs.classifyBootstrapState({
+    target,
+    remote: {
+      bucketExists: true,
+      bucketHasConfig: true,
+      workerExists: true,
+      secretNames: ["CTXBASE_OWNER_TOKEN_HASH", "CTXBASE_OAUTH_SECRET"],
+    },
+    localState: {
+      accountId: "acc_1",
+      workerName: "ctxbase",
+      bucketName: "ctxbase",
+      completedSteps: ["bucket", "secrets"],
+      url: null,
+    },
+  });
+  assert.equal(liveWithStaleState.state, "already_built");
 
   // 5. Already built
   const built = bs.classifyBootstrapState({
@@ -1011,6 +1145,129 @@ test("integration: bucket-only, partial secret (with reset-owner-token guidance)
       rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  // Scenario G: Wrangler 4.172.1 regressions — `Worker "<name>" not found.` on secret list,
+  // and implicit dummy Worker created by `secret put` must NOT cause resume to skip real deploy.
+  {
+    const dir = createTempProjectDir();
+    try {
+      const fake = makeFakeWrangler({
+        secretListNotFoundFormat: "wrangler_4_172",
+        secretPutCreatesDummyWorker: true,
+        secretPutFailOnceFor: "CTXBASE_OAUTH_SECRET",
+      });
+
+      // 1. Fresh dry-run succeeds cleanly against Wrangler 4.172.1 `Worker "<name>" not found.` wording
+      const dryRes = await bs.runBootstrapCli(["--dry-run"], {
+        cwd: dir,
+        env: {},
+        execWrangler: fake.execWrangler,
+        log: () => {},
+      });
+      assert.equal(dryRes.ok, true);
+      assert.equal(dryRes.state, "fresh");
+
+      // 2. Run fails on Step 5c (CTXBASE_OAUTH_SECRET) AFTER Step 5b implicitly created a dummy Worker
+      let capturedToken = "";
+      await assert.rejects(
+        () =>
+          bs.runBootstrapCli(["--yes"], {
+            cwd: dir,
+            env: {},
+            execWrangler: fake.execWrangler,
+            fetchImpl: makeFakeFetch(fake.state),
+            log: (l: string) => {
+              const m = l.match(/(ctxo_[A-Za-z0-9_-]+)/);
+              if (m) capturedToken = m[1]!;
+            },
+            verifyRetryDelayMs: 0,
+          }),
+        (err: any) => err.category === "secret_put_failed",
+      );
+      assert.ok(capturedToken.startsWith("ctxo_"));
+      assert.equal(fake.state.workerExists, true, "dummy Worker was implicitly created by secret put");
+      const stateAfter5b = bs.loadBootstrapState(dir);
+      assert.ok(stateAfter5b && !stateAfter5b.completedSteps.includes("deploy"));
+
+      // 3. Resume must put missing OAUTH secret AND still run real `deploy` (not fooled by dummy Worker)
+      const origOwnerHash = fake.state.secrets.get("CTXBASE_OWNER_TOKEN_HASH");
+      fake.state.events.length = 0;
+      const resumeRes = await bs.runBootstrapCli(["--yes"], {
+        cwd: dir,
+        env: { CTXBASE_OWNER_TOKEN: capturedToken },
+        execWrangler: fake.execWrangler,
+        fetchImpl: makeFakeFetch(fake.state),
+        log: () => {},
+        verifyRetryDelayMs: 0,
+      });
+      assert.equal(resumeRes.ok, true);
+      assert.equal(resumeRes.state, "resumable");
+      assert.deepEqual(fake.state.events, ["secret_put:CTXBASE_OAUTH_SECRET", "deploy"]);
+      assert.equal(fake.state.secrets.get("CTXBASE_OWNER_TOKEN_HASH"), origOwnerHash);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Scenario H: Wrangler 4.172.1 implicit dummy Worker + deploy failure after BOTH secrets registered ->
+  // resume must NOT record "deploy" prematurely and MUST run real `deploy` on retry.
+  {
+    const dir = createTempProjectDir();
+    try {
+      const fake = makeFakeWrangler({
+        secretListNotFoundFormat: "wrangler_4_172",
+        secretPutCreatesDummyWorker: true,
+        deployFailOnce: true,
+      });
+      let capturedToken = "";
+
+      await assert.rejects(
+        () =>
+          bs.runBootstrapCli(["--yes"], {
+            cwd: dir,
+            env: {},
+            execWrangler: fake.execWrangler,
+            fetchImpl: makeFakeFetch(fake.state),
+            log: (l: string) => {
+              const m = l.match(/(ctxo_[A-Za-z0-9_-]+)/);
+              if (m) capturedToken = m[1]!;
+            },
+            verifyRetryDelayMs: 0,
+          }),
+        (err: any) => err.category === "deploy_failed",
+      );
+      assert.equal(fake.state.workerExists, true, "dummy Worker exists on Cloudflare after secret put");
+      const stateAfterFail = bs.loadBootstrapState(dir);
+      assert.ok(stateAfterFail, "bootstrap-state.json must exist");
+      assert.ok(stateAfterFail.completedSteps.includes("bucket"));
+      assert.ok(stateAfterFail.completedSteps.includes("secrets"));
+      assert.ok(!stateAfterFail.completedSteps.includes("deploy"), "deploy step must NOT be marked complete before real deploy succeeds");
+
+      const origOwnerHash = fake.state.secrets.get("CTXBASE_OWNER_TOKEN_HASH");
+      const origOAuthSecret = fake.state.secrets.get("CTXBASE_OAUTH_SECRET");
+      fake.state.events.length = 0;
+
+      // Resume: deploymentsList returns exists:true (dummy Worker), yet bootstrap MUST run real deploy!
+      const resumeRes = await bs.runBootstrapCli(["--yes"], {
+        cwd: dir,
+        env: { CTXBASE_OWNER_TOKEN: capturedToken },
+        execWrangler: fake.execWrangler,
+        fetchImpl: makeFakeFetch(fake.state),
+        log: () => {},
+        verifyRetryDelayMs: 0,
+      });
+      assert.equal(resumeRes.ok, true);
+      assert.equal(resumeRes.state, "resumable");
+      assert.deepEqual(fake.state.events, ["deploy"]);
+      assert.equal(fake.state.secrets.get("CTXBASE_OWNER_TOKEN_HASH"), origOwnerHash);
+      assert.equal(fake.state.secrets.get("CTXBASE_OAUTH_SECRET"), origOAuthSecret);
+      const stateAfterSuccess = bs.loadBootstrapState(dir);
+      assert.ok(stateAfterSuccess?.completedSteps.includes("deploy"));
+      assert.ok(stateAfterSuccess?.completedSteps.includes("verified"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 // --- 5. Single-purpose CLIs: reset-owner-token & --help & non-TTY confirmation safety ---
@@ -1099,12 +1356,15 @@ test("single-purpose CLIs: reset-owner-token safety (dry-run no token, non-TTY r
   writeFileSync(
     fakeBin,
     `const args = process.argv.slice(2);
-if (args[0] === "--version") { console.log("4.158.0"); process.exit(0); }
+if (args[0] === "--version") { console.log("4.172.1"); process.exit(0); }
 if (args[0] === "whoami") { console.log(JSON.stringify({ loggedIn: true, accounts: [{ id: "acc_e2e", name: "E2E" }] })); process.exit(0); }
 if (args[0] === "deploy" && args.includes("--dry-run")) { console.log("--dry-run: exiting now."); process.exit(0); }
 if (args[0] === "r2" && args[1] === "bucket" && args[2] === "info") { console.error("The specified bucket does not exist. [code: 10006]"); process.exit(1); }
 if (args[0] === "deployments" && args[1] === "list") { console.error("script not found [code: 10007]"); process.exit(1); }
-if (args[0] === "secret" && args[1] === "list") { console.error("script not found [code: 10007]"); process.exit(1); }
+if (args[0] === "secret" && args[1] === "list") {
+  console.error('✘ [ERROR] Worker "ctxbase" not found.\\n\\n  If this is a new Worker, run \`wrangler deploy\` first to create it.');
+  process.exit(1);
+}
 console.error("unexpected args: " + args.join(" "));
 process.exit(1);
 `,

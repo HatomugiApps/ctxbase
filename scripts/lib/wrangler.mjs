@@ -149,6 +149,20 @@ export function extractCloudflareErrorCodes(text) {
   return codes;
 }
 
+function isWorkerNotFoundFailure(combined, codes) {
+  return (
+    codes.has(10007) ||
+    codes.has(10090) ||
+    combined.includes("workers.api.error.script_not_found") ||
+    combined.includes("workers.api.error.service_not_found") ||
+    combined.includes("script not found") ||
+    combined.includes("could not find a worker") ||
+    combined.includes("worker does not exist") ||
+    combined.includes("no deployments found") ||
+    /\bworker\s+["'][^"']+["'](?:\s+\(env:\s*[^)]+\))?\s+(?:was\s+)?not found\b/.test(combined)
+  );
+}
+
 /**
  * Classify a non-zero Wrangler invocation strictly.
  * Only unambiguously recognized resource-missing cases return `not_found`.
@@ -259,14 +273,7 @@ export function classifyWranglerFailure(result, context) {
       return { kind: "not_found", codes: [...codes], message: "R2 オブジェクトは存在しません。" };
     }
   } else if (context === "deployments_list" || context === "secret_list") {
-    if (
-      codes.has(10007) ||
-      combined.includes("workers.api.error.script_not_found") ||
-      combined.includes("script not found") ||
-      combined.includes("could not find a worker") ||
-      combined.includes("worker does not exist") ||
-      combined.includes("no deployments found")
-    ) {
+    if (isWorkerNotFoundFailure(combined, codes)) {
       return { kind: "not_found", codes: [...codes], message: "対象 Worker はまだデプロイされていません。" };
     }
   }

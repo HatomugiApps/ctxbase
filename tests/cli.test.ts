@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -271,5 +271,84 @@ test("CLI defaults & guardrails: --preset defaults to none, re-add never reissue
     server.closeAllConnections?.();
     server.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI env precedence: project files (.ctxbase/owner.env > .env) override home files (~/.config/ctxbase/owner.env > env), and env vars / --url override all files", async () => {
+  const oc = await import(pathToFileURL(resolve(ROOT, "scripts/lib/owner-client.mjs")).href);
+  const rootDir = mkdtempSync(join(tmpdir(), "ctxbase-env-precedence-"));
+  const homeDir = join(rootDir, "home");
+  const projDir = join(rootDir, "project");
+  mkdirSync(join(homeDir, ".config", "ctxbase"), { recursive: true });
+  mkdirSync(join(projDir, ".ctxbase"), { recursive: true });
+
+  try {
+    writeFileSync(
+      join(homeDir, ".config", "ctxbase", "env"),
+      "CTXBASE_URL=https://home-env.example.test\nCTXBASE_OWNER_TOKEN=ctxo_home_env\nCTXBASE_HOME_ONLY=from-home-env\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(homeDir, ".config", "ctxbase", "owner.env"),
+      "CTXBASE_URL=https://home-owner.example.test\nCTXBASE_OWNER_TOKEN=ctxo_home_owner\n",
+      "utf8",
+    );
+
+    // 1. Only home files present: ~/.config/ctxbase/owner.env > ~/.config/ctxbase/env
+    const homeOnly = oc.loadOwnerEnvFiles({ cwd: projDir, home: homeDir });
+    assert.equal(homeOnly.CTXBASE_URL, "https://home-owner.example.test");
+    assert.equal(homeOnly.CTXBASE_OWNER_TOKEN, "ctxo_home_owner");
+    assert.equal(homeOnly.CTXBASE_HOME_ONLY, "from-home-env");
+
+    // 2. Project `.env` overrides home `owner.env`, while preserving unset keys from home
+    writeFileSync(
+      join(projDir, ".env"),
+      "CTXBASE_URL=https://project-dotenv.example.test\n",
+      "utf8",
+    );
+    const withDotEnv = oc.loadOwnerEnvFiles({ cwd: projDir, home: homeDir });
+    assert.equal(withDotEnv.CTXBASE_URL, "https://project-dotenv.example.test");
+    assert.equal(withDotEnv.CTXBASE_OWNER_TOKEN, "ctxo_home_owner");
+    assert.equal(withDotEnv.CTXBASE_HOME_ONLY, "from-home-env");
+
+    // 3. Project `.ctxbase/owner.env` overrides project `.env` and all home files
+    writeFileSync(
+      join(projDir, ".ctxbase", "owner.env"),
+      "CTXBASE_URL=https://project-owner.example.test\nCTXBASE_OWNER_TOKEN=ctxo_project_owner\n",
+      "utf8",
+    );
+    const withProjectOwner = oc.loadOwnerEnvFiles({ cwd: projDir, home: homeDir });
+    assert.equal(withProjectOwner.CTXBASE_URL, "https://project-owner.example.test");
+    assert.equal(withProjectOwner.CTXBASE_OWNER_TOKEN, "ctxo_project_owner");
+    assert.equal(withProjectOwner.CTXBASE_HOME_ONLY, "from-home-env");
+
+    // 4. resolveOwnerConfig: CLI --url > process env > project files > home files
+    const fromFiles = oc.resolveOwnerConfig([], { cwd: projDir, home: homeDir, env: {} });
+    assert.equal(fromFiles.base, "https://project-owner.example.test");
+    assert.equal(fromFiles.ownerToken, "ctxo_project_owner");
+
+    const fromEnv = oc.resolveOwnerConfig([], {
+      cwd: projDir,
+      home: homeDir,
+      env: {
+        CTXBASE_URL: "https://env-override.example.test",
+        CTXBASE_OWNER_TOKEN: "ctxo_env_override",
+      },
+    });
+    assert.equal(fromEnv.base, "https://env-override.example.test");
+    assert.equal(fromEnv.ownerToken, "ctxo_env_override");
+
+    const fromArg = oc.resolveOwnerConfig(["--url", "https://cli-arg.example.test"], {
+      cwd: projDir,
+      home: homeDir,
+      env: {
+        CTXBASE_URL: "https://env-override.example.test",
+        CTXBASE_OWNER_TOKEN: "ctxo_env_override",
+      },
+    });
+    assert.equal(fromArg.base, "https://cli-arg.example.test");
+    assert.equal(fromArg.ownerToken, "ctxo_env_override");
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
   }
 });

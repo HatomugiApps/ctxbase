@@ -210,6 +210,11 @@ export function classifyBootstrapState({ target, remote, localState }) {
       localState.workerName === target.workerName &&
       localState.bucketName === target.bucketName,
   );
+  const deployCompletedInState = Boolean(
+    localStateMatches &&
+      Array.isArray(localState.completedSteps) &&
+      localState.completedSteps.includes("deploy"),
+  );
 
   const summary = {
     bucketExists,
@@ -220,6 +225,7 @@ export function classifyBootstrapState({ target, remote, localState }) {
     hasLegacyConfig,
     localStatePresent: Boolean(localState),
     localStateMatches,
+    deployCompletedInState,
   };
 
   // 1. Local state file points to a different account / worker / bucket -> conflict.
@@ -275,6 +281,39 @@ export function classifyBootstrapState({ target, remote, localState }) {
   if (workerExists && bucketExists && hasOwnerHash && hasOAuthSecret) {
     const verifiedInState = Boolean(localStateMatches && localState.completedSteps.includes("verified"));
     if (localStateMatches && !verifiedInState) {
+      if (!deployCompletedInState && !bucketHasConfig) {
+        return {
+          state: "resumable",
+          reason: "deploy_pending",
+          message:
+            "R2 バケットと必須 Secret は作成済みですが、Worker の本デプロイ完了が記録されていません（Secret 登録時に空の仮 Worker が作成された可能性があります）。既存 Secret は作り直さず本デプロイと検証を実行します。",
+          inspectTargets: [],
+          missing: {
+            bucket: false,
+            ownerTokenHash: false,
+            oauthSecret: false,
+            deploy: true,
+            verify: true,
+          },
+          summary,
+        };
+      }
+      if (!deployCompletedInState && bucketHasConfig) {
+        return {
+          state: "already_built",
+          reason: "all_resources_present",
+          message: `Worker "${target.workerName}"・R2 バケット "${target.bucketName}"（設定ファイルあり）・必須 Secret がすべて揃っているため構築済みと判断しました（何も変更しません）。`,
+          inspectTargets: [],
+          missing: {
+            bucket: false,
+            ownerTokenHash: false,
+            oauthSecret: false,
+            deploy: false,
+            verify: false,
+          },
+          summary,
+        };
+      }
       return {
         state: "resumable",
         reason: "verification_pending",
@@ -338,22 +377,23 @@ export function classifyBootstrapState({ target, remote, localState }) {
 
   // 7. Partial remote resources exist: resumable ONLY when matching local state file exists and no existing config in R2.
   if (localStateMatches && !bucketHasConfig) {
+    const deployNeeded = !workerExists || !deployCompletedInState;
     const missing = {
       bucket: !bucketExists,
       ownerTokenHash: !hasOwnerHash,
       oauthSecret: !hasOAuthSecret,
-      deploy: !workerExists,
+      deploy: deployNeeded,
       verify: true,
     };
     const parts = [];
     if (bucketExists) parts.push(`R2バケット(${target.bucketName})`);
     if (hasOwnerHash) parts.push(OWNER_TOKEN_HASH_SECRET);
     if (hasOAuthSecret) parts.push(OAUTH_SECRET_NAME);
-    if (workerExists) parts.push(`Worker(${target.workerName})`);
+    if (workerExists && deployCompletedInState) parts.push(`Worker(${target.workerName})`);
     return {
       state: "resumable",
       reason: "partial_with_matching_state",
-      message: `前回途中の状態ファイルと実環境が一致しました（作成済み: ${parts.join("、")}）。不足分のみ続行し、既存 Secret は作り直しません。`,
+      message: `前回途中の状態ファイルと実環境が一致しました（作成済み: ${parts.length > 0 ? parts.join("、") : "なし"}）。不足分のみ続行し、既存 Secret は作り直しません。`,
       inspectTargets: [],
       missing,
       summary,
@@ -831,11 +871,12 @@ export async function runBootstrapCli(argv, opts = {}) {
   }
 
   // Track mutable live progress so any failure reports exact created vs pending state.
+  // Never treat a dummy Worker implicitly created by `wrangler secret put` as deployed.
   const liveStatus = {
     bucketExists: classification.summary.bucketExists,
     hasOwnerHash: classification.summary.hasOwnerHash,
     hasOAuthSecret: classification.summary.hasOAuthSecret,
-    workerExists: classification.summary.workerExists,
+    workerExists: !missing.deploy && classification.summary.workerExists,
   };
   const completedSteps = new Set(localState?.completedSteps ?? []);
   if (liveStatus.bucketExists) completedSteps.add("bucket");

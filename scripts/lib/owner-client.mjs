@@ -76,18 +76,21 @@ export function validateOwnerUrl(rawUrl) {
 }
 
 /**
- * Load owner configuration from local `.env` / `.ctxbase/owner.env` and
- * `~/.config/ctxbase/owner.env`. Process environment variables always take precedence.
+ * Load owner configuration from home (`~/.config/ctxbase/env`, `~/.config/ctxbase/owner.env`)
+ * and project-local (`.env`, `.ctxbase/owner.env`) files.
+ * Project-local files take precedence over home files, and process environment variables
+ * always take precedence over all files.
  */
 export function loadOwnerEnvFiles(opts = {}) {
   const cwd = opts.cwd ?? process.cwd();
   const home = opts.home ?? homedir();
   const out = {};
+  // Loaded from lowest to highest precedence (later files override earlier ones).
   const candidates = [
-    join(cwd, ".env"),
-    join(cwd, ".ctxbase", "owner.env"),
     join(home, ".config", "ctxbase", "env"),
     join(home, ".config", "ctxbase", "owner.env"),
+    join(cwd, ".env"),
+    join(cwd, ".ctxbase", "owner.env"),
   ];
   for (const file of candidates) {
     if (!existsSync(file)) continue;

@@ -149,7 +149,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <p id="login-err" class="msg err" hidden>オーナートークンが違います。</p>
 <button class="btn-primary" id="login-btn" type="submit">開く</button>
 </form>
-<p class="muted" style="margin-bottom:0">初期設定（<code>npm run bootstrap</code>）の最後に1回だけ表示された文字列です。忘れたときは <code>npm run reset-owner-token</code> で再発行でき、保存済みの記録と設定は消えません。一度開けばこのブラウザでは30日間そのまま使えます。</p>
+<p class="muted" style="margin-bottom:0">初期設定（<code>npm run bootstrap</code>）の実行中、Secret 登録の前に1回だけ表示された文字列です。忘れたときは <code>npm run reset-owner-token</code> で再発行でき、保存済みの記録と設定は消えません。一度開けばこのブラウザでは30日間そのまま使えます。</p>
 </section>
 
 <div id="app" hidden>

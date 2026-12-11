@@ -539,6 +539,40 @@ test("removal-plan: defaults to dry-run showing account, worker, bucket, DO step
     assert.equal(offlineRes.ok, true);
     assert.equal(offlineRes.dryRun, true);
     assert.ok(offlineLogs.join("\n").includes("ctxbase"));
+
+    // Wrangler 4.172.1 `Worker "<name>" not found.` on secret list is treated as absent (no warning skip).
+    const absentLogs: string[] = [];
+    const absentExec = (args: string[]) => {
+      if (args[0] === "whoami") {
+        return { status: 0, stdout: JSON.stringify({ loggedIn: true, accounts: [{ id: "acc_rem_1", name: "Personal" }] }), stderr: "" };
+      }
+      if (args[0] === "deployments" && args[1] === "list") {
+        return { status: 1, stdout: "", stderr: '✘ [ERROR] Worker "ctxbase" not found.\n' };
+      }
+      if (args[0] === "r2" && args[1] === "bucket" && args[2] === "info") {
+        return { status: 1, stdout: "", stderr: "The specified bucket does not exist. [code: 10006]" };
+      }
+      if (args[0] === "secret" && args[1] === "list") {
+        return {
+          status: 1,
+          stdout: "",
+          stderr: '✘ [ERROR] Worker "ctxbase" not found.\n\n  If this is a new Worker, run `wrangler deploy` first to create it.\n',
+        };
+      }
+      return { status: 1, stdout: "", stderr: `unexpected command: ${args.join(" ")}` };
+    };
+    const absentRes = await rem.runRemovalPlanCli([], {
+      cwd: dir,
+      env: {},
+      execWrangler: absentExec,
+      log: (l: string) => absentLogs.push(l),
+    });
+    assert.equal(absentRes.ok, true);
+    assert.deepEqual(absentRes.target.secretNames, []);
+    const absentOut = absentLogs.join("\n");
+    assert.ok(absentOut.includes("リモート未存在"));
+    assert.ok(absentOut.includes("確認できた Secret 名: なし"));
+    assert.ok(!absentOut.includes("Secret 一覧確認をスキップしました"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
