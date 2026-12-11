@@ -30,9 +30,22 @@ export class WranglerError extends Error {
   }
 }
 
+// Strip ANSI escape sequences (OSC, CSI, and 2-byte ESC codes) so pattern matching and parsing
+// are unaffected when Wrangler emits colored output despite NO_COLOR=1 (e.g. under WSL).
+const ANSI_ESCAPE_RE =
+  /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9:;<=>?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+
+/**
+ * Remove ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences) from CLI output.
+ */
+export function stripAnsi(text) {
+  if (typeof text !== "string" || !text) return "";
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
 export function parseSemver(raw) {
   if (typeof raw !== "string") return null;
-  const m = raw.trim().match(/(\d+)\.(\d+)\.(\d+)/);
+  const m = stripAnsi(raw).trim().match(/(\d+)\.(\d+)\.(\d+)/);
   if (!m) return null;
   return {
     major: Number(m[1]),
@@ -56,7 +69,7 @@ export function compareSemver(a, b) {
  */
 export function sanitizeSensitiveText(text, extraSecrets = []) {
   if (typeof text !== "string" || !text) return "";
-  let out = text;
+  let out = stripAnsi(text);
   for (const s of extraSecrets) {
     if (typeof s === "string" && s.length >= 6) {
       out = out.split(s).join("[REDACTED]");
@@ -75,7 +88,7 @@ export function sanitizeSensitiveText(text, extraSecrets = []) {
  * Fails closed (`WranglerError` with code `invalid_json`) when JSON cannot be parsed cleanly.
  */
 export function parseWranglerJson(stdout, commandLabel = "wrangler") {
-  const trimmed = String(stdout ?? "").trim();
+  const trimmed = stripAnsi(String(stdout ?? "")).trim();
   if (!trimmed) {
     throw new WranglerError(
       `${commandLabel} の JSON 出力が空でした。Wrangler の状態を確認してください。`,
@@ -119,9 +132,10 @@ export function parseWranglerJson(stdout, commandLabel = "wrangler") {
 export function extractCloudflareErrorCodes(text) {
   const codes = new Set();
   if (typeof text !== "string" || !text) return codes;
+  const clean = stripAnsi(text);
 
   // Structured JSON error payloads (single JSON or JSON embedded in output).
-  const jsonBlocks = text.match(/\{[\s\S]*?\}/g) ?? [];
+  const jsonBlocks = clean.match(/\{[\s\S]*?\}/g) ?? [];
   for (const block of jsonBlocks) {
     try {
       const obj = JSON.parse(block);
@@ -140,10 +154,10 @@ export function extractCloudflareErrorCodes(text) {
     }
   }
 
-  for (const m of text.matchAll(/\[code:\s*(\d+)\]/gi)) {
+  for (const m of clean.matchAll(/\[code:\s*(\d+)\]/gi)) {
     codes.add(Number(m[1]));
   }
-  for (const m of text.matchAll(/"code"\s*:\s*(\d+)/g)) {
+  for (const m of clean.matchAll(/"code"\s*:\s*(\d+)/g)) {
     codes.add(Number(m[1]));
   }
   return codes;
@@ -169,7 +183,9 @@ function isWorkerNotFoundFailure(combined, codes) {
  * Unknown errors ALWAYS return `unknown` (fail-closed).
  */
 export function classifyWranglerFailure(result, context) {
-  const combinedRaw = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  const cleanStdout = stripAnsi(String(result?.stdout ?? ""));
+  const cleanStderr = stripAnsi(String(result?.stderr ?? ""));
+  const combinedRaw = `${cleanStdout}\n${cleanStderr}`;
   const combined = combinedRaw.toLowerCase();
   const codes = extractCloudflareErrorCodes(combinedRaw);
 
@@ -190,7 +206,7 @@ export function classifyWranglerFailure(result, context) {
   // 2. Authentication / not logged in (Wrangler 4 `whoami --json` prints `{"loggedIn":false}` with exit 1).
   let loggedInFalse = false;
   try {
-    const parsedOut = JSON.parse(String(result.stdout ?? "").trim());
+    const parsedOut = JSON.parse(cleanStdout.trim());
     if (parsedOut && typeof parsedOut === "object" && parsedOut.loggedIn === false) {
       loggedInFalse = true;
     }
@@ -301,7 +317,8 @@ export function classifyWranglerFailure(result, context) {
  */
 export function extractDeployUrl(output) {
   if (typeof output !== "string" || !output) return null;
-  const matches = [...output.matchAll(/https:\/\/[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?/gi)].map((m) =>
+  const clean = stripAnsi(output);
+  const matches = [...clean.matchAll(/https:\/\/[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?/gi)].map((m) =>
     m[0].replace(/\/+$/, ""),
   );
   const filtered = [];

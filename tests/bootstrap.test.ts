@@ -508,6 +508,114 @@ test("wrangler.mjs fixtures: parses secret list --format json, distinguishes not
   );
 });
 
+test("wrangler.mjs ANSI regression: strips ANSI escape sequences before classifying Worker not_found (secret_list & deployments_list), keeps unrelated not found fail-closed, and handles colored outputs across parsers", async () => {
+  const wm = await loadScriptModule("scripts/lib/wrangler.mjs");
+  const bs = await loadScriptModule("scripts/bootstrap.mjs");
+
+  // Exact Wrangler 4.172.1 WSL stderr fixture emitted even with NO_COLOR=1
+  const ansiWorkerNotFound =
+    '\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mWorker "ctxbase-e2e-20261211" not found.\u001b[0m\n';
+
+  assert.equal(
+    wm.stripAnsi(ansiWorkerNotFound),
+    '✘ [ERROR] Worker "ctxbase-e2e-20261211" not found.\n',
+  );
+  // OSC 8 hyperlinks (BEL and ST terminators) and CSI sequences are stripped cleanly
+  assert.equal(
+    wm.stripAnsi(
+      "\u001b]8;;https://developers.cloudflare.com/workers/\u0007Cloudflare Docs\u001b]8;;\u0007 / \u001b]8;;https://example.test\u001b\\Link\u001b]8;;\u001b\\",
+    ),
+    "Cloudflare Docs / Link",
+  );
+
+  // Both secret_list and deployments_list MUST classify ANSI-wrapped Worker not found as `not_found`
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: ansiWorkerNotFound }, "secret_list").kind,
+    "not_found",
+  );
+  assert.equal(
+    wm.classifyWranglerFailure({ status: 1, stdout: "", stderr: ansiWorkerNotFound }, "deployments_list").kind,
+    "not_found",
+  );
+
+  // ANSI-wrapped unrelated "not found" messages (config file / directory) MUST stay fail-closed (`unknown`)
+  const ansiConfigNotFound =
+    "\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mInvalid Worker configuration: wrangler.toml not found.\u001b[0m\n";
+  const ansiDirNotFound =
+    "\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mworkers delegation directory not found.\u001b[0m\n";
+  for (const stderr of [ansiConfigNotFound, ansiDirNotFound]) {
+    assert.equal(
+      wm.classifyWranglerFailure({ status: 1, stdout: "", stderr }, "secret_list").kind,
+      "unknown",
+    );
+    assert.equal(
+      wm.classifyWranglerFailure({ status: 1, stdout: "", stderr }, "deployments_list").kind,
+      "unknown",
+    );
+  }
+
+  // Other Wrangler output parsers/extractors also handle ANSI escape sequences safely via shared stripAnsi()
+  assert.deepEqual(
+    [
+      ...wm.extractCloudflareErrorCodes(
+        "\u001b[31mThe specified bucket does not exist. [code: \u001b[1m10006\u001b[0m]\u001b[0m",
+      ),
+    ],
+    [10006],
+  );
+  assert.equal(
+    wm.classifyWranglerFailure(
+      { status: 1, stdout: '\u001b[33m{"loggedIn":false}\u001b[0m\n', stderr: "" },
+      "whoami",
+    ).kind,
+    "not_logged_in",
+  );
+  assert.deepEqual(
+    wm.parseWranglerJson(
+      '\u001b[33m ⛅️ wrangler 4.172.1\u001b[0m\n\u001b[32m[{"name":"CTXBASE_OAUTH_SECRET","type":"secret_text"}]\u001b[0m\n',
+      "wrangler secret list --format json",
+    ),
+    [{ name: "CTXBASE_OAUTH_SECRET", type: "secret_text" }],
+  );
+  assert.equal(
+    wm.extractDeployUrl(
+      "\u001b[32mPublished ctxbase\u001b[0m\n  \u001b]8;;https://developers.cloudflare.com/workers/\u0007docs\u001b]8;;\u0007\n  \u001b[1;36mhttps://ctxbase.my-sub.workers.dev\u001b[0m\n",
+    ),
+    "https://ctxbase.my-sub.workers.dev",
+  );
+  assert.equal(wm.parseSemver("\u001b[38;5;208m4.172.1\u001b[0m\n")?.raw, "4.172.1");
+  assert.equal(
+    wm.sanitizeSensitiveText("\u001b[1mctxo_secretTokenValue123456\u001b[0m"),
+    "[REDACTED_TOKEN]",
+  );
+
+  // End-to-end bootstrap --dry-run succeeds as `fresh` when secret list & deployments list emit ANSI Worker not found
+  const dir = createTempProjectDir();
+  try {
+    const baseFake = makeFakeWrangler();
+    const ansiExec = (args: string[], opts: any) => {
+      if (args[0] === "secret" && args[1] === "list") {
+        return { status: 1, stdout: "", stderr: ansiWorkerNotFound };
+      }
+      if (args[0] === "deployments" && args[1] === "list") {
+        return { status: 1, stdout: "", stderr: ansiWorkerNotFound };
+      }
+      return baseFake.execWrangler(args, opts);
+    };
+    const dryRes = await bs.runBootstrapCli(["--dry-run"], {
+      cwd: dir,
+      env: {},
+      execWrangler: ansiExec,
+      log: () => {},
+    });
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.state, "fresh");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- 2. Pure state classification tests ---
 
 test("classifyBootstrapState: accurately separates fresh, resumable, already_built, and all conflict cases", async () => {

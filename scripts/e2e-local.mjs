@@ -32,7 +32,7 @@ import {
   takeOption,
 } from "./lib/owner-client.mjs";
 import { loadExpectedAppVersion } from "./lib/project-config.mjs";
-import { createWranglerClient, defaultExecWrangler } from "./lib/wrangler.mjs";
+import { createWranglerClient, defaultExecWrangler, stripAnsi } from "./lib/wrangler.mjs";
 import { runRemovalPlanCli } from "./removal-plan.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -234,7 +234,7 @@ async function startLocalWranglerWorker({ persistTo, isolatedEnv, vars, startupT
     const onChunk = (chunk) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       logs.push(text);
-      const match = text.match(/Ready on (https?:\/\/[^\s]+)/i);
+      const match = stripAnsi(text).match(/Ready on (https?:\/\/[^\s]+)/i);
       if (match && !settled) {
         settled = true;
         clearTimeout(timer);
