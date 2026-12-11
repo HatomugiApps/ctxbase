@@ -21,7 +21,7 @@
       "id": "claude-code",
       "label": "Claude Code",
       "authKind": "bearer",
-      "tokenSha256": "da07c3ec9276cf330e70b6b34885bf8648489b83582db34d74710675ddf138b3",
+      "tokenSha256": "<REPLACE_WITH_SHA256_HEX>",
       "tokenEpoch": 0,
       "read": ["shared"],
       "write": ["shared", "inbox"]

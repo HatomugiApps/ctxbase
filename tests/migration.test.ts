@@ -336,7 +336,7 @@ test("migrateProposalToV2 maps unique legacy proposals to sourceEntryIds and mar
 
 const ORIGIN = "https://ctxbase.example.test";
 const OWNER_TOKEN = "ctxo_stage11_owner_token_0123456789";
-const ALICE_TOKEN = "ctxb_alice_stage11_bearer_0123456789";
+const ALICE_TOKEN = "alice-stage11-token";
 const OAUTH_SECRET = "stage11-oauth-secret-0123456789abcdef";
 
 function ownerHeaders(extra: Record<string, string> = {}): Record<string, string> {

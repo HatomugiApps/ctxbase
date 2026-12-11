@@ -215,11 +215,43 @@ test("CHANGELOG.md documents 0.3.0 as unreleased preview with migration notes", 
   assert.ok(changelog.includes("extraBlockLiterals"));
 });
 
-test("presets/config.example.json conforms strictly to SystemConfigV2", () => {
+const EXAMPLE_TOKEN_HASH_PLACEHOLDER = "<REPLACE_WITH_SHA256_HEX>";
+
+test("presets/config.example.json uses placeholder tokenSha256 and conforms strictly to SystemConfigV2", () => {
   const raw = readRepoFile("presets/config.example.json");
-  const parsed = parseSystemConfigV2(raw);
+  assert.equal(
+    /[0-9a-f]{64}/i.test(raw),
+    false,
+    "presets/config.example.json must not contain a real-format 64-hex SHA-256 hash",
+  );
+
+  const json = JSON.parse(raw) as {
+    agents?: Array<{ authKind?: string; tokenSha256?: string }>;
+  };
+  assert.ok(Array.isArray(json.agents) && json.agents.length >= 1);
+
+  const bearerAgents = json.agents.filter((a) => a.authKind === "bearer");
+  assert.ok(bearerAgents.length >= 1, "presets/config.example.json must include a bearer agent example");
+  for (const agent of bearerAgents) {
+    assert.equal(
+      agent.tokenSha256,
+      EXAMPLE_TOKEN_HASH_PLACEHOLDER,
+      "bearer agent example must use explicit tokenSha256 placeholder",
+    );
+  }
+
+  // Hydrate placeholder in memory only to verify strict SystemConfigV2 conformance without storing a real-format hash
+  const hydrated = {
+    ...json,
+    agents: json.agents.map((agent, idx) =>
+      agent.tokenSha256 === EXAMPLE_TOKEN_HASH_PLACEHOLDER
+        ? { ...agent, tokenSha256: String(idx).padStart(64, "0") }
+        : agent,
+    ),
+  };
+  const parsed = parseSystemConfigV2(JSON.stringify(hydrated));
   assert.equal(parsed.schemaVersion, 2);
-  assert.ok(parsed.agents.length >= 1);
+  assert.equal(parsed.agents.length, json.agents.length);
 });
 
 test("CI workflow exists and covers typecheck, test, smoke, test:cli, secret scan, npm audit, and Wrangler dry-run", () => {

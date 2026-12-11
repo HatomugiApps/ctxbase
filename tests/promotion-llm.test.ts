@@ -295,7 +295,7 @@ test("LLM fake failure matrix: timeout, 429, 500, corrupt JSON, >1MiB response (
   // 2. HTTP 429 (1 call only, no retry, no fallback, raw upstream error hidden)
   let calls429 = 0;
   const res429 = await runScenario({
-    env: { GEMINI_API_KEY: "secret-api-key-429" },
+    env: { GEMINI_API_KEY: "test-key-429" },
     fakeFetch: (async () => {
       calls429++;
       return new Response("RAW_429_UPSTREAM_BODY_DO_NOT_LEAK", { status: 429 });
@@ -306,14 +306,14 @@ test("LLM fake failure matrix: timeout, 429, 500, corrupt JSON, >1MiB response (
   assert.equal(res429.json.sent, true);
   assert.equal(calls429, 1);
   assert.ok(!res429.rawText.includes("RAW_429_UPSTREAM_BODY_DO_NOT_LEAK"));
-  assert.ok(!res429.rawText.includes("secret-api-key-429"));
+  assert.ok(!res429.rawText.includes("test-key-429"));
   assert.ok(!JSON.stringify(res429.logs).includes("RAW_429_UPSTREAM_BODY_DO_NOT_LEAK"));
   assert.ok(!JSON.stringify(res429.logs).includes("SECRET_PROMPT_XYZ"));
 
   // 3. HTTP 500 (1 call only, no retry, raw upstream error hidden)
   let calls500 = 0;
   const res500 = await runScenario({
-    env: { OPENAI_API_KEY: "secret-api-key-500" },
+    env: { OPENAI_API_KEY: "test-key-500" },
     fakeFetch: (async () => {
       calls500++;
       return new Response("RAW_500_STACK_TRACE_LEAK", { status: 500 });
@@ -324,7 +324,7 @@ test("LLM fake failure matrix: timeout, 429, 500, corrupt JSON, >1MiB response (
   assert.equal(res500.json.sent, true);
   assert.equal(calls500, 1);
   assert.ok(!res500.rawText.includes("RAW_500_STACK_TRACE_LEAK"));
-  assert.ok(!res500.rawText.includes("secret-api-key-500"));
+  assert.ok(!res500.rawText.includes("test-key-500"));
 
   // 4. Corrupt JSON response -> invalid_response (1 call only, sent: true)
   let callsCorrupt = 0;

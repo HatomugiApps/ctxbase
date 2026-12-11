@@ -39,11 +39,14 @@ test("blocks dummy credential formats and Japanese phone numbers", () => {
   assert.equal(bl.check("token ghp_abcdefghijklmnopqrstuvwxyz0123456789abcd"), "GitHubトークン");
   assert.equal(bl.check("token github_pat_abcdefghijklmnopqrstuvwxyz012345"), "GitHubトークン");
   assert.equal(bl.check("slack xoxb-1234567890-abcdefghij"), "Slackトークン");
-  assert.equal(bl.check("google AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"), "Google APIキー");
-  assert.equal(
-    bl.check("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
-    "JWT",
-  );
+  const dummyGoogleApiKey = ["AIza", "Sy", "Dummy_Key-0123456789", "aaaaaaaaaaaaa"].join("");
+  const dummyJwt = [
+    ["eyJ", "hbGciOiJIUzI1NiJ9"].join(""),
+    ["eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0"].join(""),
+    "dummySignature12345",
+  ].join(".");
+  assert.equal(bl.check(`google ${dummyGoogleApiKey}`), "Google APIキー");
+  assert.equal(bl.check(`jwt ${dummyJwt}`), "JWT");
   assert.equal(bl.check("連絡先は 090-1234-5678 です"), "日本の電話番号");
   assert.equal(bl.check("携帯 08012345678"), "日本の電話番号");
 });

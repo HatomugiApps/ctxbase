@@ -1,0 +1,15 @@
+# Individual gitleaks fingerprints for historical commits (full git history scan remains enabled).
+# Never add broad path/rule allowlists here; list only verified non-secret historical findings.
+
+# Historical dummy SHA-256 hashes in presets/config.example.json (verified not derived from any live token;
+# HEAD replaced with explicit placeholder "<REPLACE_WITH_SHA256_HEX>").
+# e72c2d3 is in published master history (4 entries on single-line JSON); 273da7c left 1 entry before placeholder conversion.
+e72c2d3c387decbb67bf365fe5f7cb33a3e1d82b:presets/config.example.json:generic-api-key:1
+273da7c54b1ee6d69dec311c057760182bb6400e:presets/config.example.json:generic-api-key:24
+
+# Historical synthetic test fixtures in unit tests (replaced in HEAD so working tree and future commits stay clean).
+b3ad571040ac48b63c4ac7fe1a1f1b452c6facca:tests/migration.test.ts:generic-api-key:339
+ee73233c7daa7bcdf6a93c2d9cc59dedd560fbb1:tests/promotion-llm.test.ts:generic-api-key:298
+ee73233c7daa7bcdf6a93c2d9cc59dedd560fbb1:tests/promotion-llm.test.ts:generic-api-key:316
+73fa5cd6cca2730bc418b6dd08230389cf8ef15f:tests/blocklist.test.ts:gcp-api-key:42
+73fa5cd6cca2730bc418b6dd08230389cf8ef15f:tests/blocklist.test.ts:jwt:44
