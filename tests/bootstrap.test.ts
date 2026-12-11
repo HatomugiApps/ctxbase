@@ -77,7 +77,7 @@ interface FakeWranglerState {
   dryRunFail: boolean;
   secretPutCreatesDummyWorker: boolean;
   secretPutFailOnceFor?: string;
-  secretListNotFoundFormat: "legacy" | "wrangler_4_172";
+  workerNotFoundErrorFormat: "legacy" | "cli_message";
   calls: Array<{ args: string[]; input?: string; accountId?: string; timestamp: number }>;
   events: string[];
 }
@@ -98,7 +98,7 @@ function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
     deployAlwaysFail: false,
     dryRunFail: false,
     secretPutCreatesDummyWorker: false,
-    secretListNotFoundFormat: "legacy",
+    workerNotFoundErrorFormat: "legacy",
     calls: [],
     events: [],
     ...overrides,
@@ -238,7 +238,7 @@ function makeFakeWrangler(overrides: Partial<FakeWranglerState> = {}) {
         return { status: 1, stdout: "", stderr: "Network connection reset" };
       }
       if (!state.workerExists && state.secrets.size === 0) {
-        if (state.secretListNotFoundFormat === "wrangler_4_172") {
+        if (state.workerNotFoundErrorFormat === "cli_message") {
           const nameIdx = args.indexOf("--name");
           const workerName = nameIdx >= 0 && args[nameIdx + 1] ? args[nameIdx + 1]! : "ctxbase";
           return {
@@ -1260,7 +1260,7 @@ test("integration: bucket-only, partial secret (with reset-owner-token guidance)
     const dir = createTempProjectDir();
     try {
       const fake = makeFakeWrangler({
-        secretListNotFoundFormat: "wrangler_4_172",
+        workerNotFoundErrorFormat: "cli_message",
         secretPutCreatesDummyWorker: true,
         secretPutFailOnceFor: "CTXBASE_OAUTH_SECRET",
       });
@@ -1323,7 +1323,7 @@ test("integration: bucket-only, partial secret (with reset-owner-token guidance)
     const dir = createTempProjectDir();
     try {
       const fake = makeFakeWrangler({
-        secretListNotFoundFormat: "wrangler_4_172",
+        workerNotFoundErrorFormat: "cli_message",
         secretPutCreatesDummyWorker: true,
         deployFailOnce: true,
       });

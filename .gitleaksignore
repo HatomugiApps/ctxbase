@@ -13,3 +13,8 @@ ee73233c7daa7bcdf6a93c2d9cc59dedd560fbb1:tests/promotion-llm.test.ts:generic-api
 ee73233c7daa7bcdf6a93c2d9cc59dedd560fbb1:tests/promotion-llm.test.ts:generic-api-key:316
 73fa5cd6cca2730bc418b6dd08230389cf8ef15f:tests/blocklist.test.ts:gcp-api-key:42
 73fa5cd6cca2730bc418b6dd08230389cf8ef15f:tests/blocklist.test.ts:jwt:44
+
+# Historical false positives in tests/bootstrap.test.ts fake wrangler option (renamed in HEAD).
+4edf562a2e9af4254cc7f6339cfea319e2cc6476:tests/bootstrap.test.ts:generic-api-key:241
+4edf562a2e9af4254cc7f6339cfea319e2cc6476:tests/bootstrap.test.ts:generic-api-key:1155
+4edf562a2e9af4254cc7f6339cfea319e2cc6476:tests/bootstrap.test.ts:generic-api-key:1218
