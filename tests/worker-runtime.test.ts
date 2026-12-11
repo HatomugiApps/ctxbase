@@ -874,3 +874,187 @@ test(
     }
   },
 );
+
+async function waitForRateLimitWindowHeadroom(minRemainingMs = 20_000): Promise<void> {
+  const remaining = 60_000 - (Date.now() % 60_000);
+  if (remaining < minRemainingMs) {
+    await new Promise((r) => setTimeout(r, remaining + 250));
+  }
+}
+
+async function runConcurrentBatch<T>(
+  count: number,
+  concurrency: number,
+  fn: (index: number) => Promise<T>,
+): Promise<T[]> {
+  const results = new Array<T>(count);
+  let next = 0;
+  async function runner(): Promise<void> {
+    while (true) {
+      const idx = next++;
+      if (idx >= count) return;
+      results[idx] = await fn(idx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, count) }, () => runner()));
+  return results;
+}
+
+test(
+  "real workerd runtime (Wrangler 4): remaining [[ratelimits]] thresholds enforce MCP (180), OWNER_TRANSFER (600), and EXPENSIVE-only (30) without cross-bucket consumption",
+  { timeout: 60_000 },
+  async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ctxbase-workerd-rl-rest-"));
+    const ownerHeaders = {
+      authorization: `Bearer ${OWNER_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const mcpHeaders = {
+      authorization: `Bearer ${ALICE_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const worker = await startWranglerDev({
+      persistTo: stateDir,
+      vars: {
+        CTXBASE_OWNER_TOKEN_HASH: await sha256Hex(OWNER_TOKEN),
+        CTXBASE_OAUTH_SECRET: OAUTH_SECRET,
+      },
+    });
+    try {
+      // Seed alice via owner setup routes without sending any MCP call as alice,
+      // so alice starts with 0 requests in MCP_RATE_LIMITER.
+      const stRes = await worker.fetch("/setup/status?lite=1", { headers: ownerHeaders });
+      assert.equal(stRes.status, 200);
+      const stJson = (await stRes.json()) as { configVersion: string | null };
+
+      const addRes = await worker.fetch("/setup/agents", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          expectedConfigVersion: stJson.configVersion,
+          add: { id: "alice", label: "Alice" },
+        }),
+      });
+      assert.equal(addRes.status, 200);
+      const addJson = (await addRes.json()) as { configVersion: string | null };
+
+      const hashRes = await worker.fetch("/setup/token-hash", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          expectedConfigVersion: addJson.configVersion,
+          agentId: "alice",
+          tokenSha256: await sha256Hex(ALICE_TOKEN),
+        }),
+      });
+      assert.equal(hashRes.status, 200);
+      const hashJson = (await hashRes.json()) as { configVersion: string | null };
+
+      const aclRes = await worker.fetch("/setup/config", {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          expectedConfigVersion: hashJson.configVersion,
+          knownSections: ["shared", "inbox"],
+          agents: [{ id: "alice", read: ["shared"], write: ["shared", "inbox"] }],
+        }),
+      });
+      assert.equal(aclRes.status, 200);
+
+      // Miniflare local Rate Limiter aligns 60s buckets to wall-clock minutes; ensure ample headroom.
+      await waitForRateLimitWindowHeadroom(20_000);
+      const epochStart = Math.floor(Date.now() / 60_000);
+
+      // 1. MCP_RATE_LIMITER (limit=180/60s): 180 authenticated MCP ping calls succeed, 181st returns 429.
+      const mcpStatuses = await runConcurrentBatch(180, 12, async (i) => {
+        const res = await worker.fetch("/mcp/alice", {
+          method: "POST",
+          headers: mcpHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "ping" }),
+        });
+        const body = (await res.json()) as { result?: Record<string, unknown> };
+        assert.deepEqual(body.result, {}, `expected empty ping result on MCP #${i + 1}`);
+        return res.status;
+      });
+      assert.ok(
+        mcpStatuses.every((s) => s === 200),
+        `expected 180x200 on MCP_RATE_LIMITER, got non-200s: ${mcpStatuses.filter((s) => s !== 200).join(",")}`,
+      );
+      const mcp181 = await worker.fetch("/mcp/alice", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 181, method: "ping" }),
+      });
+      assert.equal(mcp181.status, 429, "181st authenticated MCP request must return 429");
+      assert.ok(mcp181.headers.get("retry-after"), "MCP 429 must include Retry-After");
+      assert.ok(mcp181.headers.get("x-request-id"), "MCP 429 must include X-Request-Id");
+      const mcp181Json = (await mcp181.json()) as { error?: string };
+      assert.equal(mcp181Json.error, "rate_limited");
+
+      // 2. OWNER_TRANSFER_RATE_LIMITER (limit=600/60s): 1 manifest + 599 object reads = 600 succeed, 601st returns 429.
+      const manifestRes = await worker.fetch("/setup/backup/manifest", { headers: ownerHeaders });
+      assert.equal(manifestRes.status, 200, "1st OWNER_TRANSFER request (manifest) must return 200");
+      const manifestJson = (await manifestRes.json()) as {
+        objects: Array<{ key: string; etag: string }>;
+      };
+      const cfgObj = manifestJson.objects.find((o) => o.key === "_system/config.json");
+      assert.ok(cfgObj, "manifest must include _system/config.json");
+
+      const transferObjectPath =
+        `/setup/backup/object?key=${encodeURIComponent(cfgObj.key)}&etag=${encodeURIComponent(cfgObj.etag)}`;
+      const transferStatuses = await runConcurrentBatch(599, 16, async () => {
+        const res = await worker.fetch(transferObjectPath, { headers: ownerHeaders });
+        await res.text();
+        return res.status;
+      });
+      assert.ok(
+        transferStatuses.every((s) => s === 200),
+        `expected 599x200 on OWNER_TRANSFER object reads, got non-200s: ${transferStatuses.filter((s) => s !== 200).slice(0, 10).join(",")}`,
+      );
+      const transfer601 = await worker.fetch(transferObjectPath, { headers: ownerHeaders });
+      assert.equal(transfer601.status, 429, "601st OWNER_TRANSFER request must return 429");
+      assert.ok(transfer601.headers.get("retry-after"), "OWNER_TRANSFER 429 must include Retry-After");
+      assert.ok(transfer601.headers.get("x-request-id"), "OWNER_TRANSFER 429 must include X-Request-Id");
+      const transfer601Json = (await transfer601.json()) as { error?: string };
+      assert.equal(transfer601Json.error, "rate_limited");
+
+      // 3. EXPENSIVE_RATE_LIMITER (limit=30/60s) via pure EXPENSIVE-only route GET /export:
+      //    Running on the same worker & same owner within the same 60s window proves BOTH:
+      //    (a) 600 OWNER_TRANSFER requests consumed 0 quota from EXPENSIVE_RATE_LIMITER, and
+      //    (b) EXPENSIVE_RATE_LIMITER allows exactly 30 requests and rejects the 31st with 429.
+      const expensiveStatuses = await runConcurrentBatch(30, 8, async () => {
+        const res = await worker.fetch("/export", { headers: ownerHeaders });
+        await res.text();
+        return res.status;
+      });
+      assert.ok(
+        expensiveStatuses.every((s) => s === 200),
+        `expected 30x200 on EXPENSIVE_RATE_LIMITER (GET /export), got non-200s: ${expensiveStatuses.filter((s) => s !== 200).join(",")}`,
+      );
+      const expensive31 = await worker.fetch("/export", { headers: ownerHeaders });
+      assert.equal(expensive31.status, 429, "31st EXPENSIVE request must return 429");
+      assert.ok(expensive31.headers.get("retry-after"), "EXPENSIVE 429 must include Retry-After");
+      assert.ok(expensive31.headers.get("x-request-id"), "EXPENSIVE 429 must include X-Request-Id");
+      const expensive31Json = (await expensive31.json()) as { error?: string };
+      assert.equal(expensive31Json.error, "rate_limited");
+
+      // Sanity check that the whole measurement completed within the same 60s wall-clock window
+      assert.equal(
+        Math.floor(Date.now() / 60_000),
+        epochStart,
+        "measurement crossed a 60s wall-clock window boundary unexpectedly",
+      );
+
+      // Owner MCP admin route remains unaffected after both OWNER_TRANSFER and EXPENSIVE are exhausted
+      const ownerStatusAfter = await worker.fetch("/setup/status?lite=1", { headers: ownerHeaders });
+      assert.equal(
+        ownerStatusAfter.status,
+        200,
+        "owner MCP admin route must remain unaffected when OWNER_TRANSFER and EXPENSIVE buckets are exhausted",
+      );
+    } finally {
+      await worker.stop();
+      await cleanupTempDir(stateDir);
+    }
+  },
+);
