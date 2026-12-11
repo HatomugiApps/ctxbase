@@ -167,10 +167,19 @@ CTXBASE_URL=https://<新しい空環境 URL> CTXBASE_OWNER_TOKEN=<新環境の�
 
 ## 5. 管理 CLI とオーナートークンの安全な渡し方
 
-`npm run admin`、`npm run backup`、`npm run restore`、`npm run migrate`、`npm run pull` では、シェル履歴への残留を防ぐため `--token` 引数を禁止しています。環境変数 `CTXBASE_URL`・`CTXBASE_OWNER_TOKEN` か、`~/.config/ctxbase/owner.env`（または作業ディレクトリの `.env`）で指定してください。
+`npm run admin`、`npm run backup`、`npm run restore`、`npm run migrate`、`npm run pull` では、シェル履歴への残留を防ぐため `--token` 引数を禁止しています。`CTXBASE_URL`・`CTXBASE_OWNER_TOKEN` は環境変数または設定ファイルで指定します。
+
+読み込みの優先順位は次のとおりです（上が優先され、上位で未設定のキーは下位のファイルから補完されます）。
+
+1. コマンドライン引数 `--url`（`CTXBASE_URL` のみ）
+2. プロセスの環境変数（`CTXBASE_URL`・`CTXBASE_OWNER_TOKEN`）
+3. プロジェクトの `.ctxbase/owner.env`（設定ファイル内で最優先）
+4. プロジェクトの `.env`
+5. `~/.config/ctxbase/owner.env`
+6. `~/.config/ctxbase/env`
 
 ```bash
-# ~/.config/ctxbase/owner.env の例（パーミッション 600 推奨）
+# .ctxbase/owner.env や ~/.config/ctxbase/owner.env の例（パーミッション 600 推奨）
 CTXBASE_URL=https://ctxbase.example.workers.dev
 CTXBASE_OWNER_TOKEN=ctxo_...
 ```
