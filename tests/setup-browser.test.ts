@@ -93,6 +93,7 @@ interface CapturedNetworkResponse {
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  navigate(url: string, timeoutMs?: number): Promise<void>;
   evaluate<T = unknown>(expr: string): Promise<T>;
   waitFor(predicateExpr: string, label: string, timeoutMs?: number): Promise<unknown>;
   close(): Promise<void>;
@@ -138,6 +139,9 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   const consoleErrors: string[] = [];
   const failedRequests: string[] = [];
   const networkResponses: CapturedNetworkResponse[] = [];
+  const pageLifecycleListeners = new Set<
+    (ev: { type: "navigated"; loaderId: string } | { type: "load" }) => void
+  >();
 
   const send = (method: string, params: Record<string, unknown> = {}) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -167,7 +171,18 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
       else p.resolve(msg.result ?? {});
       return;
     }
-    if (msg.method === "Runtime.exceptionThrown") {
+    if (msg.method === "Page.frameNavigated") {
+      const frame = msg.params?.frame as { parentId?: string; loaderId?: string } | undefined;
+      if (frame && !frame.parentId && typeof frame.loaderId === "string") {
+        for (const cb of [...pageLifecycleListeners]) {
+          cb({ type: "navigated", loaderId: frame.loaderId });
+        }
+      }
+    } else if (msg.method === "Page.loadEventFired") {
+      for (const cb of [...pageLifecycleListeners]) {
+        cb({ type: "load" });
+      }
+    } else if (msg.method === "Runtime.exceptionThrown") {
       const d = msg.params?.exceptionDetails as { exception?: { description?: string }; text?: string } | undefined;
       pageErrors.push(d?.exception?.description ?? d?.text ?? "Runtime.exceptionThrown");
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
@@ -197,6 +212,105 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Network.enable");
+
+  async function navigateOnce(url: string, timeoutMs: number): Promise<{ transientError?: string }> {
+    const events: Array<{ type: "navigated"; loaderId: string } | { type: "load" }> = [];
+    let targetLoaderId: string | null = null;
+    let hasNavResponse = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let resolveLoad!: () => void;
+    let rejectLoad!: (err: Error) => void;
+
+    const isComplete = () => {
+      if (!hasNavResponse) return false;
+      if (!targetLoaderId) {
+        return events.some((e) => e.type === "load");
+      }
+      let committed = false;
+      for (const ev of events) {
+        if (ev.type === "navigated" && ev.loaderId === targetLoaderId) {
+          committed = true;
+        } else if (committed && ev.type === "load") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const listener = (ev: { type: "navigated"; loaderId: string } | { type: "load" }) => {
+      events.push(ev);
+      if (!settled && isComplete()) {
+        settled = true;
+        pageLifecycleListeners.delete(listener);
+        if (timer) clearTimeout(timer);
+        resolveLoad();
+      }
+    };
+
+    const loadDone = new Promise<void>((resolve, reject) => {
+      resolveLoad = resolve;
+      rejectLoad = reject;
+      pageLifecycleListeners.add(listener);
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        pageLifecycleListeners.delete(listener);
+        rejectLoad(new Error(`Timed out waiting for Page.loadEventFired: ${url}`));
+      }, timeoutMs);
+    });
+
+    try {
+      const navRes = await send("Page.navigate", { url });
+      if (typeof navRes.errorText === "string" && navRes.errorText.length > 0) {
+        if (!settled) {
+          settled = true;
+          pageLifecycleListeners.delete(listener);
+          if (timer) clearTimeout(timer);
+        }
+        if (
+          /^net::(ERR_NO_BUFFER_SPACE|ERR_CONNECTION_RESET|ERR_CONNECTION_ABORTED|ERR_EMPTY_RESPONSE)$/.test(
+            navRes.errorText,
+          )
+        ) {
+          return { transientError: navRes.errorText };
+        }
+        throw new Error(`Page.navigate failed for ${url}: ${navRes.errorText}`);
+      }
+      targetLoaderId = typeof navRes.loaderId === "string" ? navRes.loaderId : null;
+      hasNavResponse = true;
+      if (!settled && isComplete()) {
+        settled = true;
+        pageLifecycleListeners.delete(listener);
+        if (timer) clearTimeout(timer);
+        resolveLoad();
+      }
+      await loadDone;
+      return {};
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        pageLifecycleListeners.delete(listener);
+        if (timer) clearTimeout(timer);
+      }
+      throw err;
+    }
+  }
+
+  async function navigate(url: string, timeoutMs = 10_000): Promise<void> {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const failedCountBefore = failedRequests.length;
+      const res = await navigateOnce(url, timeoutMs);
+      if (!res.transientError) return;
+      if (attempt === maxAttempts) {
+        throw new Error(`Page.navigate failed for ${url} after ${maxAttempts} attempts: ${res.transientError}`);
+      }
+      // Drop the transient loopback failure from failedRequests before retrying.
+      failedRequests.length = failedCountBefore;
+      await new Promise((r) => setTimeout(r, 200 * attempt));
+    }
+  }
 
   async function evaluate<T = unknown>(expr: string): Promise<T> {
     const res = await send("Runtime.evaluate", {
@@ -230,11 +344,28 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   }
 
   async function close(): Promise<void> {
+    // Try graceful Browser.close first so Chrome releases Windows loopback sockets cleanly.
+    const exited = new Promise<boolean>((resolve) => {
+      if (proc.exitCode !== null || proc.killed) {
+        resolve(true);
+        return;
+      }
+      const onExit = () => resolve(true);
+      proc.once("exit", onExit);
+      setTimeout(() => {
+        proc.off("exit", onExit);
+        resolve(proc.exitCode !== null);
+      }, 600);
+    });
+    try {
+      await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 300))]);
+    } catch {}
     try {
       ws.close();
     } catch {}
+    const cleanlyExited = await exited;
     try {
-      if (proc.pid) {
+      if (!cleanlyExited && proc.pid) {
         if (process.platform === "win32") {
           spawnSync("taskkill.exe", ["/PID", String(proc.pid), "/T", "/F"], {
             stdio: "ignore",
@@ -250,7 +381,7 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
     } catch {}
   }
 
-  return { send, evaluate, waitFor, close, pageErrors, consoleErrors, failedRequests, networkResponses };
+  return { send, navigate, evaluate, waitFor, close, pageErrors, consoleErrors, failedRequests, networkResponses };
 }
 
 test("real browser (Headless Chrome): /setup renders admin matrix on initial load and supports extraBlockLiterals display/add/blocktest/delete", async (t) => {
@@ -333,7 +464,7 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
   const browser = await launchHeadlessChrome(chromePath);
   try {
     // 1. Login via form when onboardingCompleted=true -> admin matrix renders immediately with all columns.
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -370,7 +501,7 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
     ]);
 
     // 2. Direct reload with session cookie (INITIAL_AUTHED=true) -> admin matrix renders on initial boot.
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(
       `!document.getElementById("admin").hidden && document.querySelectorAll("#adm-matrix table.matrix th").length === 5`,
       "admin matrix rendered on authenticated initial load",
@@ -476,7 +607,7 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
       "blocktest allowed PRJ-789 after deletion",
     );
 
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(
       `!document.getElementById("admin").hidden && document.querySelector("#adm-block details.fold summary").textContent.includes("追加 1 件")`,
       "block literals persisted after reload",
@@ -589,7 +720,7 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
 
   const browser = await launchHeadlessChrome(chromePath);
   try {
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -794,7 +925,7 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
   const browser = await launchHeadlessChrome(chromePath);
   try {
     // 1. Fresh environment (absent config): login -> wizard Step 1 -> click to-step2 -> immediately issue Bearer token in Step 2.
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -985,7 +1116,7 @@ test("real browser (Headless Chrome): /setup direct header save supports allowBl
 
   const browser = await launchHeadlessChrome(chromePath);
   try {
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -1146,7 +1277,7 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
   const browser = await launchHeadlessChrome(chromePath);
   try {
     // 1. Navigate to /setup, install securitypolicyviolation listener, login, logout, re-login
-    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.navigate(`${ctxBase}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       window.__cspViolations = [];
@@ -1212,7 +1343,7 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
         code_challenge_method: "S256",
         resource: `${ctxBase}/mcp/bob`,
       }).toString();
-    await browser.send("Page.navigate", { url: oauthUrl });
+    await browser.navigate(oauthUrl);
     await browser.waitFor(`document.querySelector('form[action="/oauth/authorize"] button[type="submit"]') !== null`, "OAuth consent screen rendered");
     const oauthCheck = await browser.evaluate<{
       hasSubmit: boolean;
@@ -1234,7 +1365,7 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
     assert.equal(oauthCheck.hidesSectionNames, true);
 
     // 3. Return to /setup and execute "すべてのブラウザをサインアウト" (POST /setup/session/revoke-all)
-    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.navigate(`${ctxBase}/setup`);
     await browser.waitFor(`!document.getElementById("admin").hidden`, "admin screen ready for revoke-all");
     await browser.evaluate(`(() => {
       window.confirm = () => true;
@@ -1255,8 +1386,11 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
       path: "/",
       httpOnly: true,
     });
-    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
-    await browser.waitFor(`!document.getElementById("unlock").hidden`, "old cookie cannot auto-login to /setup");
+    await browser.navigate(`${ctxBase}/setup`);
+    await browser.waitFor(
+      `document.readyState === "complete" && Boolean(document.getElementById("unlock")) && !document.getElementById("unlock").hidden && Boolean(document.getElementById("msg")) && document.getElementById("msg").hidden`,
+      "old cookie cannot auto-login to /setup",
+    );
     const directOldStatus = await fetch(`${ctxBase}/setup/status?preview=shared`, {
       headers: { cookie: `ctxbase_owner_session=${oldSessionCookie.value}` },
     });
@@ -1268,7 +1402,10 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
       document.getElementById("login-form").requestSubmit();
     })()`);
-    await browser.waitFor(`!document.getElementById("admin").hidden`, "logged in before cross-origin checks");
+    await browser.waitFor(
+      `Boolean(document.getElementById("admin")) && !document.getElementById("admin").hidden`,
+      "logged in before cross-origin checks",
+    );
 
     // Verify all sensitive responses captured so far carry Cache-Control: no-store and were NEVER served from disk cache
     const sensitiveResponses = browser.networkResponses.filter(
@@ -1292,9 +1429,9 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
 
     // 4. Cross-origin <form method="POST"> from evilBase -> /setup/logout and /setup/login MUST be blocked!
     const responsesBeforeAttack = browser.networkResponses.length;
-    await browser.send("Page.navigate", {
-      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/logout`)}`,
-    });
+    await browser.navigate(
+      `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/logout`)}`,
+    );
     await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil form loaded");
     await browser.evaluate(`document.getElementById("attack").submit()`);
     await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/logout`)})`, "cross-origin form navigated");
@@ -1309,9 +1446,9 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
 
     // Cross-origin form POST /setup/login MUST be 403 origin_mismatch
     const responsesBeforeLoginAttack = browser.networkResponses.length;
-    await browser.send("Page.navigate", {
-      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/login`)}`,
-    });
+    await browser.navigate(
+      `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/login`)}`,
+    );
     await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil login form loaded");
     await browser.evaluate(`document.getElementById("attack").submit()`);
     await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/login`)})`, "cross-origin login form navigated");
@@ -1323,9 +1460,9 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
 
     // Cross-origin form POST /setup/config MUST be blocked and leave R2 config unchanged
     const responsesBeforeCfgAttack = browser.networkResponses.length;
-    await browser.send("Page.navigate", {
-      url: `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/config`)}`,
-    });
+    await browser.navigate(
+      `${evilBase}/csrf-form?action=${encodeURIComponent(`${ctxBase}/setup/config`)}`,
+    );
     await browser.waitFor(`Boolean(document.getElementById("attack"))`, "evil config form loaded");
     await browser.evaluate(`document.getElementById("attack").submit()`);
     await browser.waitFor(`location.href.startsWith(${JSON.stringify(`${ctxBase}/setup/config`)})`, "cross-origin config form navigated");
@@ -1343,15 +1480,15 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
     assert.deepEqual(cfgAfterAttack.extraBlockLiterals, ["初期禁止語句"]);
 
     // Victim browser session is STILL alive after cross-origin logout & config attacks!
-    await browser.send("Page.navigate", { url: `${ctxBase}/setup` });
+    await browser.navigate(`${ctxBase}/setup`);
     await browser.waitFor(`!document.getElementById("admin").hidden`, "victim session survived cross-origin logout form");
 
     // 5. Framing /setup and /oauth/authorize inside an <iframe> on evilBase MUST be blocked by Chrome!
     for (const frameTarget of [`${ctxBase}/setup`, oauthUrl]) {
       const failedBefore = browser.failedRequests.length;
-      await browser.send("Page.navigate", {
-        url: `${evilBase}/frame-test?target=${encodeURIComponent(frameTarget)}`,
-      });
+      await browser.navigate(
+        `${evilBase}/frame-test?target=${encodeURIComponent(frameTarget)}`,
+      );
       await browser.waitFor(`Boolean(document.getElementById("f"))`, "iframe host page loaded");
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline && browser.failedRequests.length === failedBefore) {
@@ -1489,7 +1626,7 @@ test("real browser (Headless Chrome): H OAuth consent screen POST 302 redirect t
         resource: `${ctxBase}/mcp/bob`,
       }).toString();
 
-    await browser.send("Page.navigate", { url: authorizeUrl });
+    await browser.navigate(authorizeUrl);
     await browser.waitFor(`document.querySelector('input[name="owner_token"]') !== null`, "OAuth consent screen loaded");
 
     const screenCheck = await browser.evaluate<{
@@ -1690,7 +1827,7 @@ test("real browser (Headless Chrome): E manual proposal UI shows destination, se
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const browser = await launchHeadlessChrome(chromePath);
   try {
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -1863,7 +2000,7 @@ test("real browser (Headless Chrome): G initial defaults, custom role in preset 
 
   try {
     // 1. Login on fresh environment -> Step 1 has NO preset selected and #to-step2 is disabled.
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock screen visible");
     await browser.evaluate(`(() => {
       document.getElementById("tok").value = ${JSON.stringify(ownerToken)};
@@ -2297,7 +2434,7 @@ test("real browser (Headless Chrome): G responsive 320px width, 200% zoom, and k
       deviceScaleFactor: 1,
       mobile: true,
     });
-    await browser.send("Page.navigate", { url: `${base}/setup` });
+    await browser.navigate(`${base}/setup`);
     await browser.waitFor(`!document.getElementById("unlock").hidden`, "unlock visible at 320px");
     await assertNoHorizontalOverflow("320px unlock");
 

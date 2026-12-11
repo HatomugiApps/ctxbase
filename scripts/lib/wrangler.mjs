@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export const MIN_NODE_VERSION = "22.0.0";
+export const MIN_NODE_VERSION = "22.12.0";
 export const MIN_WRANGLER_VERSION = "4.36.0";
 export const CLOUDFLARE_R2_DASHBOARD_URL = "https://dash.cloudflare.com/?to=/:account/r2/overview";
 

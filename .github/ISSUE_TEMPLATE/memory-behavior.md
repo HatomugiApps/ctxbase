@@ -5,6 +5,9 @@ title: "[memory-behavior] "
 labels: memory-behavior
 ---
 
+> **公開 Issue に貼らないでください**: オーナートークン、Bearer/OAuth トークン、セッション Cookie、Worker Secret、実際の記憶本文、個人情報。
+> **脆弱性の報告**: 権限境界の突破などセキュリティ上の問題は、公開 Issue ではなくリポジトリの Security タブ（GitHub Private Vulnerability Reporting）から非公開で報告してください（詳細は `SECURITY.md`）。
+
 ## 何が起きたか
 
 （例：読み取り権限のないはずの欄が read_context に含まれていた／書き込みが拒否されるはずが通った／出所の表示が実際の書き手と違った）

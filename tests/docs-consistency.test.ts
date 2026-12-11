@@ -278,3 +278,58 @@ test("local E2E harness script (e2e:local) and docs/e2e.md exist with Stage 15 r
     assert.ok(e2eDoc.includes(field), `docs/e2e.md must include Stage 15 recording item: ${field}`);
   }
 });
+
+test("minimum Node.js version (>=22.12.0) and pinned Wrangler version stay consistent across package, scripts, and docs", () => {
+  const pkg = JSON.parse(readRepoFile("package.json")) as {
+    engines?: { node?: string };
+    devDependencies?: { wrangler?: string };
+  };
+  const pkgLock = JSON.parse(readRepoFile("package-lock.json")) as {
+    packages?: Record<string, { engines?: { node?: string } }>;
+  };
+
+  assert.equal(pkg.engines?.node, ">=22.12.0", "package.json engines.node must be >=22.12.0");
+  assert.equal(
+    pkgLock.packages?.[""]?.engines?.node,
+    ">=22.12.0",
+    'package-lock.json packages[""].engines.node must match >=22.12.0',
+  );
+
+  const wranglerLib = readRepoFile("scripts/lib/wrangler.mjs");
+  assert.ok(
+    wranglerLib.includes('export const MIN_NODE_VERSION = "22.12.0";'),
+    "scripts/lib/wrangler.mjs MIN_NODE_VERSION must be 22.12.0",
+  );
+
+  const installedWranglerPkgPath = join(REPO_ROOT, "node_modules", "wrangler", "package.json");
+  if (existsSync(installedWranglerPkgPath)) {
+    const wranglerPkg = JSON.parse(readFileSync(installedWranglerPkgPath, "utf8")) as {
+      engines?: { node?: string };
+    };
+    const match = /(\d+)\.(\d+)\.(\d+)/.exec(wranglerPkg.engines?.node ?? "");
+    assert.ok(match, "installed wrangler package.json must declare a semver engines.node");
+    const [wMaj, wMin, wPatch] = [Number(match![1]), Number(match![2]), Number(match![3])];
+    const minSatisfies =
+      22 > wMaj || (22 === wMaj && (12 > wMin || (12 === wMin && 0 >= wPatch)));
+    assert.ok(
+      minSatisfies,
+      `ctxbase engines.node (>=22.12.0) must satisfy installed wrangler engines.node (${wranglerPkg.engines?.node})`,
+    );
+  }
+
+  for (const relPath of ["README.md", "docs/self-host.md", "docs/e2e.md", "scripts/bootstrap.mjs"]) {
+    const content = readRepoFile(relPath);
+    assert.ok(
+      content.includes("22.12.0"),
+      `${relPath} must state minimum Node.js 22.12.0 so docs do not imply Node 22.0 works`,
+    );
+  }
+
+  const pinnedWrangler = pkg.devDependencies?.wrangler;
+  assert.ok(pinnedWrangler, "package.json must pin wrangler in devDependencies");
+  const e2eDoc = readRepoFile("docs/e2e.md");
+  assert.ok(
+    e2eDoc.includes(pinnedWrangler),
+    `docs/e2e.md must reference pinned wrangler version ${pinnedWrangler}`,
+  );
+});

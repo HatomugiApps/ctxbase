@@ -9,7 +9,7 @@
 ## 前提条件
 
 - **Cloudflare アカウント**: 無料プランから始められます。R2 が未有効化の場合は、Cloudflare ダッシュボードで R2 を有効化しておいてください。
-- **Node.js 22 LTS 以上**: Wrangler 4 系は `npm install` で同梱されます。
+- **Node.js 22.12.0 以上（22 LTS）**: 同梱の Wrangler 4 系（`npm install` で導入）は Node.js 22.12.0 以上を必要とします。
 - **複数アカウントに所属している場合**: 環境変数 `CLOUDFLARE_ACCOUNT_ID`（または `--account-id`）で対象アカウントを固定してください。
 
 ---
@@ -41,7 +41,7 @@
 
    `bootstrap` は `wrangler.toml` を正本として次の処理を自動実行します（`wrangler.toml` は書き換えません）。
 
-   - Node.js 22 LTS 以上・Wrangler 4 系・ログイン先アカウント・`wrangler deploy --dry-run` の確認
+   - Node.js 22.12.0 以上・Wrangler 4 系・ログイン先アカウント・`wrangler deploy --dry-run` の確認
    - R2 バケット・Worker・Secret・既存設定の有無を調査し、「新規」「再開可能」「構築済み」「競合」を判定（構築済み・競合時は何も変更せず停止）
    - R2 バケットの作成（未存在時のみ）
    - 新しいオーナートークンの生成と **Secret 登録前の 1 回限り表示・保存確認**（保存確認後に `CTXBASE_OWNER_TOKEN_HASH` と `CTXBASE_OAUTH_SECRET` を登録。既存 Secret は上書きしません）

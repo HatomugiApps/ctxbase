@@ -5,6 +5,9 @@ title: "[bug] "
 labels: bug
 ---
 
+> **公開 Issue に貼らないでください**: オーナートークン、Bearer/OAuth トークン、セッション Cookie、Worker Secret、実際の記憶本文、個人情報。
+> **脆弱性の報告**: 公開 Issue ではなく、リポジトリの Security タブ（GitHub Private Vulnerability Reporting）から非公開で報告してください（詳細は `SECURITY.md`）。
+
 ## 何が起きたか
 
 ## 期待した動作

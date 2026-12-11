@@ -562,7 +562,7 @@ test("classifyBootstrapState: accurately separates fresh, resumable, already_bui
 
 // --- 3. Prerequisites, R2-not-enabled, CTXBASE_BUCKET rejection, dry-run safety ---
 
-test("bootstrap: enforces Node 22+, Wrangler 4.36+, multiple-account pinning, R2-not-enabled guidance, rejects CTXBASE_BUCKET, and dry-run never generates tokens", async () => {
+test("bootstrap: enforces Node 22.12+, Wrangler 4.36+, multiple-account pinning, R2-not-enabled guidance, rejects CTXBASE_BUCKET, and dry-run never generates tokens", async () => {
   const bs = await loadScriptModule("scripts/bootstrap.mjs");
   const dir = createTempProjectDir();
   try {
@@ -577,25 +577,28 @@ test("bootstrap: enforces Node 22+, Wrangler 4.36+, multiple-account pinning, R2
       (err: any) => err.category === "prerequisite_error" && err.message.includes("CTXBASE_BUCKET"),
     );
 
-    // Node < 22 rejected
-    await assert.rejects(
-      () =>
-        bs.runBootstrapCli(["--dry-run"], {
-          cwd: dir,
-          env: {},
-          nodeVersion: "20.18.0",
-          log: () => {},
-        }),
-      (err: any) => err.category === "prerequisite_error" && err.message.includes("22.0.0"),
-    );
+    // Node < 22.12.0 rejected (both older major and early 22.x before Wrangler's minimum)
+    for (const badNode of ["20.18.0", "22.0.0", "22.11.9"]) {
+      await assert.rejects(
+        () =>
+          bs.runBootstrapCli(["--dry-run"], {
+            cwd: dir,
+            env: {},
+            nodeVersion: badNode,
+            log: () => {},
+          }),
+        (err: any) => err.category === "prerequisite_error" && err.message.includes("22.12.0"),
+      );
+    }
 
-    // Wrangler < 4.36 rejected
+    // Wrangler < 4.36 rejected (also proves Node 22.12.0 passes the Node version gate)
     const oldW = makeFakeWrangler({ version: "3.99.0" });
     await assert.rejects(
       () =>
         bs.runBootstrapCli(["--dry-run"], {
           cwd: dir,
           env: {},
+          nodeVersion: "22.12.0",
           execWrangler: oldW.execWrangler,
           log: () => {},
         }),

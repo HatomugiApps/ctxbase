@@ -89,7 +89,7 @@ R2 に保存される記憶ファイル（形式 v2）は、次の姿です。
 
 ## 導入の入口
 
-前提：Cloudflare アカウント（R2 有効化済み）、Node.js 22 LTS 以上。
+前提：Cloudflare アカウント（R2 有効化済み）、Node.js 22.12.0 以上（22 LTS）。
 
 ```bash
 git clone https://github.com/HatomugiApps/ctxbase.git

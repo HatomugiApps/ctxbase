@@ -64,7 +64,7 @@ export const BOOTSTRAP_HELP = `ctxbase bootstrap（新規構築専用・既存�
   既存環境の上書きや更新には使いません（更新は backup / deploy / migrate / diagnostics を使用）。
 
 前提:
-  - Node.js 22 LTS 以上
+  - Node.js 22.12.0 以上（22 LTS）
   - Wrangler 4.36.0 以上（npm install 済み）
   - Cloudflare ログイン済み（npx wrangler login）
   - 複数アカウントの場合は環境変数 CLOUDFLARE_ACCOUNT_ID または --account-id で対象を固定
@@ -539,11 +539,11 @@ export async function runBootstrapCli(argv, opts = {}) {
     explicitUrl = validateOwnerUrl(explicitUrlRaw);
   }
 
-  // Step 1a: Node.js 22 LTS+ check.
+  // Step 1a: Node.js >=22.12.0 (22 LTS) check.
   const parsedNode = parseSemver(nodeVersion);
   if (!parsedNode || compareSemver(parsedNode, MIN_NODE_VERSION) < 0) {
     throw new BootstrapError(
-      `前提不足: Node.js ${MIN_NODE_VERSION} 以上が必要です（現在: ${nodeVersion}）。Node.js 22 LTS 以上へ更新してから再実行してください。`,
+      `前提不足: Node.js ${MIN_NODE_VERSION} 以上が必要です（現在: ${nodeVersion}）。Node.js ${MIN_NODE_VERSION} 以上（22 LTS）へ更新してから再実行してください。`,
       "prerequisite_error",
     );
   }

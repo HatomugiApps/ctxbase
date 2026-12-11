@@ -13,8 +13,8 @@
 
 ### 前提
 
-- Node.js 22 LTS 以上
-- `npm ci`（または `npm install`）済みで、固定版の Wrangler（`package.json` の `4.158.0`）がローカルに導入されていること
+- Node.js 22.12.0 以上（22 LTS）
+- `npm ci`（または `npm install`）済みで、固定版の Wrangler（`package.json` の `4.172.1`）がローカルに導入されていること
 - インターネット接続や Cloudflare ログインは不要です
 
 ### 実行方法
