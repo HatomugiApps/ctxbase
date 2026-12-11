@@ -11,9 +11,19 @@ import { InMemoryStorage, SYSTEM_CONFIG_KEY, renderFile, sha256Hex } from "../sr
 import { StorageConfigProvider } from "../src/worker/config.js";
 import { createWorker } from "../src/worker/index.js";
 
+function isChromeRequired(): boolean {
+  return (
+    process.env.CI === "true" ||
+    process.env.CI === "1" ||
+    process.env.CTXBASE_REQUIRE_CHROME === "1"
+  );
+}
+
 function findChromeBinary(): string | null {
-  const envPath = process.env.CHROME_PATH;
-  if (envPath && existsSync(envPath)) return envPath;
+  const envPath = process.env.CHROME_PATH?.trim();
+  if (envPath) {
+    return existsSync(envPath) ? envPath : null;
+  }
   const candidates =
     process.platform === "win32"
       ? [
@@ -31,6 +41,19 @@ function findChromeBinary(): string | null {
           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         ];
   return candidates.find((p) => p.length > 0 && existsSync(p)) ?? null;
+}
+
+function requireChromeBinary(t: { skip(message?: string): void }): string | null {
+  const chromePath = findChromeBinary();
+  if (chromePath) return chromePath;
+  if (isChromeRequired()) {
+    const envDetail = process.env.CHROME_PATH ? ` (CHROME_PATH=${process.env.CHROME_PATH})` : "";
+    assert.fail(
+      `Headless Chrome/Chromium binary is required in CI${envDetail}; refusing to skip real-browser tests.`,
+    );
+  }
+  t.skip("Chrome/Chromium binary not found in this environment");
+  return null;
 }
 
 function getFreePort(): Promise<number> {
@@ -82,6 +105,10 @@ interface CdpSession {
 async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
   const debugPort = await getFreePort();
   const profileDir = mkdtempSync(join(tmpdir(), "ctxbase-browser-test-"));
+  const linuxCiFlags =
+    process.platform === "linux" && (process.env.CI === "true" || process.env.CI === "1")
+      ? ["--no-sandbox", "--disable-dev-shm-usage"]
+      : [];
   const proc = spawn(
     chromePath,
     [
@@ -91,6 +118,7 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
       "--no-default-browser-check",
       "--disable-extensions",
       "--disable-background-networking",
+      ...linuxCiFlags,
       `--remote-debugging-port=${debugPort}`,
       `--user-data-dir=${profileDir}`,
       "about:blank",
@@ -185,12 +213,20 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
 
   async function waitFor(predicateExpr: string, label: string, timeoutMs = 8000): Promise<unknown> {
     const deadline = Date.now() + timeoutMs;
+    let lastErr: Error | null = null;
     while (Date.now() < deadline) {
-      const val = await evaluate(predicateExpr);
-      if (val) return val;
+      try {
+        const val = await evaluate(predicateExpr);
+        if (val) return val;
+        lastErr = null;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+      }
       await new Promise((r) => setTimeout(r, 80));
     }
-    throw new Error(`Timed out waiting for: ${label}`);
+    throw new Error(
+      `Timed out waiting for: ${label}${lastErr ? ` (last error: ${lastErr.message})` : ""}`,
+    );
   }
 
   async function close(): Promise<void> {
@@ -218,11 +254,8 @@ async function launchHeadlessChrome(chromePath: string): Promise<CdpSession> {
 }
 
 test("real browser (Headless Chrome): /setup renders admin matrix on initial load and supports extraBlockLiterals display/add/blocktest/delete", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-owner-token";
@@ -461,11 +494,8 @@ test("real browser (Headless Chrome): /setup renders admin matrix on initial loa
 });
 
 test("real browser (Headless Chrome): direct header, proposals, and rules keep user input and show inline errors near the target field on reserved structures", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-b-owner-token";
@@ -705,11 +735,8 @@ test("real browser (Headless Chrome): direct header, proposals, and rules keep u
   }
 });
 test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads, wizard Step 1->Step 2 Bearer issue never self-conflicts, and blank rulesText resets to standard", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-d-owner-token";
@@ -898,11 +925,8 @@ test("real browser (Headless Chrome): D config CAS 409 preserves input & reloads
   }
 });
 test("real browser (Headless Chrome): /setup direct header save supports allowBlockedOverride confirmation without echoing matched text", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-j-owner-token";
@@ -1022,11 +1046,8 @@ test("real browser (Headless Chrome): /setup direct header save supports allowBl
   }
 });
 test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old cookie rejected, zero CSP violations, frame blocking, cross-origin form blocked, and no-store caching", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-i-owner-token";
@@ -1350,11 +1371,8 @@ test("real browser (Headless Chrome): Stage 6 (I) login/logout/revoke-all, old c
 });
 
 test("real browser (Headless Chrome): H OAuth consent screen POST 302 redirect to localhost different port succeeds without form-action CSP block, keyboard submit works, and error fallback locks form-action to self", async (t) => {
-  const chrome = findChromeBinary();
-  if (!chrome) {
-    t.skip("Chrome/Edge binary not found for real-browser test");
-    return;
-  }
+  const chrome = requireChromeBinary(t);
+  if (!chrome) return;
 
   const ownerToken = "browser-h-owner-token";
   const storage = new InMemoryStorage();
@@ -1567,11 +1585,8 @@ test("real browser (Headless Chrome): H OAuth consent screen POST 302 redirect t
 });
 
 test("real browser (Headless Chrome): E manual proposal UI shows destination, section, count, API key, plaintext before send/copy, blocks unconfirmed send, and recovers corrupt proposals", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-e-owner-token";
@@ -1790,11 +1805,8 @@ test("real browser (Headless Chrome): E manual proposal UI shows destination, se
 });
 
 test("real browser (Headless Chrome): G initial defaults, custom role in preset list, permission matrix, focus on error, clipboard failure, and not_connected -> connected_unverified -> verified transition", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-g1-owner-token";
@@ -2183,11 +2195,8 @@ test("real browser (Headless Chrome): G initial defaults, custom role in preset 
 });
 
 test("real browser (Headless Chrome): G responsive 320px width, 200% zoom, and keyboard-only navigation", async (t) => {
-  const chromePath = findChromeBinary();
-  if (!chromePath) {
-    t.skip("Chrome/Chromium binary not found in this environment");
-    return;
-  }
+  const chromePath = requireChromeBinary(t);
+  if (!chromePath) return;
 
   const storage = new InMemoryStorage();
   const ownerToken = "browser-test-g2-owner-token";

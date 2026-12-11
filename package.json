@@ -22,6 +22,8 @@
   "migrate": "node scripts/migrate.mjs",
   "smoke": "npm run build && node scripts/smoke.mjs",
   "test": "npm run build && node --test dist/tests/*.test.js",
+  "test:cli": "npm run build && node --test dist/tests/cli.test.js dist/tests/bootstrap.test.js dist/tests/migrate-cli.test.js dist/tests/backup.test.js dist/tests/restore.test.js dist/tests/operations.test.js",
+  "e2e:local": "node scripts/e2e-local.mjs",
   "typecheck": "tsc --noEmit",
   "bootstrap": "node scripts/bootstrap.mjs",
   "admin": "node scripts/admin.mjs",

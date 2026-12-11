@@ -221,3 +221,60 @@ test("presets/config.example.json conforms strictly to SystemConfigV2", () => {
   assert.equal(parsed.schemaVersion, 2);
   assert.ok(parsed.agents.length >= 1);
 });
+
+test("CI workflow exists and covers typecheck, test, smoke, test:cli, secret scan, npm audit, and Wrangler dry-run", () => {
+  const ciRelPath = ".github/workflows/ci.yml";
+  assert.ok(existsSync(join(REPO_ROOT, ciRelPath)), `Missing CI workflow: ${ciRelPath}`);
+  const ci = readRepoFile(ciRelPath);
+  const pkg = JSON.parse(readRepoFile("package.json")) as { scripts?: Record<string, string> };
+
+  assert.ok(ci.includes("contents: read"), "CI workflow must use minimal contents: read permission");
+  assert.ok(ci.includes("concurrency:"), "CI workflow must define concurrency cancellation");
+  assert.ok(ci.includes("cancel-in-progress: true"), "CI workflow must cancel in-progress runs on same ref");
+  assert.ok(ci.includes("npm run typecheck"), "CI workflow must run typecheck");
+  assert.ok(ci.includes("npm test"), "CI workflow must run npm test");
+  assert.ok(ci.includes("npm run smoke"), "CI workflow must run smoke");
+  assert.ok(ci.includes("npm run test:cli"), "CI workflow must run test:cli");
+  assert.ok(ci.includes("CHROME_PATH"), "CI workflow must wire Headless Chrome via CHROME_PATH");
+  assert.ok(ci.includes("fetch-depth: 0"), "CI secret scan must check out full git history");
+  assert.ok(ci.includes("gitleaks"), "CI workflow must run gitleaks secret scan");
+  assert.ok(ci.includes("npm audit"), "CI workflow must run npm audit");
+  assert.ok(ci.includes("wrangler deploy --dry-run"), "CI workflow must run Wrangler deploy --dry-run");
+  assert.equal(
+    ci.includes("continue-on-error"),
+    false,
+    "CI workflow must not swallow security/audit failures with continue-on-error",
+  );
+
+  assert.ok(pkg.scripts?.["test:cli"], "package.json must define test:cli script");
+  for (const match of ci.matchAll(/npm run ([A-Za-z0-9:_-]+)/g)) {
+    const scriptName = match[1]!;
+    assert.ok(pkg.scripts?.[scriptName], `CI references missing package.json script: ${scriptName}`);
+  }
+});
+
+test("local E2E harness script (e2e:local) and docs/e2e.md exist with Stage 15 recording checklist", () => {
+  const pkg = JSON.parse(readRepoFile("package.json")) as { scripts?: Record<string, string> };
+  assert.ok(pkg.scripts?.["e2e:local"], "package.json must define e2e:local script");
+  assert.ok(existsSync(join(REPO_ROOT, "scripts/e2e-local.mjs")), "scripts/e2e-local.mjs must exist");
+  assert.ok(existsSync(join(REPO_ROOT, "docs/e2e.md")), "docs/e2e.md must exist");
+
+  const e2eDoc = readRepoFile("docs/e2e.md");
+  assert.ok(e2eDoc.includes("npm run e2e:local"), "docs/e2e.md must document npm run e2e:local");
+  const requiredFields = [
+    "OS",
+    "Node.js",
+    "npm",
+    "wrangler",
+    "ブラウザ",
+    "AI アプリとプラン",
+    "ctxbase の版とコミット",
+    "開始時刻",
+    "終了時刻",
+    "つまずいた場所",
+    "所要時間の内訳",
+  ];
+  for (const field of requiredFields) {
+    assert.ok(e2eDoc.includes(field), `docs/e2e.md must include Stage 15 recording item: ${field}`);
+  }
+});
