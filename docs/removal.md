@@ -34,6 +34,8 @@ npm run backup -- ./backup-final
 
 記録（Markdown）だけ軽く手元に保存したい場合は `npm run pull` でも取得できます。
 
+> **注意（`removal-plan` の R2 オブジェクト数について）**: `npm run removal-plan` が表示する R2 オブジェクト数は `wrangler r2 bucket info` の集計値であり、反映に遅延があります（実際にはオブジェクトが多数存在していても `0 件` と表示されることがあります）。この件数はあくまで目安であり、バケットが空である証明にはなりません。残したいデータがある場合は表示件数にかかわらずバックアップを取得してください。
+
 ### 2. AI アプリ側のコネクタを外す
 
 接続していた各 AI アプリ（Claude / ChatGPT / Claude Code / Gemini CLI など）から、ctxbase の MCP コネクタや設定を削除します。これにより、撤去中に不要な再接続・エラー通知が飛び続けるのを防ぎます。
@@ -60,9 +62,10 @@ ctxbase は欄単位の追記直列化に Durable Object クラス `SectionAppen
 #### 4a. バインディング削除と `deleted_classes` マイグレーション適用
 
 1. 手元の作業コピーの `wrangler.toml` から `[durable_objects]` セクションを一時的に削除します（Git にコミットする必要はありません）。
-2. 同じ `wrangler.toml` の末尾に、新しい `tag`（既存の `v1` と重ならない名前、例: `v2-remove-do`）で `deleted_classes = ["SectionAppender"]` のマイグレーションを追加します。
+2. **既存の `[[migrations]]`（`tag = "v1"`）は消さずに残したまま**、同じ `wrangler.toml` の末尾に新しい `tag`（既存の `v1` と重ならない名前、例: `v2-remove-do`）で `deleted_classes = ["SectionAppender"]` のマイグレーションを追加します。
 
    ```toml
+   # 既存の [[migrations]]（tag = "v1"）は残したまま、末尾に追記する
    [[migrations]]
    tag = "v2-remove-do"
    deleted_classes = ["SectionAppender"]
@@ -80,15 +83,17 @@ ctxbase は欄単位の追記直列化に Durable Object クラス `SectionAppen
 npx wrangler delete --name <Worker名>
 ```
 
-#### 4c. Secret の確認と削除
+> **注意（スクリプト・非対話環境での実行）**: Wrangler 4.172.1 では、`wrangler delete` は非対話環境（CI・パイプ・バッチスクリプトなど TTY がない環境）で実行すると確認プロンプトなしに自動で削除を進めます。スクリプトから実行する場合は、`CLOUDFLARE_ACCOUNT_ID` と `--name` の指定を事前に十分確認してください。
 
-Worker 削除後に Secret が残っていないか確認し、残っている場合は削除します。
+#### 4c. Secret が消えていることを確認する
+
+Worker 削除後に `wrangler secret list` を実行して確認します。
 
 ```bash
 npx wrangler secret list --format json --name <Worker名>
-# 残存する Secret がある場合のみ、名前ごとに削除
-npx wrangler secret delete <SECRET_NAME> --name <Worker名>
 ```
+
+Wrangler 4.172.1 の実挙動では、Worker が削除済みであれば `Worker "<Worker名>" not found.`（終了コード `1`）になります。これは Worker と一緒に Secret も削除されたことの確認になります。万一 JSON 配列で Secret 名が返ってきた場合のみ、名前ごとに `npx wrangler secret delete <SECRET_NAME> --name <Worker名>` で削除してください。
 
 ### 5. R2 バケットを空にしてから削除する
 
@@ -96,10 +101,17 @@ R2 バケットは中身が空でないと削除できません。また、Wrang
 
 #### 5a. バケットを空にする
 
-- **正規手順（推奨）**: Cloudflare ダッシュボード（`R2 Object Storage` → 対象バケット → `Settings`）から **「Empty Bucket」** を実行し、全オブジェクトを削除します。
+- **正規手順（確実な空化・推奨）**: Cloudflare ダッシュボード（`R2 Object Storage` → 対象バケット → `Settings`）から **「Empty Bucket」** を実行し、全オブジェクトを削除します。
 - **CLI で空にしたい場合（代替手順）**:
   - **S3 互換 CLI（`rclone` または `aws cli`）**: R2 の S3 API トークンを使い、バケット内を一括削除します（例: `aws s3 rm s3://<バケット名> --recursive --endpoint-url https://<アカウントID>.r2.cloudflarestorage.com` や `rclone purge`）。使い終えた R2 API トークンは手順 7 で削除してください。
   - **一時ライフサイクルルール（1 日後失効）**: Cloudflare ダッシュボードのバケット設定で全オブジェクト対象のライフサイクルルール（1 日後に期限切れ削除）を設定し、空になった翌日以降にバケットを削除します。
+  - **少数のオブジェクトを `wrangler r2 object delete` で個別削除する場合**:
+    ```bash
+    npx wrangler r2 object delete <バケット名>/<キー> --remote
+    ```
+    - Wrangler 4.172.1 では `--key` 形式は無効です。`<バケット名>/<キー>` の形式で指定し、必ず `--remote` を付けてください（`--remote` が無いとローカルストレージが対象になります）。
+    - **バックアップの `manifest.json` に載っているキーだけを消してもバケットは空になりません。** バックアップ対象外の `_system/oauth/codes/<sha256>.json` のような使用済み認可コードや proposal snapshot がバケット内に残るためです。
+    - 確実に空にするにはダッシュボードの **「Empty Bucket」**（または S3 互換 CLI の一括削除）を使い、個別削除を行う場合は `manifest.json` ではなくバケット内の実キーを列挙したうえで削除することを前提としてください。
 
 #### 5b. R2 バケットを削除する
 
@@ -134,5 +146,5 @@ npx wrangler r2 bucket delete <バケット名>
 次の項目は、実際の Cloudflare アカウント上のリソース削除を伴うため、ローカル検証（単体・統合テスト、fake Wrangler、ローカル workerd）だけでは実測できません。実環境での撤去・再作成を行う際は実際の応答を確認してください。
 
 - **Durable Object 削除マイグレーション**: `[durable_objects]` バインディング削除＋`deleted_classes = ["SectionAppender"]` の `wrangler deploy` 後に `wrangler delete` で実際に Error 10064 が出ないこと
-- **Worker 削除時の Secret の残り方と再作成時の挙動**: `wrangler delete` 後に `wrangler secret list` で Secret が完全に消えるか、または同名 Worker を再作成したときに旧 Secret が引き継がれるか
+- **Worker 削除時の Secret の残り方と再作成時の挙動**: Wrangler 4.172.1 では `wrangler delete` 後の `wrangler secret list` は `Worker "<name>" not found.`（終了コード `1`）になりますが、同名 Worker を再作成したときに旧 Secret が引き継がれないかなど、環境・バージョン差異による挙動は実環境で確認してください
 - **Cloudflare ダッシュボードの「Empty Bucket」と R2 バケット削除**: 実バケットの空化完了までの反映時間および `wrangler r2 bucket delete` の完了挙動
