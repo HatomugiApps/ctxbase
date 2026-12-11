@@ -211,15 +211,22 @@ export async function runRemovalPlanCli(argv, opts = {}) {
       remoteWorkerExists === true ? " / リモート存在あり" : remoteWorkerExists === false ? " / リモート未存在" : ""
     }）`,
   );
+  const hasBucketObjectCount =
+    remoteBucketInfo?.exists && typeof remoteBucketInfo.info?.objectCount === "number";
   log(
     `  R2 バケット名:        ${projectConfig.bucketName}（正本: wrangler.toml${
       remoteBucketInfo
         ? remoteBucketInfo.exists
-          ? ` / リモート存在あり${remoteBucketInfo.info?.objectCount !== null ? `・オブジェクト ${remoteBucketInfo.info.objectCount} 件` : ""}`
+          ? ` / リモート存在あり${hasBucketObjectCount ? `・bucket info 集計値 ${remoteBucketInfo.info.objectCount} 件（遅延あり・目安）` : ""}`
           : " / リモート未存在"
         : ""
     }）`,
   );
+  if (hasBucketObjectCount) {
+    log(
+      "                        ※ この件数は bucket info の集計値で遅延があり、実件数と異なる場合があります（0 件でも空の証明にはなりません）。",
+    );
+  }
   log(`  Durable Object:       ${effectiveDoClasses.join(", ")}`);
   if (remoteSecretNames !== null) {
     log(`  確認できた Secret 名: ${remoteSecretNames.length > 0 ? remoteSecretNames.join(", ") : "なし"}`);

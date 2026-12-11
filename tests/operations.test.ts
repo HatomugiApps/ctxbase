@@ -511,6 +511,9 @@ test("removal-plan: defaults to dry-run showing account, worker, bucket, DO step
     assert.ok(out.includes("wrangler delete --name ctxbase"));
     assert.ok(out.includes("wrangler r2 bucket delete ctxbase"));
     assert.ok(out.includes("実環境での確認が必要"));
+    assert.ok(out.includes("bucket info 集計値 42 件（遅延あり・目安）"));
+    assert.ok(out.includes("遅延があり、実件数と異なる場合があります"));
+    assert.equal(out.includes("・オブジェクト 42 件"), false);
 
     // Destructive execution flags MUST be refused cleanly.
     for (const flag of ["--delete", "--execute", "--apply", "--force", "--yes"]) {
@@ -573,6 +576,35 @@ test("removal-plan: defaults to dry-run showing account, worker, bucket, DO step
     assert.ok(absentOut.includes("リモート未存在"));
     assert.ok(absentOut.includes("確認できた Secret 名: なし"));
     assert.ok(!absentOut.includes("Secret 一覧確認をスキップしました"));
+    assert.ok(!absentOut.includes("bucket info 集計値"));
+
+    // R2 bucket info reporting object_count: 0 must still carry the lag/estimate caveat.
+    const zeroCountLogs: string[] = [];
+    const zeroCountExec = (args: string[]) => {
+      if (args[0] === "whoami") {
+        return { status: 0, stdout: JSON.stringify({ loggedIn: true, accounts: [{ id: "acc_rem_1", name: "Personal" }] }), stderr: "" };
+      }
+      if (args[0] === "deployments" && args[1] === "list") {
+        return { status: 0, stdout: JSON.stringify([{ id: "dep_1", created_on: "2026-12-01T00:00:00Z" }]), stderr: "" };
+      }
+      if (args[0] === "r2" && args[1] === "bucket" && args[2] === "info") {
+        return { status: 0, stdout: JSON.stringify({ name: "ctxbase", object_count: 0 }), stderr: "" };
+      }
+      if (args[0] === "secret" && args[1] === "list") {
+        return { status: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: `unexpected command: ${args.join(" ")}` };
+    };
+    const zeroRes = await rem.runRemovalPlanCli([], {
+      cwd: dir,
+      env: {},
+      execWrangler: zeroCountExec,
+      log: (l: string) => zeroCountLogs.push(l),
+    });
+    assert.equal(zeroRes.ok, true);
+    const zeroOut = zeroCountLogs.join("\n");
+    assert.ok(zeroOut.includes("bucket info 集計値 0 件（遅延あり・目安）"));
+    assert.ok(zeroOut.includes("0 件でも空の証明にはなりません"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
