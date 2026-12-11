@@ -826,7 +826,9 @@ test("integration: 55+ objects restore into empty env via OWNER_TRANSFER_RATE_LI
     assert.equal(fakes.OWNER_TRANSFER_RATE_LIMITER.total, 57, "1 preflight + 56 object restores");
     // Only pre-diagnostics + post-diagnostics touch EXPENSIVE (2 calls << 30 limit)
     assert.equal(fakes.EXPENSIVE_RATE_LIMITER.total, 2);
-    assert.equal((await dstStorage.list("")).length, 56);
+    const dstAllKeys = await dstStorage.list("");
+    assert.ok(dstAllKeys.includes(SYSTEM_AUDIT_KEY), "restore finalization records audit event in _system/audit.json");
+    assert.equal(dstAllKeys.filter((k) => k !== SYSTEM_AUDIT_KEY).length, 56);
   } finally {
     srcSrv.close();
     dstSrv.close();

@@ -25,6 +25,7 @@ import {
   assertNoTokenArg,
   confirmDestructive,
   createOwnerClient,
+  formatAuditLines,
   formatDiagnosticsLines,
   resolveOwnerConfig,
   takeBool,
@@ -40,8 +41,13 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
 コマンド:
   npm run admin -- status
   npm run admin -- diagnostics [--json]
+  npm run admin -- audit [--limit <1..200>] [--json]
   npm run admin -- session revoke-all [--yes]
   npm run admin -- recovery transactions [<欄名>]
+  npm run admin -- recovery config history
+  npm run admin -- recovery config quarantine [--yes]
+  npm run admin -- recovery config restore-history <operationId> [--yes]
+  npm run admin -- recovery config restore-backup <設定JSONパス> [--yes]
   npm run admin -- inbox
   npm run admin -- recent [<欄名>]
   npm run admin -- agent add <id> [--bearer|--oauth] [--label <表示名>] [--preset <none|standard|careful>]
@@ -77,6 +83,8 @@ const HELP = `ctxbase owner admin CLI（ブラウザを開かずに管理操作�
   npm run migrate -- dry-run | apply --report <id>    （データ形式 v2 / 設定 schema v2 への移行専用CLI）
   npm run bootstrap -- [--dry-run]                    （新規構築専用CLI・既存環境保護）
   npm run reset-owner-token -- [--dry-run] [--yes]    （オーナートークン再発行専用CLI）
+  npm run rotate-oauth-secret -- [--dry-run] [--yes]  （OAuth署名鍵ローテーション専用CLI）
+  npm run removal-plan -- [--config <path>]           （撤去対象確認・手順案内CLI・既定dry-run）
 `;
 
 const argv = process.argv.slice(2);
@@ -244,6 +252,25 @@ if (cmd === "status") {
       console.log(line);
     }
   }
+} else if (cmd === "audit") {
+  const jsonOutput = takeBool(args, "--json");
+  const limitRaw = takeOption(args, "--limit");
+  let query = "";
+  if (limitRaw !== undefined) {
+    if (!/^\d+$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > 200) {
+      console.error("エラー: --limit は 1〜200 の整数で指定してください。");
+      process.exit(1);
+    }
+    query = `?limit=${encodeURIComponent(limitRaw)}`;
+  }
+  const payload = await callSetup(`/setup/audit${query}`);
+  if (jsonOutput) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    for (const line of formatAuditLines(payload.audit, base)) {
+      console.log(line);
+    }
+  }
 } else if (cmd === "session") {
   const sub = args.shift();
   if (sub === "revoke-all") {
@@ -281,8 +308,86 @@ if (cmd === "status") {
       }
     }
     console.log(`残存トランザクション: ${res.remainingCount ?? 0} 件`);
+  } else if (sub === "config") {
+    const action = args.shift();
+    if (action === "history") {
+      const res = await callSetup("/setup/recovery/config/history");
+      const items = res.configHistory || [];
+      if (items.length === 0) {
+        console.log("利用可能な設定履歴はありません。");
+      } else {
+        console.log(`[設定履歴] ${items.length} 件（新しい順）`);
+        for (const h of items) {
+          console.log(`  - ${h.operationId} (${h.savedAt ?? "日時不明"} / key=${h.key}${h.corrupt ? " [破損]" : ""})`);
+        }
+      }
+    } else if (action === "quarantine") {
+      const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+      await requireConfirmOrExit(
+        "破損した _system/config.json を _system/config-quarantine/ へ退避して現行設定を外しますか？",
+        yes,
+      );
+      const diag = await callSetup("/setup/diagnostics");
+      const res = await callSetup("/setup/recovery/config", "POST", {
+        expectedConfigVersion: diag.configVersion ?? null,
+        action: "quarantine",
+      });
+      console.log(`破損設定を退避しました（退避先: ${res.quarantineKey} / 現在の状態: ${res.configState}）。`);
+    } else if (action === "restore-history") {
+      const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+      const operationId = args.shift();
+      if (!operationId) {
+        console.error("使い方: npm run admin -- recovery config restore-history <operationId> [--yes]");
+        process.exit(1);
+      }
+      await requireConfirmOrExit(
+        `設定履歴（${operationId}）から _system/config.json を復元しますか？（現行設定が破損している場合は先に退避します）`,
+        yes,
+      );
+      const diag = await callSetup("/setup/diagnostics");
+      const res = await callSetup("/setup/recovery/config", "POST", {
+        expectedConfigVersion: diag.configVersion ?? null,
+        action: "restore_history",
+        operationId,
+      });
+      console.log(
+        `設定履歴から復元しました（configVersion=${res.configVersion ?? "null"}${res.quarantineKey ? ` / 破損設定退避先=${res.quarantineKey}` : ""}）。`,
+      );
+    } else if (action === "restore-backup") {
+      const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+      const filePath = args.shift();
+      if (!filePath) {
+        console.error("使い方: npm run admin -- recovery config restore-backup <設定JSONパス> [--yes]");
+        process.exit(1);
+      }
+      let parsedConfig;
+      try {
+        parsedConfig = JSON.parse(readFileSync(filePath, "utf8"));
+      } catch {
+        console.error(`エラー: 指定されたファイル（${filePath}）を JSON として読み込めませんでした。`);
+        process.exit(1);
+      }
+      await requireConfirmOrExit(
+        `ファイル（${filePath}）の内容で _system/config.json を復元しますか？（現行設定が破損している場合は先に退避します）`,
+        yes,
+      );
+      const diag = await callSetup("/setup/diagnostics");
+      const res = await callSetup("/setup/recovery/config", "POST", {
+        expectedConfigVersion: diag.configVersion ?? null,
+        action: "restore_backup",
+        config: parsedConfig,
+      });
+      console.log(
+        `バックアップから設定を復元しました（configVersion=${res.configVersion ?? "null"}${res.quarantineKey ? ` / 破損設定退避先=${res.quarantineKey}` : ""}）。`,
+      );
+    } else {
+      console.error(
+        "使い方: npm run admin -- recovery config <history|quarantine|restore-history <opId>|restore-backup <JSONパス>> [--yes]",
+      );
+      process.exit(1);
+    }
   } else {
-    console.error("使い方: npm run admin -- recovery transactions [<欄名>]");
+    console.error("使い方: npm run admin -- recovery transactions [<欄名>] または recovery config <history|quarantine|restore-history|restore-backup>");
     process.exit(1);
   }
 } else if (cmd === "inbox") {

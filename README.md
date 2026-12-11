@@ -137,7 +137,7 @@ v0.1.x からの移行手順と既存接続への影響は [self-host.md の移�
 
 設定画面（/setup）は、あなたの Worker の住所の下にあります。たとえば住所が `https://ctxbase.example.workers.dev` なら、設定画面は `https://ctxbase.example.workers.dev/setup` です。
 
-詳しい手順：[セルフホスト手順](docs/self-host.md) ／ 接続手順：[Claude](docs/connect-claude.md) / [ChatGPT](docs/connect-chatgpt.md) / [Gemini CLI](docs/connect-gemini-cli.md) / [Claude Code](docs/connect-claude-code.md) ／ [ユースケース集](docs/use-cases.md) ／ [カスタマイズ早見表](docs/customization.md) ／ [設計契約（最小仕様）](docs/spec.md)
+詳しい手順：[セルフホスト手順](docs/self-host.md) ／ [運用・障害対応手順](docs/operations.md) ／ [撤去手順](docs/removal.md) ／ 接続手順：[Claude](docs/connect-claude.md) / [ChatGPT](docs/connect-chatgpt.md) / [Gemini CLI](docs/connect-gemini-cli.md) / [Claude Code](docs/connect-claude-code.md) ／ [ユースケース集](docs/use-cases.md) ／ [カスタマイズ早見表](docs/customization.md) ／ [設計契約（最小仕様）](docs/spec.md)
 
 ## リポジトリ構成
 
@@ -148,7 +148,7 @@ src/worker/  Cloudflare Workers アダプター（MCP エンドポイント、OA
              Durable Objects による欄単位の追記直列化、R2 保存、GET /export、セットアップ画面 /setup）
 presets/     初期設定の見本（権限設定、運用ルール文面、汎用ブロックリスト、wrangler 設定）
 docs/        設計契約と接続手順書
-scripts/     オーナー用ツール（bootstrap = 初期構築、reset-owner-token = オーナートークン再発行、pull = 手元一括同期、hash-token、smoke = 動作確認）
+scripts/     オーナー用ツール（bootstrap = 初期構築、reset-owner-token = オーナートークン再発行、rotate-oauth-secret = OAuth署名鍵切替、removal-plan = 撤去案内、pull = 手元一括同期、hash-token、smoke = 動作確認）
 tests/       コアと MCP 往復のテスト（npm test）
 ```
 

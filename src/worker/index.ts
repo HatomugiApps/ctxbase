@@ -65,6 +65,7 @@ import {
   type StoragePort,
 } from "../core/index.js";
 import { SectionAppender } from "./append-do.js";
+import { AuditStore } from "./audit-store.js";
 import { handleBackupTransferRoute } from "./backup.js";
 import {
   StaticConfigProvider,
@@ -124,6 +125,7 @@ import {
   authenticateOwner,
   enforceCookieCsrf,
   handleSetupAgents,
+  handleSetupAudit,
   handleSetupBlocktest,
   handleSetupConfig,
   handleSetupConfigHistory,
@@ -193,6 +195,8 @@ export type OwnerTransferHandler = (
     storage: StoragePort;
     provider: ConfigProvider;
     logger?: StructuredLogger;
+    audit?: AuditStore;
+    now?: () => number;
   },
 ) => Promise<Response>;
 
@@ -407,6 +411,7 @@ function routeKindForPath(pathname: string): string {
   if (pathname === "/setup/logout") return "setup_logout";
   if (pathname === "/setup/session/revoke-all") return "setup_session_revoke_all";
   if (pathname === "/setup/diagnostics") return "setup_diagnostics";
+  if (pathname === "/setup/audit") return "setup_audit";
   if (pathname === "/setup/migration/dry-run") return "setup_migration_dry_run";
   if (pathname === "/setup/migration/apply") return "setup_migration_apply";
   if (pathname === "/setup/migration/report") return "setup_migration_report";
@@ -499,6 +504,7 @@ export function createWorker(deps: {
     }
     emitLog(deps.logger, entry);
   };
+  const auditStore = new AuditStore(deps.storage, { now: nowFn, logger: scopedLogger });
 
   interface RequestContext {
     snapshot: ConfigSnapshot;
@@ -545,6 +551,7 @@ export function createWorker(deps: {
         requestId,
         now: nowFn,
         logger: scopedLogger,
+        audit: auditStore,
       },
     };
   }
@@ -1134,8 +1141,31 @@ export function createWorker(deps: {
           appends,
           hasDurableObjectBinding:
             deps.hasDurableObjectBinding ?? appends instanceof DoAppendExecutor,
+          audit: auditStore,
+          now: nowFn,
+          logger: scopedLogger,
         },
       );
+    }
+
+    if (pathname === "/setup/audit") {
+      if (request.method !== "GET") {
+        return methodNotAllowedResponse(["GET"], requestId, "admin");
+      }
+      const gate = await requireOwnerTokenWithRateLimit({
+        request,
+        ownerHash: provider.ownerTokenSha256(),
+        host,
+        bucket: "mcp",
+        routeKind: "setup_audit",
+        requestId,
+      });
+      if (gate) return gate;
+      return await handleSetupAudit(request, provider, deps.storage, requestId, {
+        audit: auditStore,
+        now: nowFn,
+        logger: scopedLogger,
+      });
     }
 
     // Migration dry-run & report read:
@@ -1241,7 +1271,12 @@ export function createWorker(deps: {
         requestId,
       });
       if (gate) return gate;
-      return await handleSetupRecoveryConfig(request, provider, requestId);
+      return await handleSetupRecoveryConfig(request, provider, requestId, {
+        storage: deps.storage,
+        audit: auditStore,
+        now: nowFn,
+        logger: scopedLogger,
+      });
     }
     if (pathname === "/setup/recovery/transactions") {
       if (request.method !== "POST") {
@@ -1257,7 +1292,11 @@ export function createWorker(deps: {
         requestId,
       });
       if (gate) return gate;
-      return await handleSetupRecoveryTransactions(request, provider, deps.storage, appends, requestId);
+      return await handleSetupRecoveryTransactions(request, provider, deps.storage, appends, requestId, {
+        audit: auditStore,
+        now: nowFn,
+        logger: scopedLogger,
+      });
     }
 
     // Backup/restore object transfer wiring (Stage 10 K): uses OWNER_TRANSFER_RATE_LIMITER
@@ -1292,6 +1331,8 @@ export function createWorker(deps: {
         storage: deps.storage,
         provider,
         logger: scopedLogger,
+        audit: auditStore,
+        now: nowFn,
       });
     }
 
@@ -1659,6 +1700,8 @@ export function createWorker(deps: {
             requestId,
             now: nowFn,
             logger: scopedLogger,
+            audit: auditStore,
+            authMethod: setupCtx.auth?.kind === "cookie" ? "cookie" : "bearer",
             ownerVerified: true,
           });
         case "/setup/export":

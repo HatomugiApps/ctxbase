@@ -50,6 +50,11 @@ export interface StructuredLogEntry {
   sent?: boolean;
   objectCount?: number;
   keyKind?: string;
+  auditType?: string;
+  auditOutcome?: "success" | "failure";
+  targetAgentId?: string;
+  action?: string;
+  count?: number;
 }
 
 export type StructuredLogger = (entry: StructuredLogEntry) => void;

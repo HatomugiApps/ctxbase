@@ -37,6 +37,7 @@ import {
   type BackupObjectKind,
   type StoragePort,
 } from "../core/index.js";
+import { AuditStore } from "./audit-store.js";
 import type { ConfigProvider } from "./config.js";
 import {
   BODY_LIMITS,
@@ -56,6 +57,12 @@ export interface BackupTransferContext {
   storage: StoragePort;
   provider: ConfigProvider;
   logger?: StructuredLogger;
+  audit?: AuditStore;
+  now?: () => number;
+}
+
+function getBackupAuditStore(ctx: BackupTransferContext): AuditStore {
+  return ctx.audit ?? new AuditStore(ctx.storage, { now: ctx.now, logger: ctx.logger });
 }
 
 async function mapChunked<T, R>(
@@ -446,6 +453,19 @@ export async function handleRestorePreflight(
       operationId,
       objectCount: existingObjects.length,
     });
+    // Record failure into `_system/audit.json` only on non-empty existing environments
+    // so an empty target environment is never polluted before restore starts.
+    if (snapshot.state !== "absent") {
+      await getBackupAuditStore(ctx).record({
+        type: "restore",
+        outcome: "failure",
+        authMethod: "bearer",
+        requestId: ctx.requestId,
+        action: "preflight",
+        operationId,
+        errorCode: evaluation.code,
+      });
+    }
     return apiError(409, evaluation.code, evaluation.message, ctx.requestId, {
       operationId,
       reason: evaluation.reason,
@@ -601,6 +621,16 @@ export async function handleRestoreObject(
     );
   }
   if (snapshot.state !== "absent" || existingKeys.includes(SYSTEM_CONFIG_KEY)) {
+    await getBackupAuditStore(ctx).record({
+      type: "restore",
+      outcome: "failure",
+      authMethod: "bearer",
+      requestId: ctx.requestId,
+      action: "object",
+      operationId,
+      keyKind: cls.kind,
+      errorCode: "target_not_empty",
+    });
     return apiError(
       409,
       "target_not_empty",
@@ -751,6 +781,16 @@ export async function handleRestoreObject(
 
   if (cls.key === SYSTEM_CONFIG_KEY) {
     ctx.provider.invalidateCache();
+    await getBackupAuditStore(ctx).record({
+      type: "restore",
+      outcome: "success",
+      authMethod: "bearer",
+      requestId: ctx.requestId,
+      action: "finalize",
+      operationId,
+      keyKind: cls.kind,
+      ...(manifestMap ? { count: manifestMap.size } : {}),
+    });
   }
 
   emitLog(ctx.logger, {

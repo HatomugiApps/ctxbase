@@ -30,6 +30,9 @@
 // page shows the plaintext exactly once, inside the finished snippet.
 
 import {
+  AUDIT_DIAGNOSTICS_SUMMARY_LIMIT,
+  AUDIT_RING_BUFFER_LIMIT,
+  AUDIT_UI_SUMMARY_LIMIT,
   BACKUP_FORMAT_VERSION,
   BlockedError,
   Blocklist,
@@ -124,6 +127,8 @@ import {
   validateSystemConfigV2,
   type AgentStatusRecord,
   type AppendExecutor,
+  type AuditEventInput,
+  type AuditEventType,
   type ConfigMigrationConfirmationKind,
   type Entry,
   type FormatVersion,
@@ -139,6 +144,7 @@ import {
   type SystemConfig,
   type SystemConfigV2,
 } from "../core/index.js";
+import { AuditStore } from "./audit-store.js";
 import {
   isOwnerToken,
   isOwnerTokenHash,
@@ -206,6 +212,64 @@ export interface SetupContext {
   auth?: OwnerAuthResult;
   now?: () => number;
   logger?: StructuredLogger;
+  audit?: AuditStore;
+}
+
+function getAuditStore(ctx: {
+  storage: StoragePort;
+  now?: () => number;
+  logger?: StructuredLogger;
+  audit?: AuditStore;
+}): AuditStore {
+  return ctx.audit ?? new AuditStore(ctx.storage, { now: ctx.now, logger: ctx.logger });
+}
+
+function auditAuthMethodOf(auth?: OwnerAuthResult): "bearer" | "cookie" | undefined {
+  if (!auth) return undefined;
+  if (auth.kind === "bearer" || auth.kind === "cookie") return auth.kind;
+  return undefined;
+}
+
+async function extractResponseErrorCode(response: Response): Promise<string> {
+  try {
+    const parsed = (await response.clone().json()) as { error?: unknown } | null;
+    if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // non-JSON error body
+  }
+  return `http_${response.status}`;
+}
+
+async function recordAuditOutcome(
+  ctx: {
+    storage: StoragePort;
+    requestId?: string;
+    now?: () => number;
+    logger?: StructuredLogger;
+    audit?: AuditStore;
+  },
+  response: Response,
+  meta: Omit<AuditEventInput, "outcome" | "errorCode" | "requestId"> & { errorCode?: string },
+): Promise<Response> {
+  const store = getAuditStore(ctx);
+  if (response.ok) {
+    await store.record({
+      ...meta,
+      outcome: "success",
+      requestId: ctx.requestId,
+    });
+  } else {
+    const errorCode = meta.errorCode ?? (await extractResponseErrorCode(response));
+    await store.record({
+      ...meta,
+      outcome: "failure",
+      errorCode,
+      requestId: ctx.requestId,
+    });
+  }
+  return response;
 }
 
 /**
@@ -667,13 +731,14 @@ export async function buildStatus(
   overrideSnapshot?: ConfigSnapshot,
 ): Promise<Record<string, unknown>> {
   const snap = overrideSnapshot ?? ctx.snapshot;
-  const [system, status, spaceKeys, proposalScan, txKeys, llmBinding] = await Promise.all([
+  const [system, status, spaceKeys, proposalScan, txKeys, llmBinding, auditSummary] = await Promise.all([
     preloadedSystem ? Promise.resolve(preloadedSystem) : ctx.provider.getSystem(),
     preloadedStatus ? Promise.resolve(preloadedStatus) : ctx.provider.status.loadStatus(),
     preloadedSpaceKeys ? Promise.resolve(preloadedSpaceKeys) : ctx.service.listSpaceKeys(),
     preloadedProposals ? Promise.resolve(preloadedProposals) : ctx.proposals.listWithErrors(),
     ctx.storage.list(SYSTEM_TRANSACTIONS_PREFIX),
     ctx.resolvePromotionLlm(),
+    getAuditStore(ctx).readSummary({ limit: AUDIT_UI_SUMMARY_LIMIT }),
   ]);
   const proposals = proposalScan.proposals;
   const proposalErrors = proposalScan.errors;
@@ -830,6 +895,7 @@ export async function buildStatus(
       : {}),
     extraBlockLiterals: system.extraBlockLiterals ?? [],
     builtinBlockLabels: DEFAULT_BLOCK_PATTERNS.map((p) => p.label),
+    auditSummary,
   };
 }
 
@@ -1104,43 +1170,62 @@ export async function handleSetupSessionRevokeAll(
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
 
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId, { allowEmpty: true });
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "session_revoke_all", authMethod });
+  }
   const body = read.body;
   const unknown = rejectUnknownBodyKeys(body, REVOKE_ALL_SESSIONS_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "session_revoke_all", authMethod });
+  }
 
   const snap = ctx.snapshot;
   if (snap.state === "invalid") {
-    return apiError(
-      503,
-      "config_invalid",
-      "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        503,
+        "config_invalid",
+        "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
+        requestId,
+      ),
+      { type: "session_revoke_all", authMethod },
     );
   }
   if (snap.state === "v1" || snap.state === "legacy") {
-    return apiError(
-      409,
-      "migration_required",
-      "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        409,
+        "migration_required",
+        "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
+        requestId,
+      ),
+      { type: "session_revoke_all", authMethod },
     );
   }
 
   let expectedVersion: string | null = snap.version;
   if ("expectedConfigVersion" in body && body.expectedConfigVersion !== undefined) {
     const verCheck = extractExpectedConfigVersion(body, requestId);
-    if (!verCheck.ok) return verCheck.response;
+    if (!verCheck.ok) {
+      return recordAuditOutcome(ctx, verCheck.response, { type: "session_revoke_all", authMethod });
+    }
     expectedVersion = verCheck.value;
     if (snap.version !== expectedVersion) {
-      return apiError(
-        409,
-        "config_conflict",
-        "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
-        requestId,
-        { currentConfigVersion: snap.version },
+      return recordAuditOutcome(
+        ctx,
+        apiError(
+          409,
+          "config_conflict",
+          "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+          requestId,
+          { currentConfigVersion: snap.version },
+        ),
+        { type: "session_revoke_all", authMethod },
       );
     }
   }
@@ -1156,7 +1241,9 @@ export async function handleSetupSessionRevokeAll(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "session_revoke_all", authMethod });
+    }
     throw err;
   }
 
@@ -1170,7 +1257,7 @@ export async function handleSetupSessionRevokeAll(
     const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
     headers.append("set-cookie", ownerSessionClearCookie());
     headers.append("set-cookie", loginCsrf.setCookie);
-    return new Response(
+    const response = new Response(
       JSON.stringify({
         ok: true,
         ownerSessionEpoch: validated.ownerSessionEpoch,
@@ -1179,9 +1266,17 @@ export async function handleSetupSessionRevokeAll(
       }),
       { status: 200, headers },
     );
+    return recordAuditOutcome(ctx, response, {
+      type: "session_revoke_all",
+      authMethod,
+      operationId: saved.operationId,
+      count: validated.ownerSessionEpoch,
+    });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "session_revoke_all", authMethod });
+    }
     throw err;
   }
 }
@@ -1298,60 +1393,84 @@ function rejectUnknownBodyKeys(
   return null;
 }
 
+interface MutateAuditSpec {
+  type: AuditEventType;
+  targetAgentId?: string;
+  action?: string;
+  count?: number;
+}
+
 async function mutate(
   request: Request,
   ctx: SetupContext,
   body: Record<string, unknown>,
   fn: (system: SystemConfigV2) => MutateError | null,
+  auditSpec: MutateAuditSpec = { type: "config_update" },
 ): Promise<Response> {
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
   const auth = gate.auth;
+  const authMethod = auditAuthMethodOf(auth);
+  const auditBase = { ...auditSpec, authMethod };
+
   const verCheck = extractExpectedConfigVersion(body, requestId);
-  if (!verCheck.ok) return verCheck.response;
+  if (!verCheck.ok) return recordAuditOutcome(ctx, verCheck.response, auditBase);
   const expectedVersion = verCheck.value;
 
   const snap = ctx.snapshot;
   if (snap.state === "invalid") {
-    return apiError(
-      503,
-      "config_invalid",
-      "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        503,
+        "config_invalid",
+        "設定に問題があるため変更できません。オーナートークンで診断を確認してください。",
+        requestId,
+      ),
+      auditBase,
     );
   }
   if (snap.state === "v1" || snap.state === "legacy") {
-    return apiError(
-      409,
-      "migration_required",
-      "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        409,
+        "migration_required",
+        "旧形式の設定（v1 / legacy）は移行が完了するまで変更できません。読み取りは引き続き可能です。",
+        requestId,
+      ),
+      auditBase,
     );
   }
   if (snap.version !== expectedVersion) {
-    return apiError(
-      409,
-      "config_conflict",
-      "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
-      requestId,
-      { currentConfigVersion: snap.version },
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        409,
+        "config_conflict",
+        "別の画面またはCLIで設定が変わりました。古い内容は保存していません。最新の状態を読み直してからもう一度お試しください。",
+        requestId,
+        { currentConfigVersion: snap.version },
+      ),
+      auditBase,
     );
   }
 
   const system = structuredClone(snap.systemV2 ?? emptySystemConfigV2());
   const error = fn(system);
   if (error) {
-    if (typeof error === "string") {
-      return apiError(400, "invalid_argument", error, requestId);
-    }
-    return apiError(
-      error.status ?? 400,
-      error.code,
-      error.message,
-      requestId,
-      error.reason ? { reason: error.reason } : undefined,
-    );
+    const errRes =
+      typeof error === "string"
+        ? apiError(400, "invalid_argument", error, requestId)
+        : apiError(
+            error.status ?? 400,
+            error.code,
+            error.message,
+            requestId,
+            error.reason ? { reason: error.reason } : undefined,
+          );
+    return recordAuditOutcome(ctx, errRes, auditBase);
   }
 
   let validated: SystemConfigV2;
@@ -1362,7 +1481,7 @@ async function mutate(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return recordAuditOutcome(ctx, mapped, auditBase);
     throw err;
   }
 
@@ -1381,9 +1500,16 @@ async function mutate(
         system: validated,
         migrationRequired: false,
       };
-      return Response.json(attachCsrf(await buildLiteStatus(ctx, validated, status, nextSnap), auth));
+      const response = Response.json(attachCsrf(await buildLiteStatus(ctx, validated, status, nextSnap), auth));
+      return recordAuditOutcome(ctx, response, { ...auditBase, operationId: saved.operationId });
     }
     const saved = await ctx.provider.saveSystemV2(validated, expectedVersion, snap);
+    await getAuditStore(ctx).record({
+      ...auditBase,
+      outcome: "success",
+      requestId,
+      operationId: saved.operationId,
+    });
     const nextSnap: ConfigSnapshot = {
       ...snap,
       state: "v2",
@@ -1392,10 +1518,12 @@ async function mutate(
       system: validated,
       migrationRequired: false,
     };
-    return Response.json(attachCsrf(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap), auth));
+    return Response.json(
+      attachCsrf(await buildStatus(ctx, validated, undefined, undefined, undefined, nextSnap), auth),
+    );
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return recordAuditOutcome(ctx, mapped, auditBase);
     throw err;
   }
 }
@@ -1453,92 +1581,138 @@ export async function handleSetupAgents(request: Request, ctx: SetupContext): Pr
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return recordAuditOutcome(ctx, read.response, { type: "agent_add", authMethod });
   const body = read.body;
   const unknown = rejectUnknownBodyKeys(body, AGENTS_MUTATION_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
-  return mutate(request, ctx, body, (system) => {
-    if (body.remove !== undefined) {
-      if (typeof body.remove === "string") {
-        const before = system.agents.length;
-        system.agents = system.agents.filter((a) => a.id !== body.remove);
-        if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
-        if (body.add === undefined) return null;
-      } else if (Array.isArray(body.remove) && body.remove.every((x) => typeof x === "string")) {
-        const removeSet = new Set(body.remove as string[]);
-        system.agents = system.agents.filter((a) => !removeSet.has(a.id));
-        if (body.add === undefined) return null;
-      } else {
-        return "remove は文字列または文字列の配列で指定してください。";
+  const isRemoveOnly = body.remove !== undefined && body.add === undefined;
+  const targetAgentId = isRemoveOnly
+    ? typeof body.remove === "string"
+      ? body.remove
+      : undefined
+    : !Array.isArray(body.add) && typeof body.add === "object" && body.add !== null
+      ? typeof (body.add as Record<string, unknown>).id === "string"
+        ? ((body.add as Record<string, unknown>).id as string)
+        : undefined
+      : undefined;
+  const auditSpec: MutateAuditSpec = {
+    type: isRemoveOnly ? "agent_remove" : "agent_add",
+    ...(targetAgentId ? { targetAgentId } : {}),
+    ...(body.remove !== undefined && body.add !== undefined ? { action: "sync" } : {}),
+    ...(Array.isArray(body.add) ? { count: body.add.length } : {}),
+  };
+  if (unknown) return recordAuditOutcome(ctx, unknown, { ...auditSpec, authMethod });
+  return mutate(
+    request,
+    ctx,
+    body,
+    (system) => {
+      if (body.remove !== undefined) {
+        if (typeof body.remove === "string") {
+          const before = system.agents.length;
+          system.agents = system.agents.filter((a) => a.id !== body.remove);
+          if (system.agents.length === before) return `指定されたAI（${body.remove}）は登録されていません。`;
+          if (body.add === undefined) return null;
+        } else if (Array.isArray(body.remove) && body.remove.every((x) => typeof x === "string")) {
+          const removeSet = new Set(body.remove as string[]);
+          system.agents = system.agents.filter((a) => !removeSet.has(a.id));
+          if (body.add === undefined) return null;
+        } else {
+          return "remove は文字列または文字列の配列で指定してください。";
+        }
       }
-    }
-    if (Array.isArray(body.add)) {
-      for (const item of body.add) {
-        const err = addOneAgent(system, item);
-        if (err) return err;
+      if (Array.isArray(body.add)) {
+        for (const item of body.add) {
+          const err = addOneAgent(system, item);
+          if (err) return err;
+        }
+        return null;
       }
-      return null;
-    }
-    return addOneAgent(system, body.add);
-  });
+      return addOneAgent(system, body.add);
+    },
+    auditSpec,
+  );
 }
 
 export async function handleSetupTokenHash(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return recordAuditOutcome(ctx, read.response, { type: "agent_token_issue", authMethod });
   const body = read.body;
+  const auditSpec: MutateAuditSpec = {
+    type: "agent_token_issue",
+    ...(typeof body.agentId === "string" ? { targetAgentId: body.agentId } : {}),
+    action: body.replaceExisting === true ? "reissue" : "issue",
+  };
   const unknown = rejectUnknownBodyKeys(body, TOKEN_HASH_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
-  return mutate(request, ctx, body, (system) => {
-    if (typeof body.agentId !== "string") {
-      return "agentId は文字列で指定してください。";
-    }
-    if (body.replaceExisting !== undefined && typeof body.replaceExisting !== "boolean") {
-      return "replaceExisting は真偽値で指定してください。";
-    }
-    const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
-    if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
-      return "接続キーのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
-    }
-    if (agent.tokenSha256 && body.replaceExisting !== true) {
-      return {
-        code: "token_already_exists",
-        status: 409,
-        message:
-          `指定されたAI（${body.agentId}）にはすでに接続キーが登録されています。再発行すると既存の接続が停止します。上書きを確認したうえで replaceExisting: true を指定してください。`,
-      };
-    }
-    agent.tokenSha256 = body.tokenSha256;
-    return null;
-  });
+  if (unknown) return recordAuditOutcome(ctx, unknown, { ...auditSpec, authMethod });
+  return mutate(
+    request,
+    ctx,
+    body,
+    (system) => {
+      if (typeof body.agentId !== "string") {
+        return "agentId は文字列で指定してください。";
+      }
+      if (body.replaceExisting !== undefined && typeof body.replaceExisting !== "boolean") {
+        return "replaceExisting は真偽値で指定してください。";
+      }
+      const agent = system.agents.find((a) => a.id === body.agentId);
+      if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
+      if (typeof body.tokenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.tokenSha256)) {
+        return "接続キーのハッシュ形式が不正です（SHA-256 の16進数64文字）。";
+      }
+      if (agent.tokenSha256 && body.replaceExisting !== true) {
+        return {
+          code: "token_already_exists",
+          status: 409,
+          message:
+            `指定されたAI（${body.agentId}）にはすでに接続キーが登録されています。再発行すると既存の接続が停止します。上書きを確認したうえで replaceExisting: true を指定してください。`,
+        };
+      }
+      agent.tokenSha256 = body.tokenSha256;
+      return null;
+    },
+    auditSpec,
+  );
 }
 
 export async function handleSetupRevoke(request: Request, ctx: SetupContext): Promise<Response> {
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return recordAuditOutcome(ctx, read.response, { type: "agent_revoke", authMethod });
   const body = read.body;
+  const auditSpec: MutateAuditSpec = {
+    type: "agent_revoke",
+    ...(typeof body.agentId === "string" ? { targetAgentId: body.agentId } : {}),
+  };
   const unknown = rejectUnknownBodyKeys(body, REVOKE_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
-  return mutate(request, ctx, body, (system) => {
-    if (typeof body.agentId !== "string") {
-      return "agentId は文字列で指定してください。";
-    }
-    const agent = system.agents.find((a) => a.id === body.agentId);
-    if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
-    // One action revokes both credential kinds: OAuth tokens die by epoch,
-    // the Bearer credential dies by removing its hash.
-    agent.tokenEpoch = (agent.tokenEpoch ?? 0) + 1;
-    delete agent.tokenSha256;
-    return null;
-  });
+  if (unknown) return recordAuditOutcome(ctx, unknown, { ...auditSpec, authMethod });
+  return mutate(
+    request,
+    ctx,
+    body,
+    (system) => {
+      if (typeof body.agentId !== "string") {
+        return "agentId は文字列で指定してください。";
+      }
+      const agent = system.agents.find((a) => a.id === body.agentId);
+      if (!agent) return `指定されたAI（${body.agentId}）は登録されていません。`;
+      // One action revokes both credential kinds: OAuth tokens die by epoch,
+      // the Bearer credential dies by removing its hash.
+      agent.tokenEpoch = (agent.tokenEpoch ?? 0) + 1;
+      delete agent.tokenSha256;
+      return null;
+    },
+    auditSpec,
+  );
 }
 
 function validSectionList(v: unknown): string[] | null {
@@ -1560,13 +1734,18 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return recordAuditOutcome(ctx, read.response, { type: "config_update", authMethod });
   const body = read.body;
   const unknown = rejectUnknownBodyKeys(body, CONFIG_MUTATION_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) return recordAuditOutcome(ctx, unknown, { type: "config_update", authMethod });
 
-  return mutate(request, ctx, body, (system) => {
+  return mutate(
+    request,
+    ctx,
+    body,
+    (system) => {
     if (body.agents !== undefined) {
       if (!Array.isArray(body.agents)) return "agents は配列で指定してください。";
       for (const patchRaw of body.agents) {
@@ -1728,7 +1907,7 @@ export async function handleSetupConfig(request: Request, ctx: SetupContext): Pr
       system.extraBlockLiterals = literals;
     }
     return null;
-  });
+  }, { type: "config_update" });
 }
 
 export async function handleSetupBlocktest(request: Request, ctx: SetupContext): Promise<Response> {
@@ -1754,33 +1933,53 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return recordAuditOutcome(ctx, read.response, { type: "header_update", authMethod });
   const body = read.body;
+  const sectionHint = typeof body.section === "string" ? body.section : undefined;
   const unknown = rejectUnknownBodyKeys(body, HEADER_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "header_update", authMethod, section: sectionHint });
+  }
   if (typeof body.section !== "string" || typeof body.header !== "string") {
-    return apiError(400, "invalid_argument", "section と header（文字列）を指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "section と header（文字列）を指定してください。", requestId),
+      { type: "header_update", authMethod, section: sectionHint },
+    );
   }
   if (body.allowBlockedOverride !== undefined && typeof body.allowBlockedOverride !== "boolean") {
-    return apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId),
+      { type: "header_update", authMethod, section: body.section },
+    );
   }
   if (typeof body.expectedHeaderSha256 !== "string" || !HEADER_SHA256_RE.test(body.expectedHeaderSha256)) {
-    return apiError(
-      400,
-      "invalid_argument",
-      "expectedHeaderSha256（現在の冒頭のまとめの SHA-256 16進数64文字）を指定してください。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        400,
+        "invalid_argument",
+        "expectedHeaderSha256（現在の冒頭のまとめの SHA-256 16進数64文字）を指定してください。",
+        requestId,
+      ),
+      { type: "header_update", authMethod, section: body.section },
     );
   }
   try {
     validateSectionName(body.section);
   } catch {
-    return apiError(
-      400,
-      "invalid_argument",
-      "メモ欄の名前は英小文字・数字・ハイフンで入力してください。",
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        400,
+        "invalid_argument",
+        "メモ欄の名前は英小文字・数字・ハイフンで入力してください。",
+        requestId,
+      ),
+      { type: "header_update", authMethod },
     );
   }
   let normalizedHeader: string;
@@ -1792,7 +1991,9 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "header_update", authMethod, section: body.section });
+    }
     throw err;
   }
   let archivedCount: number;
@@ -1806,9 +2007,20 @@ export async function handleSetupHeader(request: Request, ctx: SetupContext): Pr
     operationId = res.operationId;
   } catch (err) {
     const mapped = mapSetupError(err, requestId, { allowBlockedOverrideHint: true });
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "header_update", authMethod, section: body.section });
+    }
     throw err;
   }
+  await getAuditStore(ctx).record({
+    type: "header_update",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section: body.section,
+    operationId,
+    count: archivedCount,
+  });
   const status = await buildStatus(ctx);
   return Response.json({ ...status, updatedSection: body.section, archivedCount, operationId });
 }
@@ -2079,25 +2291,41 @@ export async function handleSetupProposalGenerate(
   const startedAt = Date.now();
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "proposal_generate", authMethod });
+  }
+  const sectionHint = typeof read.body.section === "string" ? read.body.section : undefined;
   const unknown = rejectUnknownBodyKeys(read.body, PROPOSAL_GENERATE_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "proposal_generate", authMethod, section: sectionHint });
+  }
   const section = parseSectionField(read.body, requestId, { sent: false });
-  if (section instanceof Response) return section;
+  if (section instanceof Response) {
+    return recordAuditOutcome(ctx, section, { type: "proposal_generate", authMethod });
+  }
   const ineligible = rejectIneligibleProposalSection(section, requestId, { sent: false });
-  if (ineligible) return ineligible;
+  if (ineligible) {
+    return recordAuditOutcome(ctx, ineligible, { type: "proposal_generate", authMethod, section });
+  }
   const snapshotId = parseRequiredSnapshotId(read.body, requestId, { sent: false });
-  if (snapshotId instanceof Response) return snapshotId;
+  if (snapshotId instanceof Response) {
+    return recordAuditOutcome(ctx, snapshotId, { type: "proposal_generate", authMethod, section });
+  }
   const requestedFingerprint =
     typeof read.body.destinationFingerprint === "string" ? read.body.destinationFingerprint.trim() : "";
   if (!/^[0-9a-f]{64}$/.test(requestedFingerprint)) {
-    return apiError(
-      400,
-      "invalid_argument",
-      "destinationFingerprint（プレビューで確認した送信先フィンガープリント）を指定してください。",
-      requestId,
-      { sent: false },
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        400,
+        "invalid_argument",
+        "destinationFingerprint（プレビューで確認した送信先フィンガープリント）を指定してください。",
+        requestId,
+        { sent: false },
+      ),
+      { type: "proposal_generate", authMethod, section },
     );
   }
 
@@ -2107,26 +2335,38 @@ export async function handleSetupProposalGenerate(
     const err = destinationResolutionToError(
       llmBinding.resolution as Exclude<PromotionDestinationResolution, { status: "ready" }>,
     );
-    return mapSetupError(err, requestId) as Response;
+    return recordAuditOutcome(ctx, mapSetupError(err, requestId) as Response, {
+      type: "proposal_generate",
+      authMethod,
+      section,
+    });
   }
   const dest = llmBinding.resolution;
   if (dest.fingerprint !== requestedFingerprint) {
-    return mapSetupError(
-      new PromotionLlmError(
-        "destination_changed",
-        409,
-        false,
-        "プレビュー後に送信先設定（provider / model / base URL）が変更されたため送信を中止しました。再度プレビューで確認してから実行してください。",
-      ),
-      requestId,
-    ) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(
+        new PromotionLlmError(
+          "destination_changed",
+          409,
+          false,
+          "プレビュー後に送信先設定（provider / model / base URL）が変更されたため送信を中止しました。再度プレビューで確認してから実行してください。",
+        ),
+        requestId,
+      ) as Response,
+      { type: "proposal_generate", authMethod, section, provider: dest.provider, model: dest.model },
+    );
   }
 
   const snapshot = await ctx.snapshots.get(section);
   if (!snapshot || snapshot.id !== snapshotId) {
-    return mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId, {
-      sent: false,
-    }) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId, {
+        sent: false,
+      }) as Response,
+      { type: "proposal_generate", authMethod, section, provider: dest.provider, model: dest.model },
+    );
   }
 
   let formatVersion: FormatVersion;
@@ -2139,13 +2379,25 @@ export async function handleSetupProposalGenerate(
     entries = file.entries;
   } catch (err) {
     const mapped = mapSetupError(err, requestId, { sent: false });
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, {
+        type: "proposal_generate",
+        authMethod,
+        section,
+        provider: dest.provider,
+        model: dest.model,
+      });
+    }
     throw err;
   }
   if (formatVersion !== 2) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId, {
-      sent: false,
-    }) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId, {
+        sent: false,
+      }) as Response,
+      { type: "proposal_generate", authMethod, section, provider: dest.provider, model: dest.model },
+    );
   }
 
   const nowMs = ctx.now ? ctx.now() : Date.now();
@@ -2159,7 +2411,15 @@ export async function handleSetupProposalGenerate(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId, { sent: false });
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, {
+        type: "proposal_generate",
+        authMethod,
+        section,
+        provider: dest.provider,
+        model: dest.model,
+      });
+    }
     throw err;
   }
 
@@ -2168,15 +2428,19 @@ export async function handleSetupProposalGenerate(
   });
   const inputBytes = byteLength(prompt);
   if (inputBytes > MAX_PROPOSAL_INPUT_BYTES) {
-    return mapSetupError(
-      new PromotionLlmError(
-        "input_too_large",
-        400,
-        false,
-        "送信対象のサイズが上限（128KiB）を超えているため外部AIへ送信しませんでした。対象を絞るか、外部AI用依頼文コピーをご利用ください。",
-      ),
-      requestId,
-    ) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(
+        new PromotionLlmError(
+          "input_too_large",
+          400,
+          false,
+          "送信対象のサイズが上限（128KiB）を超えているため外部AIへ送信しませんでした。対象を絞るか、外部AI用依頼文コピーをご利用ください。",
+        ),
+        requestId,
+      ) as Response,
+      { type: "proposal_generate", authMethod, section, provider: dest.provider, model: dest.model },
+    );
   }
 
   let draft;
@@ -2213,12 +2477,23 @@ export async function handleSetupProposalGenerate(
       inputBytes,
       sent: llmErr.sent,
     });
-    return mapSetupError(llmErr, requestId) as Response;
+    return recordAuditOutcome(ctx, mapSetupError(llmErr, requestId) as Response, {
+      type: "proposal_generate",
+      authMethod,
+      section,
+      provider: dest.provider,
+      model: dest.model,
+      errorCode: llmErr.code,
+    });
   }
 
   const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
   if (blockedLabel !== null) {
-    return mapSetupError(new BlockedError(blockedLabel), requestId, { sent: true }) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new BlockedError(blockedLabel), requestId, { sent: true }) as Response,
+      { type: "proposal_generate", authMethod, section, provider: dest.provider, model: dest.model },
+    );
   }
 
   const proposal: PromotionProposal = {
@@ -2252,7 +2527,15 @@ export async function handleSetupProposalGenerate(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId, { sent: true });
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, {
+        type: "proposal_generate",
+        authMethod,
+        section,
+        provider: dest.provider,
+        model: dest.model,
+      });
+    }
     throw err;
   }
 
@@ -2272,6 +2555,18 @@ export async function handleSetupProposalGenerate(
     sent: true,
   });
 
+  await getAuditStore(ctx).record({
+    type: "proposal_generate",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section,
+    provider: dest.provider,
+    model: dest.model,
+    proposalId: savedProposal.id,
+    count: savedProposal.sourceEntryCount,
+  });
+
   const status = await buildStatus(ctx);
   return Response.json({ ...status, proposal: savedProposal });
 }
@@ -2283,21 +2578,37 @@ export async function handleSetupProposalSave(
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "proposal_save", authMethod });
+  }
   const body = read.body;
+  const sectionHint = typeof body.section === "string" ? body.section : undefined;
   const unknown = rejectUnknownBodyKeys(body, PROPOSAL_SAVE_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "proposal_save", authMethod, section: sectionHint });
+  }
   const section = parseSectionField(body, requestId);
-  if (section instanceof Response) return section;
+  if (section instanceof Response) {
+    return recordAuditOutcome(ctx, section, { type: "proposal_save", authMethod });
+  }
   const ineligible = rejectIneligibleProposalSection(section, requestId);
-  if (ineligible) return ineligible;
+  if (ineligible) {
+    return recordAuditOutcome(ctx, ineligible, { type: "proposal_save", authMethod, section });
+  }
   const snapshotId = parseRequiredSnapshotId(body, requestId);
-  if (snapshotId instanceof Response) return snapshotId;
+  if (snapshotId instanceof Response) {
+    return recordAuditOutcome(ctx, snapshotId, { type: "proposal_save", authMethod, section });
+  }
 
   const snapshot = await ctx.snapshots.get(section);
   if (!snapshot || snapshot.id !== snapshotId) {
-    return mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new ProposalSnapshotError("snapshot_mismatch"), requestId) as Response,
+      { type: "proposal_save", authMethod, section },
+    );
   }
 
   let formatVersion: FormatVersion;
@@ -2310,11 +2621,15 @@ export async function handleSetupProposalSave(
     entries = file.entries;
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return recordAuditOutcome(ctx, mapped, { type: "proposal_save", authMethod, section });
     throw err;
   }
   if (formatVersion !== 2) {
-    return mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new MigrationRequiredError(section, sectionKey(section)), requestId) as Response,
+      { type: "proposal_save", authMethod, section },
+    );
   }
 
   const nowMs = ctx.now ? ctx.now() : Date.now();
@@ -2327,15 +2642,23 @@ export async function handleSetupProposalSave(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return recordAuditOutcome(ctx, mapped, { type: "proposal_save", authMethod, section });
     throw err;
   }
 
   if (body.model !== undefined && typeof body.model !== "string") {
-    return apiError(400, "invalid_argument", "model は文字列で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "model は文字列で指定してください。", requestId),
+      { type: "proposal_save", authMethod, section },
+    );
   }
   if (body.rawJson !== undefined && typeof body.rawJson !== "string") {
-    return apiError(400, "invalid_argument", "rawJson は文字列で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "rawJson は文字列で指定してください。", requestId),
+      { type: "proposal_save", authMethod, section },
+    );
   }
   const model =
     typeof body.model === "string" && body.model.trim()
@@ -2351,12 +2674,20 @@ export async function handleSetupProposalSave(
         : validateProposalDraftObject(body, model);
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
-    return apiError(400, "invalid_argument", "まとめ案の形式が不正です。", requestId);
+    if (mapped) return recordAuditOutcome(ctx, mapped, { type: "proposal_save", authMethod, section });
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "まとめ案の形式が不正です。", requestId),
+      { type: "proposal_save", authMethod, section },
+    );
   }
   const blockedLabel = ctx.service.checkBlocklist(draft.proposedHeader);
   if (blockedLabel !== null) {
-    return mapSetupError(new BlockedError(blockedLabel), requestId) as Response;
+    return recordAuditOutcome(
+      ctx,
+      mapSetupError(new BlockedError(blockedLabel), requestId) as Response,
+      { type: "proposal_save", authMethod, section },
+    );
   }
   const proposal: PromotionProposal = {
     schemaVersion: 2,
@@ -2381,9 +2712,18 @@ export async function handleSetupProposalSave(
     });
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return recordAuditOutcome(ctx, mapped, { type: "proposal_save", authMethod, section });
     throw err;
   }
+  await getAuditStore(ctx).record({
+    type: "proposal_save",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section,
+    proposalId: savedProposal.id,
+    count: savedProposal.sourceEntryCount,
+  });
   const status = await buildStatus(ctx);
   return Response.json({ ...status, proposal: savedProposal });
 }
@@ -2395,19 +2735,37 @@ export async function handleSetupProposalRecover(
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "proposal_recover", authMethod });
+  }
   const body = read.body;
+  const sectionHint = typeof body.section === "string" ? body.section : undefined;
+  const actionHint = typeof body.action === "string" ? body.action : undefined;
   const unknown = rejectUnknownBodyKeys(body, PROPOSAL_RECOVER_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, {
+      type: "proposal_recover",
+      authMethod,
+      section: sectionHint,
+      action: actionHint,
+    });
+  }
   const section = parseSectionField(body, requestId);
-  if (section instanceof Response) return section;
+  if (section instanceof Response) {
+    return recordAuditOutcome(ctx, section, { type: "proposal_recover", authMethod, action: actionHint });
+  }
   if (body.action !== "quarantine" && body.action !== "delete") {
-    return apiError(
-      400,
-      "invalid_argument",
-      'action は "quarantine"（退避）または "delete"（削除）を指定してください。',
-      requestId,
+    return recordAuditOutcome(
+      ctx,
+      apiError(
+        400,
+        "invalid_argument",
+        'action は "quarantine"（退避）または "delete"（削除）を指定してください。',
+        requestId,
+      ),
+      { type: "proposal_recover", authMethod, section },
     );
   }
   let res;
@@ -2415,9 +2773,25 @@ export async function handleSetupProposalRecover(
     res = await ctx.appends.recoverProposal(section, body.action as ProposalRecoveryAction);
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, {
+        type: "proposal_recover",
+        authMethod,
+        section,
+        action: body.action,
+      });
+    }
     throw err;
   }
+  await getAuditStore(ctx).record({
+    type: "proposal_recover",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section,
+    action: res.action,
+    operationId: res.operationId,
+  });
   const status = await buildStatus(ctx);
   return Response.json({
     ...status,
@@ -2435,22 +2809,42 @@ export async function handleSetupProposalApprove(
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.headerProposal, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "proposal_approve", authMethod });
+  }
   const body = read.body;
+  const sectionHint = typeof body.section === "string" ? body.section : undefined;
   const unknown = rejectUnknownBodyKeys(body, PROPOSAL_APPROVE_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "proposal_approve", authMethod, section: sectionHint });
+  }
   const section = parseSectionField(body, requestId);
-  if (section instanceof Response) return section;
+  if (section instanceof Response) {
+    return recordAuditOutcome(ctx, section, { type: "proposal_approve", authMethod });
+  }
   if (body.allowBlockedOverride !== undefined && typeof body.allowBlockedOverride !== "boolean") {
-    return apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "allowBlockedOverride は真偽値で指定してください。", requestId),
+      { type: "proposal_approve", authMethod, section },
+    );
   }
   if (body.header !== undefined && typeof body.header !== "string") {
-    return apiError(400, "invalid_argument", "header は文字列で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "header は文字列で指定してください。", requestId),
+      { type: "proposal_approve", authMethod, section },
+    );
   }
   const proposalId = typeof body.proposalId === "string" ? body.proposalId.trim() : "";
   if (!proposalId) {
-    return apiError(400, "invalid_argument", "proposalId を指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "proposalId を指定してください。", requestId),
+      { type: "proposal_approve", authMethod, section },
+    );
   }
   const finalHeaderOpt = typeof body.header === "string" ? body.header : undefined;
   let validatedHeaderOpt: string | undefined;
@@ -2459,8 +2853,14 @@ export async function handleSetupProposalApprove(
       validatedHeaderOpt = validateProposedHeader(finalHeaderOpt);
     } catch (err) {
       const mapped = mapSetupError(err, requestId);
-      if (mapped) return mapped;
-      return apiError(400, "invalid_argument", "header が不正です。", requestId);
+      if (mapped) {
+        return recordAuditOutcome(ctx, mapped, { type: "proposal_approve", authMethod, section, proposalId });
+      }
+      return recordAuditOutcome(
+        ctx,
+        apiError(400, "invalid_argument", "header が不正です。", requestId),
+        { type: "proposal_approve", authMethod, section, proposalId },
+      );
     }
   }
 
@@ -2478,9 +2878,13 @@ export async function handleSetupProposalApprove(
     if (headerToCheck !== undefined) {
       const matched = ctx.service.checkBlocklist(headerToCheck);
       if (matched !== null) {
-        return mapSetupError(new BlockedError(matched), requestId, {
-          allowBlockedOverrideHint: true,
-        }) as Response;
+        return recordAuditOutcome(
+          ctx,
+          mapSetupError(new BlockedError(matched), requestId, {
+            allowBlockedOverrideHint: true,
+          }) as Response,
+          { type: "proposal_approve", authMethod, section, proposalId },
+        );
       }
     }
   }
@@ -2490,9 +2894,21 @@ export async function handleSetupProposalApprove(
     res = await ctx.appends.approveProposal(section, proposalId, validatedHeaderOpt);
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "proposal_approve", authMethod, section, proposalId });
+    }
     throw err;
   }
+  await getAuditStore(ctx).record({
+    type: "proposal_approve",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section,
+    proposalId: res.proposalId,
+    operationId: res.operationId,
+    count: res.archivedCount,
+  });
   const status = await buildStatus(ctx);
   return Response.json({
     ...status,
@@ -2511,15 +2927,27 @@ export async function handleSetupProposalReject(
   const requestId = reqIdOf(ctx);
   const gate = await resolveOwnerForHandler(request, ctx, { requireCsrf: true });
   if (!gate.ok) return gate.response;
+  const authMethod = auditAuthMethodOf(gate.auth);
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(ctx, read.response, { type: "proposal_reject", authMethod });
+  }
   const body = read.body;
+  const sectionHint = typeof body.section === "string" ? body.section : undefined;
   const unknown = rejectUnknownBodyKeys(body, PROPOSAL_REJECT_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(ctx, unknown, { type: "proposal_reject", authMethod, section: sectionHint });
+  }
   const section = parseSectionField(body, requestId);
-  if (section instanceof Response) return section;
+  if (section instanceof Response) {
+    return recordAuditOutcome(ctx, section, { type: "proposal_reject", authMethod });
+  }
   if (body.proposalId !== undefined && typeof body.proposalId !== "string") {
-    return apiError(400, "invalid_argument", "proposalId は文字列で指定してください。", requestId);
+    return recordAuditOutcome(
+      ctx,
+      apiError(400, "invalid_argument", "proposalId は文字列で指定してください。", requestId),
+      { type: "proposal_reject", authMethod, section },
+    );
   }
   const proposalId =
     typeof body.proposalId === "string" && body.proposalId.trim() ? body.proposalId.trim() : undefined;
@@ -2528,9 +2956,19 @@ export async function handleSetupProposalReject(
     res = await ctx.appends.rejectProposal(section, proposalId);
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) {
+      return recordAuditOutcome(ctx, mapped, { type: "proposal_reject", authMethod, section, proposalId });
+    }
     throw err;
   }
+  await getAuditStore(ctx).record({
+    type: "proposal_reject",
+    outcome: "success",
+    authMethod,
+    requestId,
+    section,
+    proposalId: res.proposalId,
+  });
   const status = await buildStatus(ctx);
   return Response.json({ ...status, rejectedSection: section, proposalId: res.proposalId });
 }
@@ -2882,13 +3320,19 @@ export async function handleSetupOnboardingSkip(
   }
 
   const nowIso = new Date(ctx.now ? ctx.now() : Date.now()).toISOString();
-  return mutate(request, ctx, body, (system) => {
-    system.onboarding = {
-      status: "skipped",
-      completedAt: nowIso,
-    };
-    return null;
-  });
+  return mutate(
+    request,
+    ctx,
+    body,
+    (system) => {
+      system.onboarding = {
+        status: "skipped",
+        completedAt: nowIso,
+      };
+      return null;
+    },
+    { type: "config_update", action: "onboarding_skip" },
+  );
 }
 
 export async function handleSetupOnboardingComplete(
@@ -3099,13 +3543,19 @@ export async function handleSetupOnboardingComplete(
     await ctx.provider.status.markAgentVerified(challenge.readbackAgentId, challenge.challengeId, nowDate);
   }
 
-  return mutate(request, ctx, body, (nextSystem) => {
-    nextSystem.onboarding = {
-      status: "completed",
-      completedAt: nowIso,
-    };
-    return null;
-  });
+  return mutate(
+    request,
+    ctx,
+    body,
+    (nextSystem) => {
+      nextSystem.onboarding = {
+        status: "completed",
+        completedAt: nowIso,
+      };
+      return null;
+    },
+    { type: "config_update", action: "onboarding_complete" },
+  );
 }
 // --- Page ---
 
@@ -3198,6 +3648,8 @@ export interface SetupMigrationHandlerOptions {
   requestId?: string;
   now?: () => number;
   logger?: StructuredLogger;
+  audit?: AuditStore;
+  authMethod?: "bearer" | "cookie";
   /** True when route layer already verified owner authentication (Bearer or Cookie+CSRF). */
   ownerVerified?: boolean;
 }
@@ -3368,40 +3820,65 @@ export async function handleSetupMigrationApply(
     }
   }
 
+  const auditCtx = {
+    storage: opts.storage,
+    requestId,
+    now: opts.now,
+    logger: opts.logger,
+    audit: opts.audit,
+  };
+  const authMethod = opts.authMethod ?? "bearer";
+
   const snapshot = await opts.provider.getSnapshot(true);
   if (snapshot.state === "invalid") {
-    return apiError(
-      503,
-      "config_invalid",
-      "設定が破損しているため移行を適用できません。診断（GET /setup/diagnostics）と移行 dry-run で問題を確認し、設定の退避または復元を行ってください。",
-      requestId,
-      { configIssues: snapshot.error?.issues ?? [] },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        503,
+        "config_invalid",
+        "設定が破損しているため移行を適用できません。診断（GET /setup/diagnostics）と移行 dry-run で問題を確認し、設定の退避または復元を行ってください。",
+        requestId,
+        { configIssues: snapshot.error?.issues ?? [] },
+      ),
+      { type: "migration_apply", authMethod },
     );
   }
 
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(auditCtx, read.response, { type: "migration_apply", authMethod });
+  }
   const body = read.body;
   const unknown = rejectUnknownBodyKeys(body, MIGRATION_APPLY_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) {
+    return recordAuditOutcome(auditCtx, unknown, { type: "migration_apply", authMethod });
+  }
 
   if (!isValidMigrationReportId(body.reportId)) {
-    return apiError(
-      400,
-      "invalid_argument",
-      "移行の適用には有効な reportId が必須です。先に移行 dry-run を実行して reportId を取得してください。",
-      requestId,
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        400,
+        "invalid_argument",
+        "移行の適用には有効な reportId が必須です。先に移行 dry-run を実行して reportId を取得してください。",
+        requestId,
+      ),
+      { type: "migration_apply", authMethod },
     );
   }
   const reportId = body.reportId;
 
   if (body.confirmNoRollback === false) {
-    return apiError(
-      400,
-      "confirmation_required",
-      MIGRATION_ROLLBACK_NOTICE,
-      requestId,
-      { reportId },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        400,
+        "confirmation_required",
+        MIGRATION_ROLLBACK_NOTICE,
+        requestId,
+        { reportId },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
 
@@ -3413,11 +3890,15 @@ export async function handleSetupMigrationApply(
       body.backupPath.length > 512 ||
       hasDisallowedControlChars(body.backupPath)
     ) {
-      return apiError(
-        400,
-        "invalid_argument",
-        "backupPath は 512 文字以内の制御文字を含まない文字列で指定してください。",
-        requestId,
+      return recordAuditOutcome(
+        auditCtx,
+        apiError(
+          400,
+          "invalid_argument",
+          "backupPath は 512 文字以内の制御文字を含まない文字列で指定してください。",
+          requestId,
+        ),
+        { type: "migration_apply", authMethod, reportId },
       );
     }
     backupPath = body.backupPath.trim();
@@ -3426,20 +3907,28 @@ export async function handleSetupMigrationApply(
   const providedConfirmations = new Set<ConfigMigrationConfirmationKind>();
   if (body.confirmations !== undefined) {
     if (!Array.isArray(body.confirmations)) {
-      return apiError(
-        400,
-        "invalid_argument",
-        "confirmations は文字列の配列で指定してください。",
-        requestId,
+      return recordAuditOutcome(
+        auditCtx,
+        apiError(
+          400,
+          "invalid_argument",
+          "confirmations は文字列の配列で指定してください。",
+          requestId,
+        ),
+        { type: "migration_apply", authMethod, reportId },
       );
     }
     for (const item of body.confirmations) {
       if (typeof item !== "string" || !ALLOWED_MIGRATION_CONFIRMATIONS.has(item as ConfigMigrationConfirmationKind)) {
-        return apiError(
-          400,
-          "invalid_argument",
-          `未対応の confirmations 項目です: ${String(item)}`,
-          requestId,
+        return recordAuditOutcome(
+          auditCtx,
+          apiError(
+            400,
+            "invalid_argument",
+            `未対応の confirmations 項目です: ${String(item)}`,
+            requestId,
+          ),
+          { type: "migration_apply", authMethod, reportId },
         );
       }
       providedConfirmations.add(item as ConfigMigrationConfirmationKind);
@@ -3449,70 +3938,94 @@ export async function handleSetupMigrationApply(
   const reportKey = migrationReportKey(reportId);
   const rawReport = await opts.storage.get(reportKey);
   if (rawReport === null) {
-    return apiError(
-      404,
-      "not_found",
-      `指定された移行レポート（${reportId}）が見つかりません。先に移行 dry-run を実行してください。`,
-      requestId,
-      { reportId },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        404,
+        "not_found",
+        `指定された移行レポート（${reportId}）が見つかりません。先に移行 dry-run を実行してください。`,
+        requestId,
+        { reportId },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
   let parsedReport: unknown;
   try {
     parsedReport = JSON.parse(rawReport);
   } catch {
-    return apiError(
-      422,
-      "data_format_invalid",
-      `移行レポート（${reportKey}）の JSON が破損しています。新しく移行 dry-run を実行してください。`,
-      requestId,
-      { reportId, key: reportKey },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        422,
+        "data_format_invalid",
+        `移行レポート（${reportKey}）の JSON が破損しています。新しく移行 dry-run を実行してください。`,
+        requestId,
+        { reportId, key: reportKey },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
   if (!isValidMigrationDryRunReport(parsedReport)) {
-    return apiError(
-      422,
-      "data_format_invalid",
-      `移行レポート（${reportKey}）の形式が不正です。新しく移行 dry-run を実行してください。`,
-      requestId,
-      { reportId, key: reportKey },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        422,
+        "data_format_invalid",
+        `移行レポート（${reportKey}）の形式が不正です。新しく移行 dry-run を実行してください。`,
+        requestId,
+        { reportId, key: reportKey },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
   const report = parsedReport;
 
   const livePendingJournals = await inspectPendingTransactions(opts.storage);
   if (livePendingJournals.length > 0) {
-    return apiError(
-      409,
-      "pending_journal",
-      `未完了のトランザクションジャーナルが ${livePendingJournals.length} 件あるため移行を適用できません。先に POST /setup/recovery/transactions で復旧してください。`,
-      requestId,
-      { reportId, pendingJournals: livePendingJournals },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        409,
+        "pending_journal",
+        `未完了のトランザクションジャーナルが ${livePendingJournals.length} 件あるため移行を適用できません。先に POST /setup/recovery/transactions で復旧してください。`,
+        requestId,
+        { reportId, pendingJournals: livePendingJournals },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
 
   if (!report.canApply || report.blockers.length > 0) {
-    return apiError(
-      409,
-      "migration_blocked",
-      `移行を止める問題（blocker）が ${report.blockers.length} 件あるため適用できません。問題を解消してから新しく dry-run を実行してください。`,
-      requestId,
-      { reportId, blockers: report.blockers },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        409,
+        "migration_blocked",
+        `移行を止める問題（blocker）が ${report.blockers.length} 件あるため適用できません。問題を解消してから新しく dry-run を実行してください。`,
+        requestId,
+        { reportId, blockers: report.blockers },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
 
   const missingConfirmations = report.requiredConfirmations.filter((c) => !providedConfirmations.has(c));
   if (missingConfirmations.length > 0) {
-    return apiError(
-      409,
-      "migration_confirmation_required",
-      `オーナー確認が必要な設定項目が未確認のため移行を停止しました（未確認: ${missingConfirmations.join(", ")}）。dry-run レポートを確認のうえ明示的に確認を指定して再実行してください。`,
-      requestId,
-      {
-        reportId,
-        requiredConfirmations: report.requiredConfirmations,
-        missingConfirmations,
-      },
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(
+        409,
+        "migration_confirmation_required",
+        `オーナー確認が必要な設定項目が未確認のため移行を停止しました（未確認: ${missingConfirmations.join(", ")}）。dry-run レポートを確認のうえ明示的に確認を指定して再実行してください。`,
+        requestId,
+        {
+          reportId,
+          requiredConfirmations: report.requiredConfirmations,
+          missingConfirmations,
+        },
+      ),
+      { type: "migration_apply", authMethod, reportId },
     );
   }
 
@@ -3549,17 +4062,27 @@ export async function handleSetupMigrationApply(
       reportId: outcome.reportId,
       section: outcome.section,
     });
-    return apiError(outcome.httpStatus, outcome.error, outcome.message, requestId, {
-      reportId: outcome.reportId,
-      phase: outcome.phase,
-      ...(outcome.conflictKey ? { conflictKey: outcome.conflictKey } : {}),
-      ...(outcome.failedKey ? { failedKey: outcome.failedKey } : {}),
-      ...(outcome.section ? { section: outcome.section } : {}),
-      applied: outcome.applied,
-      skipped: outcome.skipped,
-      remaining: outcome.remaining,
-      resumableWithSameReportId: outcome.resumableWithSameReportId,
-    });
+    return recordAuditOutcome(
+      auditCtx,
+      apiError(outcome.httpStatus, outcome.error, outcome.message, requestId, {
+        reportId: outcome.reportId,
+        phase: outcome.phase,
+        ...(outcome.conflictKey ? { conflictKey: outcome.conflictKey } : {}),
+        ...(outcome.failedKey ? { failedKey: outcome.failedKey } : {}),
+        ...(outcome.section ? { section: outcome.section } : {}),
+        applied: outcome.applied,
+        skipped: outcome.skipped,
+        remaining: outcome.remaining,
+        resumableWithSameReportId: outcome.resumableWithSameReportId,
+      }),
+      {
+        type: "migration_apply",
+        authMethod,
+        reportId: outcome.reportId,
+        section: outcome.section,
+        errorCode: outcome.error,
+      },
+    );
   }
 
   emitLog(opts.logger, {
@@ -3572,6 +4095,15 @@ export async function handleSetupMigrationApply(
     actor: "owner",
     reportId: outcome.reportId,
     objectCount: outcome.applied.length + outcome.skipped.length,
+  });
+
+  await getAuditStore(auditCtx).record({
+    type: "migration_apply",
+    outcome: "success",
+    authMethod,
+    requestId,
+    reportId: outcome.reportId,
+    count: outcome.applied.length,
   });
 
   return Response.json({
@@ -3592,6 +4124,60 @@ export async function handleSetupMigrationApply(
 export interface DiagnosticsOptions {
   appends?: AppendExecutor;
   hasDurableObjectBinding?: boolean;
+  audit?: AuditStore;
+  now?: () => number;
+  logger?: StructuredLogger;
+}
+
+export async function handleSetupAudit(
+  request: Request,
+  provider: ConfigProvider,
+  storage: StoragePort,
+  requestId = "",
+  opts: { audit?: AuditStore; now?: () => number; logger?: StructuredLogger } = {},
+): Promise<Response> {
+  const ownerHash = provider.ownerTokenSha256();
+  if (!ownerHash) {
+    return apiError(
+      503,
+      "config_invalid",
+      "オーナートークンハッシュを解決できないため監査ログを確認できません。CTXBASE_OWNER_TOKEN_HASH を確認してください。",
+      requestId,
+    );
+  }
+  if (!(await isOwnerTokenHash(request, ownerHash))) {
+    return unauthorized(requestId);
+  }
+  const url = new URL(request.url);
+  const rawLimit = url.searchParams.get("limit");
+  let limit = 50;
+  if (rawLimit !== null && rawLimit.trim() !== "") {
+    if (!/^\d+$/.test(rawLimit.trim())) {
+      return apiError(
+        400,
+        "invalid_argument",
+        `limit は 1〜${AUDIT_RING_BUFFER_LIMIT} の整数で指定してください。`,
+        requestId,
+      );
+    }
+    const parsed = Number(rawLimit.trim());
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > AUDIT_RING_BUFFER_LIMIT) {
+      return apiError(
+        400,
+        "invalid_argument",
+        `limit は 1〜${AUDIT_RING_BUFFER_LIMIT} の整数で指定してください。`,
+        requestId,
+      );
+    }
+    limit = parsed;
+  }
+  const auditStore = opts.audit ?? new AuditStore(storage, { now: opts.now, logger: opts.logger });
+  const summary = await auditStore.readSummary({ limit });
+  return Response.json({
+    version: VERSION,
+    limit,
+    audit: summary,
+  });
 }
 
 export async function handleSetupDiagnostics(
@@ -3666,6 +4252,9 @@ export async function handleSetupDiagnostics(
     };
   }
 
+  const auditStore =
+    diagOpts.audit ?? new AuditStore(storage, { now: diagOpts.now, logger: diagOpts.logger });
+
   const [
     snapshot,
     configHistory,
@@ -3675,6 +4264,7 @@ export async function handleSetupDiagnostics(
     oauthSummary,
     proposalScan,
     llmBinding,
+    auditSummary,
   ] = await Promise.all([
     provider.getSnapshot(true),
     provider.store.listConfigHistory(),
@@ -3684,6 +4274,7 @@ export async function handleSetupDiagnostics(
     effectiveOAuthStore.inspectDiagnostics(),
     proposalStore.listWithErrors(),
     resolvePromotionLlm(),
+    auditStore.readSummary({ limit: AUDIT_DIAGNOSTICS_SUMMARY_LIMIT }),
   ]);
 
   const migration = await inspectMigrationProgress({
@@ -3814,6 +4405,132 @@ export async function handleSetupDiagnostics(
       `破損または不正形式のまとめ案が ${proposalScan.errors.length} 件あります（自動削除していません）。POST /setup/proposals/recover に section と action: "quarantine" または "delete" を指定して退避・削除してください。`,
     );
   }
+  if (auditSummary.status === "corrupt") {
+    recoverySteps.push(
+      "監査リングバッファ（_system/audit.json）が破損しています（自動削除していません）。Worker の構造化ログを確認し、必要ならバックアップを取得したうえで手作業で確認してください。",
+    );
+  }
+
+  // Fact-based operational state separation (spec §L): never guess provider outage vs ctxbase bug.
+  const readsStatus: "available" | "unavailable" | "degraded" = !r2Health.ok
+    ? "unavailable"
+    : snapshot.state === "invalid"
+      ? "unavailable"
+      : migration.objects.invalidCount > 0 || archiveScan.invalid.length > 0
+        ? "degraded"
+        : "available";
+  const readsSummary = !r2Health.ok
+    ? "R2 への接続でエラーを確認したため、記憶と設定の読み取りができません。"
+    : snapshot.state === "invalid"
+      ? "設定が破損しているため、通常の MCP 読み取りと管理画面を停止しています（オーナートークンによる診断・復旧経路のみ利用可能）。"
+      : migration.objects.invalidCount > 0 || archiveScan.invalid.length > 0
+        ? "通常欄の読み取りは可能ですが、形式不正のファイルまたは無効な archive キーが確認されています。"
+        : "確認できた範囲では、記憶と設定の読み取りは利用可能です。";
+
+  const writesStatus: "available" | "stopped" | "degraded" = !r2Health.ok
+    ? "stopped"
+    : !durableObjectHealth.ok
+      ? "stopped"
+      : snapshot.state === "invalid"
+        ? "stopped"
+        : migrationRequired
+          ? "stopped"
+          : pendingTransactions.length > 0
+            ? "degraded"
+            : "available";
+  const writesSummary = !r2Health.ok
+    ? "R2 エラーを確認したため、書き込みはできません。"
+    : !durableObjectHealth.ok
+      ? "Durable Object（SectionAppender）の応答エラーを確認したため、欄への書き込みを停止しています。"
+      : snapshot.state === "invalid"
+        ? "設定破損を検知したため、安全のため変更と書き込みを停止しています。"
+        : migrationRequired
+          ? "旧形式データまたは設定が残っているため、移行完了まで変更と書き込みを制限しています（読み取りは継続可能）。"
+          : pendingTransactions.length > 0
+            ? `未完了のトランザクションジャーナルが ${pendingTransactions.length} 件残っているため、該当欄の更新を停止しています。`
+            : "確認できた範囲では、書き込みは利用可能です。";
+
+  const llmStatus = buildPromotionLlmStatus(llmBinding.resolution);
+  const externalSendStatus: "manual_only_ready" | "manual_only_not_configured" | "manual_only_blocked" =
+    !llmStatus.hasApiKey
+      ? "manual_only_not_configured"
+      : llmStatus.canResolveDestination
+        ? "manual_only_ready"
+        : "manual_only_blocked";
+  const externalSendSummary =
+    externalSendStatus === "manual_only_not_configured"
+      ? "自動送信はありません。外部 LLM API キーは未登録のため、外部送信は停止しています。"
+      : externalSendStatus === "manual_only_ready"
+        ? `自動送信はありません。オーナーが手動生成を確定した場合のみ送信します（現在の送信先: ${llmStatus.provider} / ${llmStatus.model}）。`
+        : `自動送信はありません。外部 LLM の送信先設定が確定できないため、手動生成も停止しています（${llmStatus.message ?? llmStatus.status}）。`;
+
+  const nextChecks: string[] = [];
+  if (!r2Health.ok || !durableObjectHealth.ok) {
+    nextChecks.push("Cloudflare 公式ステータス、Worker の構造化ログ、実際の読み書き結果を切り分けて確認してください（/health や SNS 情報だけで原因を断定しません）。");
+  }
+  if (!rateLimitBindings.ok) {
+    nextChecks.push("wrangler.toml の [[ratelimits]] と Wrangler 4.36.0 以上でのデプロイ状態を確認してください。");
+  }
+  if (snapshot.state === "invalid") {
+    nextChecks.push("設定履歴（GET /setup/recovery/config/history）または設定込みバックアップを確認し、破損設定を退避してから復元してください。");
+  }
+  if (pendingTransactions.length > 0) {
+    nextChecks.push("npm run admin -- recovery transactions で roll-forward 復旧を実行してください（破損ジャーナルは自動削除されません）。");
+  }
+  if (proposalScan.errors.length > 0) {
+    nextChecks.push("npm run admin -- proposal recover <欄名> --quarantine で破損したまとめ案を退避してください。");
+  }
+  if (migrationRequired) {
+    nextChecks.push("npm run backup でバックアップ取得後、npm run migrate -- dry-run の結果を確認してください。");
+  }
+  if (auditSummary.status === "corrupt") {
+    nextChecks.push("Worker の構造化ログを確認し、_system/audit.json の状態をバックアップ後に確認してください。");
+  }
+  if (nextChecks.length === 0) {
+    nextChecks.push("異常は検出されていません。漏えいや誤権限の確認時は npm run admin -- audit と docs/operations.md を参照してください。");
+  }
+
+  const operationalState = {
+    reads: { status: readsStatus, summary: readsSummary },
+    writes: { status: writesStatus, summary: writesSummary },
+    externalSend: { status: externalSendStatus, summary: externalSendSummary },
+    nextChecks,
+  };
+
+  const incidentPaths = {
+    sessionRevokeAll: {
+      endpoint: "POST /setup/session/revoke-all",
+      cli: "npm run admin -- session revoke-all",
+      uiSection: "/setup（ブラウザのサインイン管理）",
+    },
+    ownerTokenReset: {
+      cli: "npm run reset-owner-token",
+      verifyCli: "npm run admin -- diagnostics",
+    },
+    agentRevoke: {
+      endpoint: "POST /setup/revoke",
+      cli: "npm run admin -- agent revoke <agent-id>",
+      effect: "Bearer ハッシュ削除と OAuth の tokenEpoch 増加を同時に実行します。",
+    },
+    bearerReissue: {
+      endpoint: "POST /setup/token-hash",
+      cli: "npm run admin -- agent issue-token <agent-id>",
+    },
+    oauthSecretRotate: {
+      cli: "npm run rotate-oauth-secret",
+      effect: "全 OAuth トークンと全ブラウザセッションを即時無効化します（全 OAuth AI の再認可が必要）。",
+    },
+    llmApiKeyReplace: {
+      previewCli: "npm run admin -- proposal preview <欄名>",
+      note: "外部 AI 提供者側で旧キーを停止し、新しい Secret を登録したうえで次回 proposal preview で送信先を再確認してください（自動送信はありません）。",
+    },
+    auditInspect: {
+      endpoint: "GET /setup/audit",
+      cli: "npm run admin -- audit",
+    },
+    operationsDoc: "docs/operations.md",
+    removalDoc: "docs/removal.md",
+  };
 
   const backupReadiness = {
     backupFormatVersion: BACKUP_FORMAT_VERSION,
@@ -3899,8 +4616,11 @@ export async function handleSetupDiagnostics(
       invalidArchiveKeys: archiveScan.invalid,
       headerHistoryCount: headerHistoryKeys.length,
     },
-    promotionLlm: buildPromotionLlmStatus(llmBinding.resolution),
+    promotionLlm: llmStatus,
     oauth: oauthSummary,
+    audit: auditSummary,
+    operationalState,
+    incidentPaths,
     recoveryPaths,
     recoverySteps,
   });
@@ -3912,6 +4632,7 @@ export async function handleSetupRecoveryTransactions(
   storage: StoragePort,
   appends: AppendExecutor,
   requestId = "",
+  opts: { audit?: AuditStore; now?: () => number; logger?: StructuredLogger } = {},
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
@@ -3920,29 +4641,48 @@ export async function handleSetupRecoveryTransactions(
   if (!(await isOwnerTokenHash(request, ownerHash))) {
     return unauthorized(requestId);
   }
+  const auditCtx = { storage, requestId, now: opts.now, logger: opts.logger, audit: opts.audit };
 
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId, { allowEmpty: true });
-  if (!read.ok) return read.response;
+  if (!read.ok) {
+    return recordAuditOutcome(auditCtx, read.response, {
+      type: "transaction_recover",
+      authMethod: "bearer",
+      action: "transactions",
+    });
+  }
   const obj = read.body;
   let targetSection: string | null = null;
   for (const k of Object.keys(obj)) {
     if (k !== "section") {
-      return apiError(
-        400,
-        "unknown_field",
-        `未知のフィールド "${k}" は許可されていません（journal のロールフォワードのみ実行できます）。`,
-        requestId,
+      return recordAuditOutcome(
+        auditCtx,
+        apiError(
+          400,
+          "unknown_field",
+          `未知のフィールド "${k}" は許可されていません（journal のロールフォワードのみ実行できます）。`,
+          requestId,
+        ),
+        { type: "transaction_recover", authMethod: "bearer", action: "transactions" },
       );
     }
   }
   if (obj.section !== undefined) {
     if (typeof obj.section !== "string") {
-      return apiError(400, "invalid_argument", "section は文字列で指定してください。", requestId);
+      return recordAuditOutcome(
+        auditCtx,
+        apiError(400, "invalid_argument", "section は文字列で指定してください。", requestId),
+        { type: "transaction_recover", authMethod: "bearer", action: "transactions" },
+      );
     }
     try {
       validateSectionName(obj.section);
     } catch {
-      return apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId);
+      return recordAuditOutcome(
+        auditCtx,
+        apiError(400, "invalid_argument", "メモ欄の名前が不正です。", requestId),
+        { type: "transaction_recover", authMethod: "bearer", action: "transactions" },
+      );
     }
     targetSection = obj.section;
   }
@@ -4034,6 +4774,16 @@ export async function handleSetupRecoveryTransactions(
   const hasUnavailable = results.some((r) => r.status === "unavailable");
   const hasConflict = results.some((r) => r.status === "conflict");
   if (!hasInvalid && !hasUnavailable && !hasConflict) {
+    const recoveredCount = results.filter((r) => r.status === "recovered").length;
+    await getAuditStore(auditCtx).record({
+      type: "transaction_recover",
+      outcome: "success",
+      authMethod: "bearer",
+      requestId,
+      action: "transactions",
+      ...(targetSection ? { section: targetSection } : {}),
+      count: recoveredCount,
+    });
     return Response.json({
       ok: true,
       results,
@@ -4052,11 +4802,21 @@ export async function handleSetupRecoveryTransactions(
       : error === "storage_unavailable"
         ? "一時的なストレージ障害のため一部または全部を復旧できませんでした。"
         : "トランザクション競合のため自動復旧を停止しました。";
-  return apiError(status, error, message, requestId, {
-    ok: false,
-    results,
-    remainingCount: remaining.length,
-  });
+  return recordAuditOutcome(
+    auditCtx,
+    apiError(status, error, message, requestId, {
+      ok: false,
+      results,
+      remainingCount: remaining.length,
+    }),
+    {
+      type: "transaction_recover",
+      authMethod: "bearer",
+      action: "transactions",
+      ...(targetSection ? { section: targetSection } : {}),
+      errorCode: error,
+    },
+  );
 }
 
 export async function handleSetupConfigHistory(
@@ -4079,6 +4839,7 @@ export async function handleSetupRecoveryConfig(
   request: Request,
   provider: ConfigProvider,
   requestId = "",
+  opts: { storage?: StoragePort; audit?: AuditStore; now?: () => number; logger?: StructuredLogger } = {},
 ): Promise<Response> {
   const ownerHash = provider.ownerTokenSha256();
   if (!ownerHash) {
@@ -4087,13 +4848,29 @@ export async function handleSetupRecoveryConfig(
   if (!(await isOwnerTokenHash(request, ownerHash))) {
     return unauthorized(requestId);
   }
+  const auditCtx = opts.storage
+    ? { storage: opts.storage, requestId, now: opts.now, logger: opts.logger, audit: opts.audit }
+    : null;
+  const finish = async (
+    response: Response,
+    meta: { action?: string; operationId?: string } = {},
+  ): Promise<Response> => {
+    if (!auditCtx) return response;
+    return recordAuditOutcome(auditCtx, response, {
+      type: "config_recover",
+      authMethod: "bearer",
+      ...meta,
+    });
+  };
+
   const read = await readSetupJsonBody(request, BODY_LIMITS.configAdmin, requestId);
-  if (!read.ok) return read.response;
+  if (!read.ok) return finish(read.response);
   const body = read.body;
+  const actionHint = typeof body.action === "string" ? body.action : undefined;
   const unknown = rejectUnknownBodyKeys(body, RECOVERY_CONFIG_ALLOWED_KEYS, requestId);
-  if (unknown) return unknown;
+  if (unknown) return finish(unknown, { action: actionHint });
   const verCheck = extractExpectedConfigVersion(body, requestId);
-  if (!verCheck.ok) return verCheck.response;
+  if (!verCheck.ok) return finish(verCheck.response, { action: actionHint });
   const expectedVersion = verCheck.value;
   const action = body.action;
 
@@ -4104,14 +4881,17 @@ export async function handleSetupRecoveryConfig(
       });
       provider.invalidateCache();
       const nextSnap = await provider.getSnapshot(true);
-      return Response.json({
-        ok: true,
-        action: "quarantine",
-        quarantineKey: res.quarantineKey,
-        operationId: res.operationId,
-        configState: nextSnap.state,
-        configVersion: nextSnap.version,
-      });
+      return finish(
+        Response.json({
+          ok: true,
+          action: "quarantine",
+          quarantineKey: res.quarantineKey,
+          operationId: res.operationId,
+          configState: nextSnap.state,
+          configVersion: nextSnap.version,
+        }),
+        { action: "quarantine", operationId: res.operationId },
+      );
     }
     if (action === "restore_history") {
       const target =
@@ -4121,57 +4901,72 @@ export async function handleSetupRecoveryConfig(
             ? body.historyKey
             : "";
       if (!target) {
-        return apiError(
-          400,
-          "invalid_argument",
-          "復元する履歴の operationId または historyKey を指定してください。",
-          requestId,
+        return finish(
+          apiError(
+            400,
+            "invalid_argument",
+            "復元する履歴の operationId または historyKey を指定してください。",
+            requestId,
+          ),
+          { action: "restore_history" },
         );
       }
       const res = await provider.store.restoreConfigFromHistory(target, expectedVersion, {
         ownerTokenSha256: ownerHash,
       });
       provider.invalidateCache();
-      return Response.json({
-        ok: true,
-        action: "restore_history",
-        operationId: res.operationId,
-        quarantineKey: res.quarantineKey,
-        configState: "v2",
-        configVersion: res.version,
-      });
+      return finish(
+        Response.json({
+          ok: true,
+          action: "restore_history",
+          operationId: res.operationId,
+          quarantineKey: res.quarantineKey,
+          configState: "v2",
+          configVersion: res.version,
+        }),
+        { action: "restore_history", operationId: res.operationId },
+      );
     }
     if (action === "restore_backup") {
       if (typeof body.config !== "object" || body.config === null || Array.isArray(body.config)) {
-        return apiError(
-          400,
-          "invalid_argument",
-          "復元する config（v2 JSONオブジェクト）を指定してください。",
-          requestId,
+        return finish(
+          apiError(
+            400,
+            "invalid_argument",
+            "復元する config（v2 JSONオブジェクト）を指定してください。",
+            requestId,
+          ),
+          { action: "restore_backup" },
         );
       }
       const res = await provider.store.restoreConfigFromBackup(body.config, expectedVersion, {
         ownerTokenSha256: ownerHash,
       });
       provider.invalidateCache();
-      return Response.json({
-        ok: true,
-        action: "restore_backup",
-        operationId: res.operationId,
-        quarantineKey: res.quarantineKey,
-        configState: "v2",
-        configVersion: res.version,
-      });
+      return finish(
+        Response.json({
+          ok: true,
+          action: "restore_backup",
+          operationId: res.operationId,
+          quarantineKey: res.quarantineKey,
+          configState: "v2",
+          configVersion: res.version,
+        }),
+        { action: "restore_backup", operationId: res.operationId },
+      );
     }
-    return apiError(
-      400,
-      "invalid_argument",
-      'action は "quarantine" | "restore_history" | "restore_backup" を指定してください。',
-      requestId,
+    return finish(
+      apiError(
+        400,
+        "invalid_argument",
+        'action は "quarantine" | "restore_history" | "restore_backup" を指定してください。',
+        requestId,
+      ),
+      { action: actionHint },
     );
   } catch (err) {
     const mapped = mapSetupError(err, requestId);
-    if (mapped) return mapped;
+    if (mapped) return finish(mapped, { action: actionHint });
     throw err;
   }
 }

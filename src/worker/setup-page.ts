@@ -269,6 +269,7 @@ ol.howto,ul.howto{margin:10px 0 4px;padding-left:22px}
 <section class="card" id="adm-block"></section>
 <section class="card" id="adm-rules"></section>
 <section class="card" id="adm-misc"></section>
+<section class="card" id="adm-audit"></section>
 <section class="card" id="adm-sessions"></section>
 </div>
 </div>
@@ -1846,6 +1847,7 @@ function renderAllAdminSections() {
   renderAdminBlock();
   renderAdminRules();
   renderAdminMisc();
+  renderAdminAudit();
   renderAdminSessions();
 }
 function showAdmin() {
@@ -2692,6 +2694,91 @@ function renderAdminMisc() {
     postConfigThen(save, "保存中…", { archive: { thresholdBytes: Number(th.value), maxEntries: Number(mx.value), keepEntries: Number(kp.value) }, maxEntryChars: Number(mc.value) }, "上限の設定を保存しました。");
   });
   body.appendChild(save);
+  det.appendChild(body);
+  c.appendChild(det);
+}
+function auditTypeLabel(t) {
+  var map = {
+    config_update: "設定変更",
+    agent_add: "AI追加",
+    agent_remove: "AI削除",
+    agent_revoke: "AI接続失効",
+    agent_token_issue: "接続キー発行",
+    header_update: "まとめ更新",
+    proposal_generate: "まとめ案生成",
+    proposal_save: "まとめ案保存",
+    proposal_approve: "まとめ案承認",
+    proposal_reject: "まとめ案破棄",
+    proposal_recover: "まとめ案復旧",
+    migration_apply: "移行適用",
+    config_recover: "設定復旧",
+    transaction_recover: "トランザクション復旧",
+    restore: "復元",
+    session_revoke_all: "全ブラウザサインアウト"
+  };
+  return map[t] || t || "不明";
+}
+function renderAdminAudit() {
+  var c = $("adm-audit"); var keepOpen = wasFoldOpen(c); c.textContent = "";
+  var summary = S && S.auditSummary ? S.auditSummary : null;
+  var countLabel = summary && summary.status === "present"
+    ? "（直近" + summary.retainedCount + "件 / 最大" + summary.maxEvents + "件）"
+    : summary && summary.status === "corrupt"
+      ? "（読み取り不可）"
+      : "";
+  var det = el("details", "fold"); det.open = keepOpen;
+  det.appendChild(el("summary", null, "直近の管理操作と緊急時の対処" + countLabel));
+  var body = el("div", "fold-in");
+  if (!summary) {
+    body.appendChild(el("p", "muted", "読み込み中…"));
+  } else {
+    body.appendChild(el("p", "muted", summary.coverageNote || ""));
+    if (summary.status === "corrupt") {
+      body.appendChild(el("p", "msg err", summary.error || "監査記録を読み取れませんでした。"));
+    } else if (!summary.recentEvents || summary.recentEvents.length === 0) {
+      body.appendChild(el("p", "muted", "記録された管理操作はまだありません。"));
+    } else {
+      var list = el("div", "audit-list");
+      summary.recentEvents.forEach(function (ev) {
+        var row = el("div", "row-between");
+        row.style.padding = "8px 0";
+        row.style.borderBottom = "1px solid var(--line)";
+        var left = el("div");
+        var targetParts = [];
+        if (ev.targetAgentId) targetParts.push("AI: " + ev.targetAgentId);
+        if (ev.section) targetParts.push("欄: " + ev.section);
+        if (ev.action) targetParts.push(ev.action);
+        if (ev.errorCode) targetParts.push(ev.errorCode);
+        left.appendChild(el("strong", null, auditTypeLabel(ev.type)));
+        if (targetParts.length > 0) {
+          left.appendChild(document.createTextNode("  " + targetParts.join(" / ")));
+        }
+        var meta = el("div", "muted");
+        meta.style.fontSize = "0.85rem";
+        meta.textContent = ev.at || "";
+        left.appendChild(meta);
+        var badge = el("span", "badge " + (ev.outcome === "success" ? "ok" : "ng"), ev.outcome === "success" ? "成功" : "失敗");
+        row.appendChild(left);
+        row.appendChild(badge);
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+    }
+  }
+  var guide = el("div");
+  guide.style.marginTop = "16px";
+  guide.appendChild(el("h3", null, "漏えい・障害時のコマンド"));
+  var cmds = el("pre", "code");
+  cmds.textContent =
+    "状態診断:             npm run admin -- diagnostics\\n" +
+    "監査ログ一覧:         npm run admin -- audit\\n" +
+    "全セッション失効:     npm run admin -- session revoke-all\\n" +
+    "AI個別の失効:         npm run admin -- agent revoke <id>\\n" +
+    "オーナートークン再発行: npm run reset-owner-token\\n" +
+    "OAuth署名鍵の切替:    npm run rotate-oauth-secret\\n" +
+    "撤去計画の確認:       npm run removal-plan";
+  guide.appendChild(cmds);
+  body.appendChild(guide);
   det.appendChild(body);
   c.appendChild(det);
 }

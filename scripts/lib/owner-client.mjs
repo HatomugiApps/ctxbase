@@ -252,6 +252,8 @@ export function createOwnerClient({ base, ownerToken, fetchImpl = fetch }) {
     requestJson,
     callSetup,
     getDiagnostics: () => requestJson("/setup/diagnostics", { method: "GET" }),
+    getAudit: (limit = 50) =>
+      requestJson(`/setup/audit?limit=${encodeURIComponent(String(limit))}`, { method: "GET" }),
     getBackupManifest: () => requestJson("/setup/backup/manifest", { method: "GET" }),
     migrationDryRun: () => requestJson("/setup/migration/dry-run", { method: "POST", body: {} }),
     getMigrationReport: (reportId) =>
@@ -398,10 +400,94 @@ export function formatDiagnosticsLines(diag, base = "") {
       lines.push(`  理由: ${llm.message}`);
     }
   }
+  if (diag.operationalState) {
+    const op = diag.operationalState;
+    lines.push("\n[現在の動作状態（確認できた事実のみ）]");
+    if (op.reads) lines.push(`  読み取り: ${op.reads.status} — ${op.reads.summary}`);
+    if (op.writes) lines.push(`  書き込み: ${op.writes.status} — ${op.writes.summary}`);
+    if (op.externalSend) lines.push(`  外部送信: ${op.externalSend.status} — ${op.externalSend.summary}`);
+    if (Array.isArray(op.nextChecks) && op.nextChecks.length > 0) {
+      lines.push("  次に確認する場所:");
+      for (const item of op.nextChecks) {
+        lines.push(`    - ${item}`);
+      }
+    }
+  }
+
+  if (diag.audit) {
+    const a = diag.audit;
+    lines.push("\n[監査リングバッファ要約]");
+    lines.push(
+      `  状態: ${a.status} / 保持: ${a.retainedCount ?? 0} 件（最大 ${a.maxEvents ?? 200} 件、累計 ${a.totalRecorded ?? 0} 件、押し出し ${a.droppedCount ?? 0} 件）`,
+    );
+    if (a.coverageNote) {
+      lines.push(`  注意: ${a.coverageNote}`);
+    }
+    if (Array.isArray(a.recentEvents) && a.recentEvents.length > 0) {
+      for (const ev of a.recentEvents.slice(0, 10)) {
+        lines.push(`  - ${formatAuditEventLine(ev)}`);
+      }
+    }
+  }
+
+  if (diag.incidentPaths) {
+    const inc = diag.incidentPaths;
+    lines.push("\n[漏えい・緊急時の対処導線]");
+    if (inc.sessionRevokeAll?.cli) lines.push(`  全セッション失効:       ${inc.sessionRevokeAll.cli}`);
+    if (inc.ownerTokenReset?.cli) lines.push(`  オーナートークン再発行: ${inc.ownerTokenReset.cli}`);
+    if (inc.agentRevoke?.cli) lines.push(`  AI個別の接続失効:       ${inc.agentRevoke.cli}`);
+    if (inc.bearerReissue?.cli) lines.push(`  Bearerトークン再発行:   ${inc.bearerReissue.cli}`);
+    if (inc.oauthSecretRotate?.cli) lines.push(`  OAuth署名鍵の切替:      ${inc.oauthSecretRotate.cli}`);
+    if (inc.auditInspect?.cli) lines.push(`  監査ログ確認:           ${inc.auditInspect.cli}`);
+    if (inc.llmApiKeyReplace?.note) lines.push(`  LLM APIキー差し替え:    ${inc.llmApiKeyReplace.note}`);
+    if (inc.operationsDoc) lines.push(`  運用手順書:             ${inc.operationsDoc} / 撤去手順書: ${inc.removalDoc ?? "docs/removal.md"}`);
+  }
+
   if (Array.isArray(diag.recoverySteps) && diag.recoverySteps.length > 0) {
     lines.push("\n[復旧・次の手順]");
     for (const step of diag.recoverySteps) {
       lines.push(`  - ${step}`);
+    }
+  }
+  return lines;
+}
+
+export function formatAuditEventLine(ev) {
+  const details = [];
+  if (ev.targetAgentId) details.push(`agent=${ev.targetAgentId}`);
+  if (ev.section) details.push(`section=${ev.section}`);
+  if (ev.action) details.push(`action=${ev.action}`);
+  if (ev.provider) details.push(`provider=${ev.provider}`);
+  if (ev.model) details.push(`model=${ev.model}`);
+  if (ev.reportId) details.push(`report=${ev.reportId}`);
+  if (ev.operationId) details.push(`op=${ev.operationId}`);
+  if (typeof ev.count === "number") details.push(`count=${ev.count}`);
+  if (ev.errorCode) details.push(`error=${ev.errorCode}`);
+  return `${ev.at ?? "日時不明"} [${ev.outcome ?? "unknown"}] ${ev.type ?? "unknown"}${details.length > 0 ? ` (${details.join(", ")})` : ""}`;
+}
+
+export function formatAuditLines(audit, base = "") {
+  const lines = [];
+  lines.push(`ctxbase 監査リングバッファ${base ? ` (${base})` : ""}`);
+  lines.push(
+    `状態: ${audit.status} / 保持: ${audit.retainedCount ?? 0} 件（最大 ${audit.maxEvents ?? 200} 件、累計 ${audit.totalRecorded ?? 0} 件、押し出し ${audit.droppedCount ?? 0} 件）`,
+  );
+  if (audit.oldestEventAt || audit.latestEventAt) {
+    lines.push(`保持範囲: ${audit.oldestEventAt ?? "なし"} 〜 ${audit.latestEventAt ?? "なし"}`);
+  }
+  if (audit.coverageNote) {
+    lines.push(`注意: ${audit.coverageNote}`);
+  }
+  if (audit.error) {
+    lines.push(`エラー: ${audit.error}`);
+  }
+  const events = Array.isArray(audit.recentEvents) ? audit.recentEvents : [];
+  if (events.length === 0) {
+    lines.push("\n（表示対象の監査イベントはありません）");
+  } else {
+    lines.push(`\n[直近の監査イベント (${events.length} 件・新しい順)]`);
+    for (const ev of events) {
+      lines.push(`  - ${formatAuditEventLine(ev)}`);
     }
   }
   return lines;

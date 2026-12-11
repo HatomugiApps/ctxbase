@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Single-purpose CLI: re-issue ONLY the owner token, without touching memory or configuration (spec §3.F).
+// Single-purpose CLI: re-issue ONLY the owner token, without touching memory or configuration (spec §3.F, §L).
 //
 // Usage:
-//   npm run reset-owner-token -- [--dry-run] [--yes] [--account-id <ID>] [--config <path>]
+//   npm run reset-owner-token -- [--dry-run] [--yes] [--url <URL>] [--skip-verify] [--account-id <ID>] [--config <path>]
 //
 // Invariants:
 // - Destructive (immediately invalidates the previous owner token and all browser sessions),
@@ -10,7 +10,11 @@
 // - `--dry-run` neither generates nor prints any token and modifies nothing.
 // - Displays the newly generated owner token ONCE and confirms it is saved BEFORE calling
 //   `wrangler secret put CTXBASE_OWNER_TOKEN_HASH` (so no failure can lose the token).
-// - Memory files (`spaces/*.md`) and runtime configuration (`_system/config.json`) are never modified.
+// - When `--url` (or `CTXBASE_URL`) is provided and `--skip-verify` is not set, verifies the new
+//   token via `GET /setup/diagnostics`, bumps `ownerSessionEpoch` via `POST /setup/session/revoke-all`
+//   (when config is v2) so the revocation is also recorded in the audit ring buffer, and verifies
+//   that any previous owner token present in the environment is now rejected with 401.
+// - Memory files (`spaces/*.md`) and runtime configuration (`_system/config.json`) are never lost.
 
 import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
@@ -20,8 +24,11 @@ import {
   OwnerCliError,
   assertNoTokenArg,
   confirmDestructive,
+  createOwnerClient,
+  loadOwnerEnvFiles,
   takeBool,
   takeOption,
+  validateOwnerUrl,
 } from "./lib/owner-client.mjs";
 import { ProjectConfigError, loadProjectConfig } from "./lib/project-config.mjs";
 import {
@@ -33,8 +40,8 @@ import {
 export const RESET_OWNER_TOKEN_HELP = `ctxbase reset-owner-token（オーナートークン再発行専用 CLI）
 
 役割:
-  記憶（spaces/*.md）と設定（_system/config.json）には一切触れず、
-  オーナートークンのハッシュ（Secret: CTXBASE_OWNER_TOKEN_HASH）だけを再発行します。
+  記憶（spaces/*.md）と設定（_system/config.json）の記憶・権限には触れず、
+  オーナートークンのハッシュ（Secret: CTXBASE_OWNER_TOKEN_HASH）を再発行します。
   実行すると以前のオーナートークンとサインイン済みブラウザセッションはすべて無効になります。
 
 使い方:
@@ -43,6 +50,8 @@ export const RESET_OWNER_TOKEN_HELP = `ctxbase reset-owner-token（オーナー�
 オプション:
   --dry-run             対象 Worker とアカウントの確認・実行計画の表示のみ（トークン生成なし・変更なし）
   --yes, -y             対話確認を省略して実行する（非対話環境では --yes 必須）
+  --url <URL>           反映確認とセッション失効記録に使う Worker URL（未指定時は CTXBASE_URL を参照）
+  --skip-verify         Secret 登録後の反映診断とセッション失効呼び出しを省略する
   --account-id <ID>     対象の Cloudflare アカウント ID（環境変数 CLOUDFLARE_ACCOUNT_ID より優先）
   --config <path>       読み取る wrangler.toml のパス（既定: wrangler.toml。変更はしません）
   -h, --help            このヘルプを表示
@@ -52,11 +61,16 @@ const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
 const b64url = (buf) =>
   Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+function sleep(ms) {
+  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+}
+
 export async function runResetOwnerTokenCli(argv, opts = {}) {
   assertNoTokenArg(argv);
   const log = opts.log ?? ((line) => console.log(line));
   const cwd = opts.cwd ?? process.cwd();
   const env = opts.env ?? process.env;
+  const fetchImpl = opts.fetchImpl ?? fetch;
 
   const args = [...argv];
   if (args.includes("--help") || args.includes("-h") || args[0] === "help") {
@@ -66,6 +80,8 @@ export async function runResetOwnerTokenCli(argv, opts = {}) {
 
   const dryRun = takeBool(args, "--dry-run");
   const yes = takeBool(args, "--yes") || takeBool(args, "-y");
+  const skipVerify = takeBool(args, "--skip-verify");
+  const explicitUrl = takeOption(args, "--url");
   const explicitAccountId = takeOption(args, "--account-id");
   const configOpt = takeOption(args, "--config");
 
@@ -82,6 +98,13 @@ export async function runResetOwnerTokenCli(argv, opts = {}) {
     }
     throw err;
   }
+
+  // Resolve optional verify URL (CLI --url > env CTXBASE_URL; only consult owner env file when
+  // explicit URL or env is absent and caller did not pass isolated empty env in unit tests).
+  const fileEnv = opts.env ? {} : loadOwnerEnvFiles({ cwd, home: opts.home });
+  const rawVerifyUrl = explicitUrl ?? env.CTXBASE_URL ?? fileEnv.CTXBASE_URL ?? "";
+  const verifyUrl = rawVerifyUrl ? validateOwnerUrl(rawVerifyUrl) : "";
+  const previousOwnerToken = (env.CTXBASE_OWNER_TOKEN ?? fileEnv.CTXBASE_OWNER_TOKEN ?? "").trim();
 
   const wrangler =
     opts.wrangler ??
@@ -134,6 +157,9 @@ export async function runResetOwnerTokenCli(argv, opts = {}) {
   log(`  アカウント: ${targetAccount.name ? `${targetAccount.name} (${targetAccount.id})` : targetAccount.id}`);
   log(`  Worker名:   ${projectConfig.workerName}（正本: wrangler.toml）`);
   log("  変更対象:   Secret CTXBASE_OWNER_TOKEN_HASH のみ（記憶・設定は変更しません）");
+  if (verifyUrl && !skipVerify) {
+    log(`  反映確認先: ${verifyUrl}（新トークン診断・セッション失効記録・旧トークン拒否確認）`);
+  }
 
   if (dryRun) {
     log("  実行時の影響: 以前のオーナートークンと全ブラウザセッション（/setup・OAuth承認画面）が無効になります。");
@@ -179,19 +205,105 @@ export async function runResetOwnerTokenCli(argv, opts = {}) {
     wrangler.secretPut("CTXBASE_OWNER_TOKEN_HASH", ownerTokenHash, projectConfig.workerName);
   } catch (err) {
     throw new OwnerCliError(
-      sanitizeSensitiveText(err instanceof Error ? err.message : String(err), [ownerToken, ownerTokenHash]),
+      sanitizeSensitiveText(err instanceof Error ? err.message : String(err), [
+        ownerToken,
+        ownerTokenHash,
+        previousOwnerToken,
+      ]),
       err instanceof WranglerError ? err.code : "secret_put_failed",
     );
+  }
+
+  let verified = false;
+  let oldTokenRejected = null;
+  let sessionsRevokedEpoch = null;
+
+  if (verifyUrl && !skipVerify) {
+    const maxAttempts = opts.verifyMaxAttempts ?? 6;
+    const retryDelayMs = opts.verifyRetryDelayMs ?? 2000;
+    const newClient = createOwnerClient({ base: verifyUrl, ownerToken, fetchImpl });
+
+    let lastDiag = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await newClient.getDiagnostics();
+        if (res.ok && res.json) {
+          lastDiag = res.json;
+          break;
+        }
+      } catch {
+        // retry until Secret propagation completes
+      }
+      if (attempt < maxAttempts) {
+        await sleep(retryDelayMs);
+      }
+    }
+
+    if (!lastDiag) {
+      throw new OwnerCliError(
+        `Secret の更新は完了しましたが、新しいオーナートークンでの診断確認（${verifyUrl}/setup/diagnostics）が時間内に成功しませんでした。数秒待ってから CTXBASE_OWNER_TOKEN=<新しいトークン> npm run admin -- diagnostics で確認してください。`,
+        "verification_failed",
+      );
+    }
+
+    // Explicitly bump ownerSessionEpoch via POST /setup/session/revoke-all when config is v2,
+    // recording the revocation in the audit ring buffer as well.
+    if (lastDiag.configState === "v2") {
+      try {
+        const rev = await newClient.requestJson("/setup/session/revoke-all", {
+          method: "POST",
+          body: { expectedConfigVersion: lastDiag.configVersion ?? null },
+        });
+        if (rev.ok && rev.json && typeof rev.json.ownerSessionEpoch === "number") {
+          sessionsRevokedEpoch = rev.json.ownerSessionEpoch;
+        }
+      } catch {
+        // Session signing key already changed with CTXBASE_OWNER_TOKEN_HASH.
+      }
+    }
+
+    // Verify that any previous owner token from env is now rejected with 401.
+    if (previousOwnerToken && previousOwnerToken !== ownerToken) {
+      const oldClient = createOwnerClient({ base: verifyUrl, ownerToken: previousOwnerToken, fetchImpl });
+      const oldRes = await oldClient.getDiagnostics();
+      if (oldRes.status !== 401) {
+        throw new OwnerCliError(
+          `旧オーナートークンでのアクセスが 401 で拒否されませんでした（HTTP ${oldRes.status}）。反映状態を確認してください。`,
+          "old_token_still_accepted",
+        );
+      }
+      oldTokenRejected = true;
+    }
+
+    verified = true;
   }
 
   log("");
   log("新しいオーナートークンを発行しました。以前のオーナートークンは使えなくなります。");
   log("サインイン済みの全ブラウザセッション（/setup・OAuth承認画面）も自動で無効になり、再ログインが必要です。");
-  log("記憶と設定は一切変更していません。");
-  log("");
-  log("反映確認（診断）:");
-  log("  CTXBASE_OWNER_TOKEN=<新しいオーナートークン> npm run admin -- diagnostics");
-  return { ok: true, dryRun: false, changed: true };
+  if (verified) {
+    log(`反映確認: OK（${verifyUrl}/setup/diagnostics に新しいオーナートークンで接続成功）`);
+    if (sessionsRevokedEpoch !== null) {
+      log(`セッション失効記録: OK（ownerSessionEpoch=${sessionsRevokedEpoch}、監査リングバッファに記録済み）`);
+    }
+    if (oldTokenRejected === true) {
+      log("旧オーナートークン失効確認: OK（401 拒否を確認）");
+    }
+  } else {
+    log("");
+    log("反映確認（診断）:");
+    log("  CTXBASE_OWNER_TOKEN=<新しいオーナートークン> npm run admin -- diagnostics");
+    log("  ※ 漏えい時は続けて `npm run admin -- audit` と `npm run admin -- status` を確認してください。");
+  }
+  log("記憶と設定内容は維持されています。");
+  return {
+    ok: true,
+    dryRun: false,
+    changed: true,
+    verified,
+    oldTokenRejected,
+    sessionsRevokedEpoch,
+  };
 }
 
 const isDirectRun =

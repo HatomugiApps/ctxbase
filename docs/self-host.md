@@ -69,7 +69,8 @@ npm run reset-owner-token
 - 実行時設定（AI 一覧・権限・禁止パターン・ルール文面）は R2 の `_system/config.json` に保存され、/setup からの変更は即時反映されます。再デプロイは要りません。
 - 正本は R2 上の `spaces/*.md` です。設定・まとめ案・履歴を含むバックアップは `npm run backup`、空環境への復元は `npm run restore -- <バックアップディレクトリ> [--apply]`、記録だけの軽量取得は `npm run pull` を使用します（いずれも環境変数 `CTXBASE_URL` と `CTXBASE_OWNER_TOKEN` が必要）。
 - 個人用の NG ワードは /setup の「禁止パターン」から追加してください（リポジトリにコミットされません）。
-- 各単機能コマンドは `--help` で役割・オプション・安全な確認手順を確認できます（`bootstrap` / `backup` / `restore` / `migrate` / `reset-owner-token` / `admin` / `pull`）。
+- 各単機能コマンドは `--help` で役割・オプション・安全な確認手順を確認できます（`bootstrap` / `backup` / `restore` / `migrate` / `reset-owner-token` / `rotate-oauth-secret` / `removal-plan` / `admin` / `pull`）。
+- 紛失・漏えい・設定破損・依存サービス障害への対処は [運用・障害対応手順](operations.md)、環境を完全に削除する手順は [撤去手順](removal.md) を参照してください。
 
 ## v0.1.x から移行する場合
 

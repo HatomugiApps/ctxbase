@@ -25,7 +25,9 @@
   "typecheck": "tsc --noEmit",
   "bootstrap": "node scripts/bootstrap.mjs",
   "admin": "node scripts/admin.mjs",
-  "reset-owner-token": "node scripts/reset-owner-token.mjs"
+  "reset-owner-token": "node scripts/reset-owner-token.mjs",
+  "rotate-oauth-secret": "node scripts/rotate-oauth-secret.mjs",
+  "removal-plan": "node scripts/removal-plan.mjs"
  },
  "type": "module",
  "version": "0.2.0"

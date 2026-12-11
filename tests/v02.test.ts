@@ -1233,7 +1233,7 @@ test("GUI speed: GET /setup shell uses 0 R2 ops; batch agent add + lite mutation
     assert.deepEqual(a.write, []);
     assert.equal(a.connectionState, "not_connected");
   }
-  assert.ok(ops.length <= 4, `expected <= 4 R2 ops for initial batch add, got ${ops.length}: ${ops.join(", ")}`);
+  assert.ok(ops.length <= 6, `expected <= 6 R2 ops (including audit ring buffer CAS) for initial batch add, got ${ops.length}: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o.includes("spaces/")), `lite mutation must not read spaces/*: ${ops.join(", ")}`);
   assert.ok(!ops.some((o: string) => o === "PUT _system/status.json"), "must never write legacy _system/status.json");
 
