@@ -1,8 +1,9 @@
 # ctxbase の wrangler 設定見本。
 # リポジトリ直下の wrangler.toml が開発用の既定値、この見本が注釈付きの解説版。
 # バケット名やシークレットは自分の Cloudflare アカウントに合わせて変更すること。
-# シークレット（CTXBASE_CONFIG / CTXBASE_OAUTH_SECRET）はこのファイルに書かず、
-# `wrangler secret put` で登録する。
+# シークレット（CTXBASE_OWNER_TOKEN_HASH / CTXBASE_OAUTH_SECRET、必要時のみ外部 LLM API キー）は
+# このファイルに書かず、`npm run bootstrap` または `wrangler secret put` で登録する。
+# 実行時設定は R2 の `_system/config.json`（schema v2）に保存され、旧 `CTXBASE_CONFIG` は移行元互換専用。
 
 name = "ctxbase"
 main = "src/worker/index.ts"

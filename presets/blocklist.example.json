@@ -1,1 +1,7 @@
-{"$comment":"個人用ブロックパターンの見本（2層構造の第2層）。取引先名・家族名・自分だけのNGワードは OSS 本体には入れず、自分のデプロイの設定（CTXBASE_CONFIG の extraBlockPatterns）にだけ追加する。label は拒否時に返る表示名で、一致した文字列自体は返らない。","extraBlockPatterns":[{"label":"社内プロジェクト名","pattern":"Project\\s?X"},{"label":"自宅住所の一部","pattern":"○○市○○町"}]}
+{
+  "$comment": "個人用の保存禁止語句の見本（2層構造の第2層）。0.3.0 以降、カスタム正規表現（旧 extraBlockPatterns）は実行されず、リテラル語句（extraBlockLiterals）の部分一致のみ判定します。取引先名・家族名・自分だけのNG語句は OSS 本体には入れず、自分の環境の /setup または `npm run admin -- block add <語句>` で `_system/config.json` に追加してください。",
+  "extraBlockLiterals": [
+    "社内プロジェクトX",
+    "○○市○○町"
+  ]
+}

@@ -1,5 +1,5 @@
 {
- "description": "ctxbase (AI共有記憶パッケージ v0.2) — セルフホスト型のガードレール付き共有記憶サーバー (remote MCP server)",
+ "description": "ctxbase (AI共有記憶パッケージ v0.3) — セルフホスト型リモート MCP 共有記憶サーバー",
  "devDependencies": {
   "@cloudflare/workers-types": "^5.20261104.1",
   "@types/node": "^22.20.7",
@@ -30,5 +30,5 @@
   "removal-plan": "node scripts/removal-plan.mjs"
  },
  "type": "module",
- "version": "0.2.0"
+ "version": "0.3.0"
 }

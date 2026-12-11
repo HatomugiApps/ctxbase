@@ -2,6 +2,8 @@
 
 自分の Cloudflare アカウントから ctxbase を安全に撤去する手順です。
 
+障害・漏えい時の対処は [運用・障害対応手順（docs/operations.md）](operations.md)、構築・バックアップ・移行手順は [セルフホスト手順（docs/self-host.md）](self-host.md)、脆弱性報告は [SECURITY.md](../SECURITY.md) を参照してください。
+
 ## 安全方針
 
 - **すべてを無確認で消すワンコマンドは提供していません。** 誤ったアカウントや本番バケットの削除を防ぐためです。

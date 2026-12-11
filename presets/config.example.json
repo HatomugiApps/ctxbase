@@ -1,1 +1,43 @@
-{"$comment":"ctxbase 設定の見本。実際の値は CTXBASE_CONFIG シークレット（wrangler secret）に JSON 文字列として入れる。トークン自体は保存せず、SHA-256 ハッシュだけを書く。ハッシュは `node scripts/hash-token.mjs <token>` で作れる。下記のハッシュは例示用トークン（owner-token-example 等）のものなので、必ず自分のトークンで作り直すこと。","agents":[{"id":"claude-web","read":["shared","restricted"],"tokenSha256":"5e7f57262b50073eff6417a8db202d4c82244eb06e8549c8f9de858ea3834da4","write":["shared","inbox"]},{"id":"chatgpt","read":["shared"],"tokenSha256":"c054bac90b66a90ef3514d2b2276b6262fb2772feb58853231df7e971ad8bbb9","write":["shared","inbox"]},{"id":"claude-code","read":["shared"],"tokenSha256":"da07c3ec9276cf330e70b6b34885bf8648489b83582db34d74710675ddf138b3","write":["shared","inbox"]}],"archive":{"keepEntries":20,"maxEntries":100,"thresholdBytes":32768},"extraBlockPatterns":[],"maxEntryChars":4000,"ownerTokenSha256":"53cf5aa50992ad56a89c06f34827347f5f83d2638581e7bd08366e9b09ab499b"}
+{
+  "schemaVersion": 2,
+  "agents": [
+    {
+      "id": "claude-web",
+      "label": "Claude",
+      "authKind": "oauth",
+      "tokenEpoch": 0,
+      "read": ["shared", "restricted"],
+      "write": ["shared", "inbox"]
+    },
+    {
+      "id": "chatgpt",
+      "label": "ChatGPT",
+      "authKind": "oauth",
+      "tokenEpoch": 0,
+      "read": ["shared"],
+      "write": ["shared", "inbox"]
+    },
+    {
+      "id": "claude-code",
+      "label": "Claude Code",
+      "authKind": "bearer",
+      "tokenSha256": "da07c3ec9276cf330e70b6b34885bf8648489b83582db34d74710675ddf138b3",
+      "tokenEpoch": 0,
+      "read": ["shared"],
+      "write": ["shared", "inbox"]
+    }
+  ],
+  "knownSections": ["shared", "restricted", "inbox"],
+  "archive": {
+    "thresholdBytes": 32768,
+    "maxEntries": 100,
+    "keepEntries": 20
+  },
+  "extraBlockLiterals": [],
+  "rulesText": null,
+  "maxEntryChars": 4000,
+  "onboarding": {
+    "status": "not_started"
+  },
+  "ownerSessionEpoch": 0
+}

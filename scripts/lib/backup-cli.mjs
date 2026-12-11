@@ -636,7 +636,7 @@ export async function runBackupCli(argv, opts = {}) {
       const manifest = core?.buildBackupManifest
         ? core.buildBackupManifest({
             createdAt: new Date().toISOString(),
-            appVersion: remote?.appVersion || "0.2.0",
+            appVersion: remote?.appVersion || "0.3.0",
             dataFormat,
             configSchema,
             operationId,
@@ -645,7 +645,7 @@ export async function runBackupCli(argv, opts = {}) {
         : {
             backupFormatVersion: 1,
             createdAt: new Date().toISOString(),
-            appVersion: remote?.appVersion || "0.2.0",
+            appVersion: remote?.appVersion || "0.3.0",
             dataFormat,
             configSchema,
             operationId,

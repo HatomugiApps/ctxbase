@@ -1,8 +1,8 @@
 # ctxbase 運用ルール（標準配布文面）
 
-これは `src/core/rules.ts` の `DEFAULT_RULES` と同じ文面です。read_context の応答の先頭に同梱され、接続したすべての AI に同じルールが配られます。
+これは `src/core/rules.ts` の `DEFAULT_RULES` と同じ文面です。`read_context` の応答の先頭には、変更不可のサーバー固定文面（`MANDATORY_RULES`）の後ろに、このカスタム運用ルールが同梱されます。
 
-文面を変えたい場合は、設定（CTXBASE_CONFIG）の `rulesText` に差し替え文面を入れてください（コードを変更する必要はありません）。
+文面を変えたい場合は、`/setup` の「AIに配る共通ルール」または `npm run admin -- rules set <ファイル>` で `_system/config.json` の `rulesText` を更新してください（コードを変更する必要はありません）。
 
 ---
 

@@ -50,7 +50,7 @@ test("per-agent URL: matching bearer token works", async () => {
 const worker = await makeWorker();
 const init = await rpcAt(worker, "/mcp/alice", 1, "initialize", { protocolVersion: "2025-03-26"}, "alice-token");
 assert.equal(init.status, 200);
-assert.equal(init.json.result.serverInfo.version, "0.2.0");
+assert.equal(init.json.result.serverInfo.version, "0.3.0");
 const rem = await rpcAt(
 worker,
 "/mcp/alice",
@@ -406,7 +406,7 @@ new Request(`${ORIGIN}/setup/status`, { headers: { authorization: "Bearer owner-
 );
 assert.equal(res.status, 200);
 const json = (await res.json()) as any;
-assert.equal(json.version, "0.2.0");
+assert.equal(json.version, "0.3.0");
 const alice = json.agents.find((a: any) => a.id === "alice");
 const bob = json.agents.find((a: any) => a.id === "bob");
 assert.equal(alice.sharedRecorded, true);

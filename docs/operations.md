@@ -2,7 +2,7 @@
 
 紛失、漏えい、誤った権限、データ・設定の破損、依存サービスの障害が起きたときの対処手順です。各事象は **止める順序**・**確認方法**・**戻し方** に分けて記載しています。
 
-撤去（環境を完全に消す手順）は [撤去手順（docs/removal.md）](removal.md) を参照してください。
+撤去（環境を完全に消す手順）は [撤去手順（docs/removal.md）](removal.md)、脆弱性の非公開報告は [SECURITY.md](../SECURITY.md)、構築・移行手順は [セルフホスト手順（docs/self-host.md）](self-host.md)・[CHANGELOG.md](../CHANGELOG.md)、仕様詳細は [設計契約（docs/spec.md）](spec.md) を参照してください。
 
 ---
 
@@ -274,7 +274,7 @@ ctxbase はこれらを **自動削除しません**。常に **診断 → バ�
      # 特定の欄だけ復旧する場合
      npm run admin -- recovery transactions <欄名>
      ```
-   - 破損した journal（`valid: false`）は自動削除されません。`npm run export` 等で読める記録を手元へ退避し、R2 オブジェクトを手作業で確認してから対処します。
+   - 破損した journal（`valid: false`）は自動削除されません。`npm run admin -- export` や `npm run pull` 等で読める記録を手元へ退避し、R2 オブジェクトを手作業で確認してから対処します。
 2. **バックアップ取得**:
    - pending journal が 0 件になったら、手作業修正の前に必ず設定込みバックアップを取得します。
      ```bash
@@ -359,7 +359,7 @@ ctxbase はこれらを **自動削除しません**。常に **診断 → バ�
 - 接続が不安定な AI だけを必要に応じて停止する場合は、対象 AI の権限を絞るか `npm run admin -- agent revoke <id>` を実行します（他の AI の記憶読み書きには影響しません）。
 
 #### 確認方法
-1. 各クライアント接続手順（`docs/connect-*.md`）および `README.md` の動作確認スナップショット・既知の制限を確認します。
+1. 各クライアント接続手順（`docs/connect-*.md`）および [対応アプリ一覧（docs/compatibility.md）](compatibility.md) を確認します。
 2. `npm run admin -- status` で対象 AI の接続状態（`lastInitializeAt` / `lastReadAt` / `lastWriteAt`）と、Worker の構造化ログ（MCP プロトコル版、OAuth エラーコード）を確認します。
 3. OAuth 側だけの変更か、Bearer トークン接続へ切り替え可能かを確認します（クライアントがカスタム HTTP ヘッダーに対応している場合は Bearer 方式へ切り替え可能）。
 

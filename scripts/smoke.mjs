@@ -89,7 +89,7 @@ check("unauthenticated /mcp is 401", noAuth.status === 401);
 
 const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
 check("initialize", init.json?.result?.serverInfo?.name === "ctxbase");
-check("server version is 0.2.0", init.json?.result?.serverInfo?.version === "0.2.0", init.json?.result?.serverInfo?.version ?? "");
+check("server version is 0.3.0", init.json?.result?.serverInfo?.version === "0.3.0", init.json?.result?.serverInfo?.version ?? "");
 check(
   "initialize instructions declare the caller's identity (feature C)",
   (init.json?.result?.instructions ?? "").includes("via: claude-code として接続しています"),
